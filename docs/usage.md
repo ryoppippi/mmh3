@@ -74,9 +74,12 @@ through ffmpeg on a GPU or in a container without NVENC.
   official pipeline's Euler step. `renoise` takes the clean latent the step predicts and noises it
   again to the next sigma with fresh noise from the seed, the rule DMD-style students such as
   [DMAD](dmad.md) are trained with.
-- `--draft-steps N` (default 0): Runs the first N steps on a canvas of half the width and height,
-  and the rest at full size. With a 4-step model, about 2 is the limit. See
-  [Draft steps](draft-steps.md).
+- `--draft-steps N` runs the first N steps on a smaller video grid and the rest at full size.
+  Zero disables [draft steps](draft-steps.md) by default.
+- `--draft-mode spatial|temporal|both` chooses which axes shrink. The default, `spatial`,
+  halves the width and height. Experimental `temporal` keeps every other video latent and
+  the last one, and `both` also halves the width and height. Temporal drafts need local DiT
+  steps. The audio always runs at full length.
 - `--latent-upscaler FILE` (default none): The latent upscaler that enlarges the draft of
   `--draft-steps`, a path or a file name in `latent_upscale_models` of the models directory, such as
   `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`. Without it, the draft is enlarged

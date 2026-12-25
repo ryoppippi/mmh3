@@ -17,6 +17,7 @@ use crate::pictures::load_picture;
 use crate::video::{ReferenceClip, block_seconds};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::video::{block_frames, load_clip};
+use mmh3_core::dit::draft::TemporalDraft;
 use mmh3_core::dit::sampler::{Sampler, Schedule};
 use mmh3_core::dit::sparse::SparseMethod;
 use mmh3_core::generation::{CANVAS_MULTIPLE, GenerationShape};
@@ -44,6 +45,7 @@ pub const OPTIONS: &[&str] = &[
     "schedule",
     "sampler",
     "draft-steps",
+    "draft-mode",
     "latent-upscaler",
     "seed",
     "shift-video",
@@ -201,6 +203,67 @@ pub struct KeyframePicture {
     pub picture: mmh3_core::picture::Picture,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct DraftGrid {
+    spatial: bool,
+    temporal: Option<TemporalDraft>,
+}
+
+impl DraftGrid {
+    fn parse(
+        options: &HashMap<&str, &str>,
+        shape: &GenerationShape,
+        steps: usize,
+    ) -> Result<Self, Box<dyn Error>> {
+        if steps == 0 {
+            if options.contains_key("draft-mode") || options.contains_key("latent-upscaler") {
+                return Err("--draft-mode and --latent-upscaler require --draft-steps".into());
+            }
+            return Ok(Self::default());
+        }
+        let (spatial, temporal) = match options.get("draft-mode").copied().unwrap_or("spatial") {
+            "spatial" => (true, false),
+            "temporal" => (false, true),
+            "both" => (true, true),
+            _ => return Err("--draft-mode must be spatial, temporal or both".into()),
+        };
+        if spatial
+            && (!shape.width.is_multiple_of(2 * CANVAS_MULTIPLE)
+                || !shape.height.is_multiple_of(2 * CANVAS_MULTIPLE))
+        {
+            return Err(format!(
+                "spatial draft steps need a width and height of multiples of {}",
+                2 * CANVAS_MULTIPLE
+            )
+            .into());
+        }
+        if !spatial && options.contains_key("latent-upscaler") {
+            return Err("--latent-upscaler requires a spatial draft".into());
+        }
+        let temporal = if temporal {
+            Some(
+                TemporalDraft::new(shape.latent_frames)
+                    .ok_or("a temporal draft needs more than two latent frames")?,
+            )
+        } else {
+            None
+        };
+        Ok(Self { spatial, temporal })
+    }
+
+    fn video_shape(self, shape: &GenerationShape) -> Vec<usize> {
+        let mut video = shape.video_latent_shape();
+        if self.spatial {
+            video[2] /= 2;
+            video[3] /= 2;
+        }
+        if let Some(draft) = self.temporal {
+            video[1] = draft.frames();
+        }
+        video
+    }
+}
+
 pub struct Settings {
     pub shape: GenerationShape,
     /// The first frame, then the last frame, when given.
@@ -213,9 +276,9 @@ pub struct Settings {
     pub clips: Vec<ReferenceClip>,
     pub schedule: Schedule,
     pub sampler: Sampler,
-    /// The first steps, run on a canvas of half the width and height before the predicted clean
-    /// latent is enlarged and noised again to the next sigma.
+    /// Steps on a smaller video grid before returning to the full grid.
     pub draft_steps: usize,
+    draft: DraftGrid,
     pub steps: usize,
     pub seed: u64,
     pub shift_video: f32,
@@ -530,6 +593,15 @@ impl Settings {
                 picture.resize(reference_width, reference_height)
             })
             .collect();
+        let draft_steps = option_number(options, "draft-steps", 0)?;
+        let draft = DraftGrid::parse(options, &shape, draft_steps)?;
+        if draft.temporal.is_some()
+            && machines
+                .iter()
+                .any(|(_, units)| units & mmh3_core::worker::CAPABILITY_DIT_SHARD != 0)
+        {
+            return Err("temporal drafts need local DiT steps, since a worker session carries no frame times".into());
+        }
         let mut settings = Settings {
             shape,
             keyframes,
@@ -539,7 +611,8 @@ impl Settings {
             steps: schedule.steps(),
             schedule,
             sampler,
-            draft_steps: option_number(options, "draft-steps", 0)?,
+            draft_steps,
+            draft,
             seed: option_number(options, "seed", 0)? as u64,
             shift_video,
             shift_audio,
@@ -547,23 +620,11 @@ impl Settings {
             token,
         };
         if options.contains_key("latent-upscaler") {
-            if settings.draft_steps == 0 {
-                return Err("--latent-upscaler enlarges the draft of --draft-steps".into());
-            }
             crate::models::model_file(options, "latent-upscaler", &["latent_upscale_models"])?;
         }
         if settings.draft_steps > 0 {
             if settings.draft_steps >= settings.steps {
                 return Err("--draft-steps must leave at least one step at full size".into());
-            }
-            if !(width / 2).is_multiple_of(CANVAS_MULTIPLE)
-                || !(height / 2).is_multiple_of(CANVAS_MULTIPLE)
-            {
-                return Err(format!(
-                    "--draft-steps needs a width and height of multiples of {}",
-                    2 * CANVAS_MULTIPLE
-                )
-                .into());
             }
             if !(settings.keyframes.is_empty()
                 && settings.references.is_empty()
@@ -679,14 +740,11 @@ pub(crate) fn sample_video(
     let dwd = options.contains_key("dwd");
     if dwd
         && (has_references
-            || settings.draft_steps > 0
             || settings.sampler != Sampler::Euler
             || options.get("schedule") != Some(&"pih3")
             || options.get("attention") == Some(&"vsa"))
     {
-        return Err(
-            "--dwd needs the pi-H3 Euler schedule and FL2VA, with no draft steps or VSA".into(),
-        );
+        return Err("--dwd needs the pi-H3 Euler schedule and FL2VA, without VSA".into());
     }
     #[cfg(any(feature = "cuda", feature = "metal"))]
     let mut video_features = None;
@@ -902,14 +960,10 @@ pub(crate) fn sample_video(
     let shape = &settings.shape;
     let mut noise = NormalSampler::new(settings.seed);
     let (full_video_shape, audio_shape) = (shape.video_latent_shape(), shape.audio_latent_shape());
-    let video_shape = if settings.draft_steps > 0 {
-        let mut draft = full_video_shape.clone();
-        draft[2] /= 2;
-        draft[3] /= 2;
-        draft
-    } else {
-        full_video_shape.clone()
-    };
+    let video_shape = settings.draft.video_shape(shape);
+    if settings.draft_steps > 0 {
+        println!("draft video latent {video_shape:?} -> {full_video_shape:?}");
+    }
     let mut video = Tensor::new(
         video_shape.clone(),
         noise.samples(video_shape.iter().product()),
@@ -1025,32 +1079,21 @@ pub(crate) fn sample_video(
                     #[cfg(any(feature = "cuda", feature = "metal"))]
                     {
                         #[cfg(feature = "cuda")]
-                        let outputs = {
-                            let dit = dit
-                                .as_ref()
-                                .ok_or("a step to take here and no DiT to take it")?;
-                            if dwd && step + 1 == steps {
-                                let (outputs, features) =
-                                    dit.forward_dwd(&inputs, step_sparse.as_ref())?;
-                                video_features = Some(features);
-                                outputs
-                            } else {
-                                dit.forward(&inputs, &[], step_sparse.as_ref())?
-                            }
-                        };
+                        let model = dit.as_ref();
                         #[cfg(feature = "metal")]
-                        let outputs = {
-                            let prepared = prepared
-                                .as_ref()
-                                .ok_or("a step to take here and no DiT to take it")?;
-                            if dwd && step + 1 == steps {
-                                let (outputs, features) =
-                                    prepared.forward_dwd(&inputs, step_sparse.as_ref())?;
-                                video_features = Some(features);
-                                outputs
-                            } else {
-                                prepared.forward(&inputs, &[], step_sparse.as_ref())?
-                            }
+                        let model = prepared.as_ref();
+                        let model = model.ok_or("a step to take here and no DiT to take it")?;
+                        let outputs = if dwd && step + 1 == steps {
+                            let (outputs, features) =
+                                model.forward_dwd(&inputs, step_sparse.as_ref())?;
+                            video_features = Some(features);
+                            outputs
+                        } else if step < draft_steps
+                            && let Some(draft) = settings.draft.temporal
+                        {
+                            model.forward_temporal_draft(&inputs, step_sparse.as_ref(), draft)?
+                        } else {
+                            model.forward(&inputs, &[], step_sparse.as_ref())?
                         };
                         (whole_velocity(&outputs), outputs.routed_fraction)
                     }
@@ -1069,7 +1112,13 @@ pub(crate) fn sample_video(
                     *value -= sigma * slope;
                 }
                 let enlarged = Instant::now();
-                video = enlarge_draft(options, &video, full_video_shape[2], full_video_shape[3])?;
+                if let Some(draft) = settings.draft.temporal {
+                    video = draft.expand(&video)?;
+                }
+                if settings.draft.spatial {
+                    video =
+                        enlarge_draft(options, &video, full_video_shape[2], full_video_shape[3])?;
+                }
                 enlarging = enlarged.elapsed().as_secs_f64();
                 let fresh = noise.samples(video.data.len());
                 for (value, fresh) in video.data.iter_mut().zip(fresh) {
@@ -1799,4 +1848,50 @@ fn attention_precision(options: &HashMap<&str, &str>) -> u8 {
 #[cfg(not(feature = "cuda"))]
 fn attention_precision(_options: &HashMap<&str, &str>) -> u8 {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drafts_only_reduce_the_selected_axes() {
+        let shape = GenerationShape::new(640, 384, 73).unwrap();
+        let options = HashMap::new();
+        assert_eq!(
+            DraftGrid::parse(&options, &shape, 0)
+                .unwrap()
+                .video_shape(&shape),
+            [24, 22, 24, 40]
+        );
+        assert_eq!(
+            DraftGrid::parse(&options, &shape, 1)
+                .unwrap()
+                .video_shape(&shape),
+            [24, 22, 12, 20]
+        );
+        for (mode, expected) in [
+            ("spatial", [24, 22, 12, 20]),
+            ("temporal", [24, 12, 24, 40]),
+            ("both", [24, 12, 12, 20]),
+        ] {
+            let options = HashMap::from([("draft-mode", mode)]);
+            assert!(DraftGrid::parse(&options, &shape, 0).is_err());
+            let draft = DraftGrid::parse(&options, &shape, 1).unwrap();
+            assert_eq!(draft.video_shape(&shape), expected);
+        }
+    }
+
+    #[test]
+    fn temporal_drafts_only_need_a_time_axis_to_reduce() {
+        let shape = GenerationShape::new(672, 384, 73).unwrap();
+        let mut options = HashMap::from([("draft-mode", "temporal")]);
+        assert!(DraftGrid::parse(&options, &shape, 1).is_ok());
+        let short = GenerationShape::new(672, 384, 5).unwrap();
+        assert!(DraftGrid::parse(&options, &short, 1).is_err());
+        options.insert("latent-upscaler", "cnn");
+        assert!(DraftGrid::parse(&options, &shape, 1).is_err());
+        options.insert("draft-mode", "both");
+        assert!(DraftGrid::parse(&options, &shape, 1).is_err());
+    }
 }

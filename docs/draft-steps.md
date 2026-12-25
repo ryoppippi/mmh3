@@ -1,6 +1,6 @@
 # Draft steps
 
-`--draft-steps N` runs the first N steps of a generation on a canvas of half the width and height,
+By default, `--draft-steps N` runs the first N steps of a generation on a canvas of half the width and height,
 a quarter of the video tokens, and the rest at full size. The early steps of a few-step model settle
 the layout and the motion, and a smaller canvas is enough for that.
 
@@ -16,7 +16,7 @@ A half-size canvas of a 768p clip is shorter than the 12,288 tokens at which Sol
 the draft steps would run dense. They run Sol-Attn regardless, since their layout is redrawn at
 full size anyway.
 
-A run with [workers](distributed.md), and so the [server](server.md), opens one session for the
+A spatial draft with [workers](distributed.md), and so the [server](server.md), opens one session for the
 draft steps and another for the steps at full size, on the same connections.
 
 ## Generate
@@ -30,10 +30,30 @@ target/release/mmh3 generate --prompt-file prompt.txt --out out.mp4 \
   --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors
 ```
 
-The width and the height must be multiples of 64, so that the half-size canvas stays on the
+For spatial drafts the width and height must be multiples of 64, so that the half-size canvas stays on the
 32-pixel grid. Draft steps do not run with keyframes or references.
 
 `mmh3 image` takes `--draft-steps` and `--latent-upscaler` too, as [Image](image.md#faster) shows.
+
+## Temporal drafts
+
+Try a two-step pi-H3 DWD run on Metal with the first step at the usual resolution and
+about half the video tokens. The DWD refiner only sees the final, full-size step.
+
+```sh
+make generate LORA=pih3-dwd OUTPUT_OPTIONS="--draft-steps 1 --draft-mode temporal"
+```
+
+The 73-frame clip has 22 latent frames. A temporal draft keeps frames 0, 2, …, 20 and 21
+at their original positions relative to the audio. It interpolates the missing clean
+latents according to the time each latent covers, then adds noise for the next step.
+The draft needs more than two latent frames. The DiT steps run locally because worker
+sessions do not carry the selected frame times.
+
+Use `--draft-mode both` to reduce time and space together, for example at 640×384.
+The temporal interpolation runs before the spatial upscaler. Only `spatial` and `both`
+accept `--latent-upscaler`. These modes change the sample. Check motion, especially fast
+actions, and audio synchronisation before using temporal drafts for a final clip.
 
 ## Latent upscaler
 
