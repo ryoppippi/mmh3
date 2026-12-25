@@ -57,6 +57,34 @@ The temporal interpolation runs before the spatial upscaler. Only `spatial` and 
 accept `--latent-upscaler`. These modes change the sample. Check motion, especially fast
 actions, and audio synchronisation before using temporal drafts for a final clip.
 
+## Preview and resume
+
+Use the same generation settings for the two commands. For example, with the two-step
+[pi-H3 DWD](pih3.md) patch **and** a video VAE in the models directory:
+
+```sh
+set -- --models models --width 640 --height 384 --frames 73 --seed 1 \
+  --schedule pih3 --steps 2 --dwd minimax_h3_pih3_2step_dwd.safetensors \
+  --attention sol --sparse-start 0 --draft-steps 1 --draft-mode both
+target/release/mmh3 generate "$@" --prompt "A small red boat drifts under a stone bridge." \
+  --save-draft boat.safetensors --out preview.mp4
+target/release/mmh3 generate "$@" --resume-draft boat.safetensors --out final.mp4 \
+  --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors
+```
+
+The preview shows the clean prediction at 320×192 over the full 73 frames. It can show
+strong artefacts at this early step. Use it to judge composition and motion. It needs the
+video VAE even with DWD, since the refiner needs the features of the final step.
+The draft checkpoint keeps the prompt embeddings, video, audio, audio velocity and random
+stream. Treat it as private. Saving refuses to overwrite a draft. These file options belong
+to `mmh3 generate` only.
+
+Resuming skips the text encoder and the draft steps. The dimensions, schedule, seed,
+draft settings, DiT and adapters must agree. The checkpoint compares models by the same
+sampled digests as workers. It never supplies a file path. For a repeatable comparison
+keep the same precision and attention options. Spatial enlargement runs only when
+finishing the video, so the choice of upscaler can wait until then.
+
 ## Latent upscaler
 
 [LBH-123-AI's latent upscaler](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler) is a 3D
