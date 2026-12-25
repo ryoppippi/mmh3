@@ -72,7 +72,8 @@ target/release/mmh3 generate "$@" --resume-draft boat.safetensors --out final.mp
   --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors
 ```
 
-The preview shows the clean prediction at 320×192 over the full 73 frames. It needs the
+The preview shows the clean prediction at 320×192 over the full 73 frames. It can show
+strong artefacts at this early step. Use it to judge composition and motion. It needs the
 video VAE even with DWD, since the refiner needs the features of the final step.
 The draft checkpoint keeps the prompt embeddings, video, audio, audio velocity and random
 stream. Treat it as private. Saving refuses to overwrite a draft. These file options belong

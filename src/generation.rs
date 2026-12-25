@@ -487,6 +487,9 @@ impl Settings {
         }
         let shift_video = option_float(options, "shift-video", 12.0)?;
         let shift_audio = option_float(options, "shift-audio", 3.0)?;
+        if shift_video <= 0.0 || shift_audio <= 0.0 {
+            return Err("--shift-video and --shift-audio must both be positive".into());
+        }
         let schedule = match options.get("schedule").copied().unwrap_or("uniform") {
             "uniform" => {
                 let steps = option_number(options, "steps", 20)?;
@@ -512,6 +515,14 @@ impl Settings {
                 );
             }
         };
+        if schedule
+            .video
+            .iter()
+            .chain(&schedule.audio)
+            .any(|s| !(0.0..=1.0).contains(s))
+        {
+            return Err("the shifts must give finite sigmas between zero and one".into());
+        }
         let sampler = match options.get("sampler").copied().unwrap_or("euler") {
             "euler" => Sampler::Euler,
             "renoise" => Sampler::Renoise,
@@ -1149,7 +1160,7 @@ pub(crate) fn sample_video(
                 };
                 if let Some(path) = options.get("save-draft") {
                     draft.save(Path::new(path), options, settings, &context)?;
-                    println!("saved the draft after {} steps to {path}", step + 1);
+                    println!("saved the draft at step {}/{steps} to {path}", step + 1);
                     #[cfg(feature = "cuda")]
                     save_algorithm_cache();
                     let (video, audio) = draft.preview(settings);

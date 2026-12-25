@@ -36,19 +36,54 @@ pub(super) fn validate(
     {
         return Err(format!("draft already exists: {path}").into());
     }
-    if let (Some(out), Some(draft)) = (options.get("out"), save.or(resume)) {
-        let normalise = |path: &str| -> std::io::Result<_> {
-            let path = std::path::absolute(path)?;
-            match (path.parent(), path.file_name()) {
-                (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),
-                _ => Ok(path),
-            }
-        };
-        if normalise(out)? == normalise(draft)? {
-            return Err("the draft checkpoint and output video need different paths".into());
-        }
+    if let Some(path) = resume
+        && !Path::new(path).is_file()
+    {
+        return Err(format!("--resume-draft needs an existing file: {path}").into());
+    }
+    if let Some(path) = save.or(resume) {
+        check_output(options, Path::new(path))?;
     }
     Ok(())
+}
+
+fn check_output(options: &HashMap<&str, &str>, draft: &Path) -> Result<(), Box<dyn Error>> {
+    let Some(out) = options.get("out").map(Path::new) else {
+        return Ok(());
+    };
+    let normalise = |path: &Path| -> std::io::Result<_> {
+        let path = std::path::absolute(path)?;
+        match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),
+            _ => Ok(path),
+        }
+    };
+    let same = if draft.try_exists()? && out.try_exists()? {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (a, b) = (draft.metadata()?, out.metadata()?);
+            (a.dev(), a.ino()) == (b.dev(), b.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            draft.canonicalize()? == out.canonicalize()?
+        }
+    } else {
+        normalise(out)? == normalise(draft)?
+    };
+    if same {
+        return Err("the draft checkpoint and output video need different paths".into());
+    }
+    Ok(())
+}
+
+fn check_values(name: &str, data: &[f32]) -> Result<(), String> {
+    if data.iter().all(|value| value.is_finite()) {
+        Ok(())
+    } else {
+        Err(format!("non-finite draft {name} tensor"))
+    }
 }
 
 fn metadata(
@@ -124,19 +159,24 @@ impl Draft {
             .iter()
             .map(|(k, v)| (*k, v.as_str()))
             .collect::<Vec<_>>();
+        let tensors = [
+            (
+                "video",
+                self.video.shape.as_slice(),
+                self.video.data.as_slice(),
+            ),
+            ("audio", &self.audio.shape, &self.audio.data),
+            ("audio_velocity", &self.audio.shape, &self.audio_velocity),
+            ("context", &context.shape, &context.data),
+        ];
+        for (name, _, data) in tensors {
+            check_values(name, data)?;
+        }
         let temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("invalid draft path")?)?;
-        write_f32(
-            temp.path(),
-            &[
-                ("video", &self.video.shape, &self.video.data),
-                ("audio", &self.audio.shape, &self.audio.data),
-                ("audio_velocity", &self.audio.shape, &self.audio_velocity),
-                ("context", &context.shape, &context.data),
-            ],
-            &fields,
-        )?;
+        write_f32(temp.path(), &tensors, &fields)?;
         temp.persist_noclobber(path)?;
-        Ok(())
+        // Case and Unicode aliases may only resolve to the same file once it exists.
+        check_output(options, path)
     }
 
     pub fn load(
@@ -168,9 +208,7 @@ impl Draft {
                 return Err(format!("invalid draft {name} tensor"));
             }
             let tensor = Tensor::load(&file, info)?;
-            if !tensor.data.iter().all(|value| value.is_finite()) {
-                return Err(format!("non-finite draft {name} tensor"));
-            }
+            check_values(name, &tensor.data)?;
             Ok(tensor)
         };
         let tokens = file
@@ -267,12 +305,17 @@ mod tests {
                 Tensor::new(shape.clone(), noise.samples(shape.iter().product()))
             };
             let context = tensor(vec![3, 4]);
-            let draft = Draft {
+            let mut draft = Draft {
                 video: tensor(shape.video_latent_shape()),
                 audio: tensor(shape.audio_latent_shape()),
                 audio_velocity: tensor(shape.audio_latent_shape()).data,
                 noise,
             };
+            let finite = draft.audio_velocity[0];
+            draft.audio_velocity[0] = f32::INFINITY;
+            assert!(draft.save(&path, &options, &settings, &context).is_err());
+            assert!(!path.exists());
+            draft.audio_velocity[0] = finite;
             draft.save(&path, &options, &settings, &context).unwrap();
             assert!(draft.save(&path, &options, &settings, &context).is_err());
             let (loaded, restored) = Draft::load(&path, &options, &settings, 4).unwrap();
@@ -291,17 +334,39 @@ mod tests {
     }
 
     #[test]
+    fn invalid_shifts_cannot_start_a_draft() {
+        for flag in ["shift-video", "shift-audio"] {
+            for value in ["0", "-1", "1e-20"] {
+                let mut options = options();
+                options.insert(flag, value);
+                assert!(Settings::parse(&options, &[]).is_err(), "{flag} {value}");
+            }
+        }
+    }
+
+    #[test]
     fn a_resume_never_accepts_another_prompt_or_a_missing_boundary() {
         let mut options = options();
-        options.insert("resume-draft", "draft.safetensors");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.safetensors");
+        let name = path.to_str().unwrap();
+        options.insert("resume-draft", name);
+        assert!(Settings::parse(&options, &[]).is_err());
+        std::fs::write(&path, b"draft").unwrap();
+        assert!(Settings::parse(&options, &[]).is_ok());
         for key in ["prompt", "prompt-file", "context", "save-draft", "out"] {
-            options.insert(key, "draft.safetensors");
+            options.insert(key, name);
             assert!(Settings::parse(&options, &[]).is_err(), "{key}");
             options.remove(key);
         }
-        options.insert("out", "./draft.safetensors");
-        assert!(Settings::parse(&options, &[]).is_err());
-        options.remove("out");
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias.mp4");
+            std::fs::hard_link(&path, &alias).unwrap();
+            let mut with_alias = options.clone();
+            with_alias.insert("out", alias.to_str().unwrap());
+            assert!(Settings::parse(&with_alias, &[]).is_err());
+        }
         options.remove("draft-steps");
         assert!(Settings::parse(&options, &[]).is_err());
     }
