@@ -18,7 +18,7 @@ use crate::video::{ReferenceClip, block_seconds};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::video::{block_frames, load_clip};
 use mmh3_core::dit::sampler::{Sampler, Schedule};
-use mmh3_core::dit::sparse::{SparseAttention, SparseMethod};
+use mmh3_core::dit::sparse::SparseMethod;
 use mmh3_core::generation::{CANVAS_MULTIPLE, GenerationShape};
 use mmh3_core::safetensors::SafeTensors;
 use mmh3_core::tensor::Tensor;
@@ -64,6 +64,7 @@ pub const OPTIONS: &[&str] = &[
     "attention-precision",
     "linear-precision",
     "sparse-tau",
+    "sparse-min-tokens",
     "sparse-start",
     "vsa-sparsity",
     "veda-predictor",
@@ -939,15 +940,7 @@ pub(crate) fn sample_video(
         .chain(std::iter::once(draft_steps..steps));
     let mut workers = prepared_workers;
     for phase in phases {
-        // Draft steps fall short of the length below which Sol-Attn stays dense, which keeps a
-        // small canvas exact. Their layout is redrawn at full size, so they go sparse anyway.
-        let sparse = match sparse {
-            Some(sparse) if phase.end <= settings.draft_steps => Some(SparseAttention {
-                min_tokens: 0,
-                ..sparse
-            }),
-            sparse => sparse,
-        };
+        let sparse = crate::models::phase_attention(options, sparse, phase.end <= draft_steps);
         // A machine that can take a share of every step, and a run whose shape one can be cut out
         // of.
         let mut target = shard_target(
