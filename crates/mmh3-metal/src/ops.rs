@@ -53,6 +53,18 @@ const TENSOR_ATTENTION_QUERIES: usize = 64;
 /// Output rows and columns one threadgroup of `mpp_int8` or `mpp_fp16` answers.
 const PRODUCT_TILE: (usize, usize) = (128, 64);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwiGlu {
+    Interleaved,
+    Halves,
+}
+
+impl SwiGlu {
+    pub(crate) fn fits(outputs: usize) -> bool {
+        outputs.is_multiple_of(INT8_GROUP.1)
+    }
+}
+
 /// What a product of INT8 weights does to its result besides restoring the rows' scales. Each
 /// step is a pass over the whole output when it runs on its own, so the products on the matrix
 /// units and the MPS product's one pass after it take them all at once.
@@ -68,10 +80,8 @@ pub(crate) struct Finish<'a> {
     /// A LoRA whose up projection is still to run. The products on the matrix units run it a tile
     /// at a time, so its output is never written whole.
     pub lora: Option<Lora<'a>>,
-    /// SwiGLU of the result, whose outputs alternate 16 gates and their 16 up values, as
-    /// `Weights::interleave_swiglu` orders a layer's: half as many outputs, and only the INT8
-    /// product on the matrix units takes it.
-    pub swiglu: bool,
+    /// The order of a gated product's weights. Its two fragments write one fragment of outputs.
+    pub swiglu: Option<SwiGlu>,
 }
 
 /// The result of a LoRA's down projection, `mid`, and the FP16 weights of its up projection, with
@@ -94,10 +104,10 @@ impl Finish<'_> {
                 .lora
                 .as_ref()
                 .is_some_and(|l| l.mid.rows != rows || l.up.0.bytes != outputs * l.mid.cols * 2)
-            || (self.swiglu
+            || (self.swiglu.is_some()
                 && (self.addend.is_some()
-                    || self.lora.is_some()
-                    || !outputs.is_multiple_of(INT8_GROUP.1)))
+                    || (self.swiglu == Some(SwiGlu::Interleaved) && self.lora.is_some())
+                    || !SwiGlu::fits(outputs)))
         {
             return Err(Error::new("product finish shapes mismatch".into()));
         }
@@ -109,7 +119,7 @@ impl Finish<'_> {
             | (self.bias.is_some() as u32) << 1
             | (self.addend.is_some() as u32) << 2
             | (self.lora.is_some() as u32) << 3
-            | (self.swiglu as u32) << 4
+            | (self.swiglu.is_some() as u32) << 4
     }
 
     /// The LoRA's up projection run whole and added to the addend, for a product that cannot run
@@ -128,7 +138,7 @@ impl Finish<'_> {
     /// The same steps, a pass each, for a product that cannot take them itself.
     pub(crate) fn apply(self, mut result: Array) -> Result<Array> {
         self.check(result.rows, result.cols)?;
-        if self.swiglu {
+        if self.swiglu.is_some() {
             return Err(Error::new("SwiGLU is the INT8 product's own".into()));
         }
         let this = self.lora_into_addend(result.cols)?;
@@ -521,7 +531,7 @@ impl Array {
         finish: Finish,
     ) -> Result<Self> {
         finish.check(rows, outputs)?;
-        if finish.swiglu && precision != LinearPrecision::Int8 {
+        if finish.swiglu.is_some() && precision != LinearPrecision::Int8 {
             return Err(Error::new("SwiGLU is the INT8 product's own".into()));
         }
         let finish = if precision == LinearPrecision::MpsFp16 {
@@ -581,7 +591,7 @@ impl Array {
         };
         let out = match finish.addend {
             Some(addend) => addend,
-            None if finish.swiglu => Self::empty(device, rows, outputs / 2)?,
+            None if finish.swiglu.is_some() => Self::empty(device, rows, outputs / 2)?,
             None => Self::empty(device, rows, outputs)?,
         };
         device.run(
@@ -591,9 +601,15 @@ impl Array {
                 && outputs >= INT8_GROUP.1
                 && cols.is_multiple_of(INT8_PRODUCT_DEPTH)
             {
-                "mpp_int8_inside"
+                match finish.swiglu {
+                    Some(SwiGlu::Halves) => "mpp_int8_halves_inside",
+                    _ => "mpp_int8_inside",
+                }
             } else {
-                "mpp_int8"
+                match finish.swiglu {
+                    Some(SwiGlu::Halves) => "mpp_int8_halves",
+                    _ => "mpp_int8",
+                }
             },
             &[
                 packed,
@@ -2184,6 +2200,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn swiglu_of_two_halves_matches_a_separate_pass_with_and_without_lora() {
+        let device = Device::new().unwrap();
+        if !device.supports_tensor_ops() {
+            return;
+        }
+        for (rows, outputs, cols, rank) in
+            [(37, 96, 256, 20), (151, 160, 512, 32), (128, 256, 768, 0)]
+        {
+            let array = |m, n| {
+                let values: Vec<_> = (0..m * n)
+                    .map(|i| ((i * 43 + 5) % 97) as f32 / 53.0 - 0.9)
+                    .collect();
+                Array::from_f32(&device, m, n, &values).unwrap()
+            };
+            let bytes: Vec<u8> = (0..outputs * cols).map(|i| (i * 37 % 251) as u8).collect();
+            let weight = device.alloc(bytes.len(), Some(&bytes)).unwrap();
+            let input = array(rows, cols)
+                .pack(Packing::Rotate, LinearPrecision::Int8)
+                .unwrap();
+            let scales = Array::from_f32(
+                &device,
+                1,
+                outputs,
+                &(0..outputs)
+                    .map(|i| (i % 7 + 1) as f32 * 0.001)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let bias = array(1, outputs);
+            let bytes: Vec<_> = (0..outputs * rank)
+                .flat_map(|i| f32_to_f16((i % 17) as f32 * 0.013).to_le_bytes())
+                .collect();
+            let up = (rank != 0).then(|| device.alloc(bytes.len(), Some(&bytes)).unwrap());
+            let product = |swiglu| {
+                input
+                    .product(
+                        &weight,
+                        outputs,
+                        Finish {
+                            scales: Some(&scales),
+                            bias: Some(&bias),
+                            lora: up.as_ref().map(|up| Lora {
+                                mid: array(rows, rank),
+                                up,
+                            }),
+                            swiglu,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+            };
+            let expected = product(None).swiglu().unwrap().to_f32().unwrap();
+            let actual = product(Some(SwiGlu::Halves)).to_f32().unwrap();
+            assert_eq!(actual.len(), rows * outputs / 2);
+            assert!(actual.iter().all(|x| x.is_finite()));
+            assert_eq!(actual, expected, "{rows} rows, rank {rank}");
+        }
+    }
+
     /// The INT8 product of a SwiGLU layer whose rows alternate 16 gates and their 16 up rows
     /// writes, to the bit, SwiGLU of the product of the layer as it was, whether its rows fill
     /// whole groups or not; so does swiglu_interleaved after the product without it.
@@ -2249,7 +2325,7 @@ mod tests {
                     &weight,
                     outputs,
                     LinearPrecision::Int8,
-                    finish(&scales, &biases, false),
+                    finish(&scales, &biases, None),
                 )
                 .unwrap()
                 .swiglu()
@@ -2259,7 +2335,11 @@ mod tests {
             let fused = x
                 .pack(Packing::Rotate, LinearPrecision::Int8)
                 .unwrap()
-                .product(&reordered, outputs, finish(&scales_in, &biases_in, true))
+                .product(
+                    &reordered,
+                    outputs,
+                    finish(&scales_in, &biases_in, Some(SwiGlu::Interleaved)),
+                )
                 .unwrap()
                 .to_f32()
                 .unwrap();
@@ -2269,7 +2349,7 @@ mod tests {
                     &reordered,
                     outputs,
                     LinearPrecision::Int8,
-                    finish(&scales_in, &biases_in, false),
+                    finish(&scales_in, &biases_in, None),
                 )
                 .unwrap()
                 .swiglu_interleaved()
@@ -2744,7 +2824,7 @@ mod tests {
                         mid: upload(&mid, rows, rank),
                         up: &up_buffer,
                     }),
-                    swiglu: false,
+                    swiglu: None,
                 },
             )
             .unwrap()
