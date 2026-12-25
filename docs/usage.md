@@ -90,6 +90,11 @@ through ffmpeg on a GPU or in a container without NVENC.
 - `--attention-precision bf16|int8-fp8` (default `bf16`): INT8 QK / FP8 PV in the DiT, with FP32
   softmax and accumulation. Changes generated details.
 - `--sparse-tau X` (default 1.3): Sol-Attn's routing threshold. Higher is sparser.
+- `--sparse-min-tokens N` sets the minimum sequence length for `--attention sol`. The count
+  includes text, audio, video and conditions. The default is 12,288 at full size and zero for
+  draft steps. An explicit value applies to both. Use zero with `--sparse-start 0` to try
+  Sol-Attn on every step, even on a short clip. Routing can cost more than it saves and
+  changes the sample.
 - `--sparse-start X` (default 0.2 for Sol-Attn, 0 for VSA): Fraction of the steps that stay dense
   before the sparse attention starts.
 - `--vsa-sparsity X` (default 0.9): Fraction of the video tiles VSA leaves out for each query tile.

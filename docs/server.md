@@ -79,7 +79,7 @@ is a file longer than the server takes. See [Usage](usage.md) for what the optio
 
 `POST /v1/images` takes an image to generate with [Image](image.md) the same way. Its fields are the
 options of `mmh3 image` about what to generate: `prompt`, `prompt-file`, `reference`, `width`,
-`height`, `min-generation-area`, `seed`, `attention-precision`, `attention`, `sparse-tau`,
+`height`, `min-generation-area`, `seed`, `attention-precision`, `attention`, `sparse-tau`, `sparse-min-tokens`,
 `sparse-start`, `draft-steps`, `latent-upscaler`, `renoise-sigma`, `steps`, `shift`, `patch`,
 `lora`, `lora-strength` and `lora-mode`. `latent-upscaler`, `patch` and `lora` take the name of a
 file in the models directory as a video's do. A field that starts with `<`, as a prompt that refers
