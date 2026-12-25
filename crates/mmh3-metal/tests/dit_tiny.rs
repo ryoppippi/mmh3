@@ -176,6 +176,40 @@ fn audio_frames(audio: &Tensor, count: usize) -> Tensor {
 }
 
 #[test]
+fn temporal_draft_preserves_the_audio_grid_and_changes_video_positions() {
+    use mmh3_core::dit::draft::TemporalDraft;
+    let file = SafeTensors::open(Path::new(FIXTURE)).unwrap();
+    let dit = MetalDit::load(&file, "weight.").unwrap();
+    let inputs = DitInputs {
+        video: unbatched(tensor(&file, "input.video")),
+        audio: unbatched(tensor(&file, "input.audio")),
+        context: unbatched(tensor(&file, "input.context")),
+        context_modalities: Vec::new(),
+        keyframes: Vec::new(),
+        references: Vec::new(),
+        sigma: 0.75,
+        shift_video: 3.0,
+        shift_audio: 3.0,
+    };
+    let prepared = dit.prepare_text(&inputs.context).unwrap();
+    let full = prepared.forward(&inputs, &[], None).unwrap();
+    let draft = TemporalDraft::new(2 * inputs.video.shape[1] - 1).unwrap();
+    let coarse = prepared
+        .forward_temporal_draft(&inputs, None, draft)
+        .unwrap();
+    assert_eq!(coarse.video.len(), inputs.video.data.len());
+    assert_eq!(coarse.audio.len(), inputs.audio.data.len());
+    assert!(
+        coarse
+            .audio
+            .iter()
+            .chain(&coarse.video)
+            .all(|v| v.is_finite())
+    );
+    assert!(video_change(&full.video, &coarse.video) > 1e-6);
+}
+
+#[test]
 fn follows_the_cpu_reference_with_keyframes() {
     use mmh3_core::dit::inputs::Keyframe;
     use mmh3_core::dit::timestep::Modality;

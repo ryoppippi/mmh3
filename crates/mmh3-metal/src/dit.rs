@@ -13,7 +13,8 @@ use crate::{
 use mmh3_core::{
     dit::{
         config::DitConfig,
-        inputs::DitInputs,
+        draft::TemporalDraft,
+        inputs::{DitInputs, VideoPass},
         latent::{pack_audio, patchify_video, unpack_audio, unpatchify_video},
         layout::{PackedLayout, SegmentKind},
         sparse::{SparseMethod, SparseSinks},
@@ -75,9 +76,32 @@ impl PreparedText<'_> {
         sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
     ) -> Result<DitOutput> {
         self.check_context(inputs)?;
-        let (output, _) = self
-            .model
-            .forward_inner(inputs, capture, sparse, &self.text, None, false)?;
+        let (output, _) = self.model.forward_inner(
+            inputs,
+            capture,
+            sparse,
+            &self.text,
+            None,
+            VideoPass::Velocity,
+        )?;
+        Ok(output)
+    }
+
+    pub fn forward_temporal_draft(
+        &self,
+        inputs: &DitInputs,
+        sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
+        draft: TemporalDraft,
+    ) -> Result<DitOutput> {
+        self.check_context(inputs)?;
+        let (output, _) = self.model.forward_inner(
+            inputs,
+            &[],
+            sparse,
+            &self.text,
+            None,
+            VideoPass::TemporalDraft(draft),
+        )?;
         Ok(output)
     }
 
@@ -90,7 +114,7 @@ impl PreparedText<'_> {
         self.check_context(inputs)?;
         let (output, features) =
             self.model
-                .forward_inner(inputs, &[], sparse, &self.text, None, true)?;
+                .forward_inner(inputs, &[], sparse, &self.text, None, VideoPass::Dwd)?;
         Ok((output, features.expect("a DWD step returns video features")))
     }
 
@@ -795,8 +819,14 @@ impl MetalDit {
         sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
     ) -> Result<DitOutput> {
         let prepared = self.prepare_text(&inputs.context)?;
-        let (mut output, _) =
-            self.forward_inner(inputs, capture, sparse, &prepared.text, None, false)?;
+        let (mut output, _) = self.forward_inner(
+            inputs,
+            capture,
+            sparse,
+            &prepared.text,
+            None,
+            VideoPass::Velocity,
+        )?;
         output.text_states = prepared.text.to_f32()?;
         Ok(output)
     }
@@ -813,8 +843,14 @@ impl MetalDit {
     ) -> Result<VelocityRows> {
         let prepared = self.prepare_text(&inputs.context)?;
         let rows = context.shard.own_tokens();
-        let (out, _) =
-            self.forward_inner(inputs, &[], sparse, &prepared.text, Some(context), false)?;
+        let (out, _) = self.forward_inner(
+            inputs,
+            &[],
+            sparse,
+            &prepared.text,
+            Some(context),
+            VideoPass::Velocity,
+        )?;
         Ok(VelocityRows {
             rows,
             video: out.video,
@@ -849,7 +885,7 @@ impl MetalDit {
         sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
         text: &Array,
         mut shard: Option<&mut ShardContext>,
-        dwd: bool,
+        pass: VideoPass,
     ) -> Result<(DitOutput, Option<DwdFeatures>)> {
         let c = &self.config;
         if inputs.context.shape.len() != 2
@@ -873,6 +909,7 @@ impl MetalDit {
 
         let w = &self.weights;
         let width = c.hidden;
+        let dwd = pass == VideoPass::Dwd;
         if dwd
             && (width != mmh3_core::dwd::INPUT
                 || w.shape("dwd_norm_out.linear.weight")? != [2 * width, c.adaln_rank]
@@ -882,7 +919,10 @@ impl MetalDit {
         }
         let d = &w.device;
         let upload = |values: &[f32], cols| Array::from_f32(d, values.len() / cols, cols, values);
-        let layout = PackedLayout::for_inputs(inputs);
+        let mut layout = PackedLayout::for_inputs(inputs);
+        if let VideoPass::TemporalDraft(draft) = pass {
+            draft.position(&mut layout).map_err(Error::new)?;
+        }
         let method = sparse
             .filter(|settings| layout.len() >= settings.min_tokens)
             .map(|settings| settings.method);
