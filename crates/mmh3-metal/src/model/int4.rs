@@ -11,16 +11,16 @@ use std::collections::HashMap;
 impl Weights {
     pub(crate) fn load_int4(file: &SafeTensors, prefix: &str) -> Result<Self> {
         let mut matrices = Vec::new();
-        let mut bytes = 0;
+        let mut bytes = 0usize;
         for info in file.tensors() {
             let Some(name) = info.name.strip_prefix(prefix) else {
                 continue;
             };
             if name.starts_with("blocks.") && info.dtype == DType::I8 {
                 matrices.push((name, info));
-                bytes += Int4::bytes(info.byte_count());
+                bytes = bytes.saturating_add(Int4::bytes(info.byte_count()));
             } else {
-                bytes += info.byte_count();
+                bytes = bytes.saturating_add(info.byte_count());
             }
         }
         if matrices.is_empty() {
@@ -28,13 +28,6 @@ impl Weights {
                 "INT4 needs a DiT with INT8 ConvRot blocks".into(),
             ));
         }
-        if !crate::streaming::fits(bytes)? {
-            return Err(Error::out_of_memory(format!(
-                "the packed DiT's {bytes} bytes do not fit in the GPU's share of memory"
-            )));
-        }
-        let names: std::collections::HashSet<_> = matrices.iter().map(|&(name, _)| name).collect();
-        let mut weights = Self::load_leaving(file, prefix, |_| true, |name| names.contains(name))?;
         let mut files = Files::default();
         let mut units = Vec::with_capacity(matrices.len());
         for &(name, info) in &matrices {
@@ -52,6 +45,14 @@ impl Weights {
         // the page cache here would briefly need more memory than loading the original DiT.
         let order = 0..units.len();
         let mut stream = Stream::new("INT8 matrices", files, units, order.clone().collect());
+        let staging = stream.staging_bytes();
+        if !crate::streaming::fits(bytes.saturating_add(staging))? {
+            return Err(Error::out_of_memory(format!(
+                "the packed DiT ({bytes} bytes) and its loading buffers ({staging} bytes) do not fit in the GPU's share of memory"
+            )));
+        }
+        let names: std::collections::HashSet<_> = matrices.iter().map(|&(name, _)| name).collect();
+        let mut weights = Self::load_leaving(file, prefix, |_| true, |name| names.contains(name))?;
         let mut pass = stream.pass(&weights, order)?;
         let mut packed = HashMap::with_capacity(matrices.len());
         for (index, (name, _)) in matrices.into_iter().enumerate() {

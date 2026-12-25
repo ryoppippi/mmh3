@@ -40,7 +40,7 @@ pub(crate) fn unit(name: &str) -> Unit {
 
 /// Whether `bytes` more fit in the GPU's share of memory beside the headroom.
 pub(crate) fn fits(bytes: usize) -> Result<bool> {
-    Ok(free_bytes()? >= bytes + HEADROOM)
+    Ok(free_bytes()? >= bytes.saturating_add(HEADROOM))
 }
 
 /// A failure to read a unit, which says what it could not read.
@@ -207,6 +207,10 @@ impl Stream {
         self.units.iter().map(Unit::bytes).max().unwrap_or(0)
     }
 
+    pub(crate) fn staging_bytes(&self) -> usize {
+        self.largest().saturating_mul(REGIONS)
+    }
+
     /// Starts the thread, the first time a unit is read.
     fn start(&mut self) -> Result<()> {
         if self.loader.is_none() {
@@ -285,7 +289,10 @@ impl Stream {
         self.start()?;
         // The regions units read on the way take turns in, and one more for a region Metal has not
         // let go of yet, besides what the call computes in.
-        let reserved = work + (REGIONS + 1) * self.largest() + HEADROOM;
+        let reserved = work
+            .saturating_add(self.staging_bytes())
+            .saturating_add(self.largest())
+            .saturating_add(HEADROOM);
         let mut room = match self.keeps {
             true => free_bytes()?.saturating_sub(reserved),
             false => 0,
