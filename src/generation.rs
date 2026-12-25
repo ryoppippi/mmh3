@@ -600,7 +600,7 @@ impl Settings {
                 .iter()
                 .any(|(_, units)| units & mmh3_core::worker::CAPABILITY_DIT_SHARD != 0)
         {
-            return Err("temporal drafts need local DiT steps, since a worker session carries no frame times".into());
+            return Err("temporal drafts need local DiT steps because worker sessions carry no frame times. Use mmh3 generate with local steps or a single-device DWD request".into());
         }
         let mut settings = Settings {
             shape,
@@ -1880,6 +1880,19 @@ mod tests {
             let draft = DraftGrid::parse(&options, &shape, 1).unwrap();
             assert_eq!(draft.video_shape(&shape), expected);
         }
+    }
+
+    #[test]
+    fn temporal_drafts_refuse_step_workers_before_opening_a_session() {
+        let options = HashMap::from([("draft-mode", "temporal"), ("draft-steps", "1")]);
+        let arguments =
+            ["--worker", "localhost:7834", "--worker-units", "steps"].map(str::to_owned);
+        let error = Settings::parse(&options, &arguments).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("worker sessions carry no frame times")
+        );
     }
 
     #[test]

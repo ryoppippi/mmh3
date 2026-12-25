@@ -12,9 +12,9 @@ clean latent that step predicts, enlarges it to the full canvas with the
 seed. The steps after it run at full size and draw the details. The audio latent does not depend on
 the canvas and goes through every step as it is.
 
-A half-size canvas of a 768p clip is shorter than the 12,288 tokens at which Sol-Attn starts, so
-the draft steps would run dense. They run Sol-Attn regardless, since their layout is redrawn at
-full size anyway.
+With `--attention sol`, draft steps use a minimum of zero tokens by default, so even a
+small draft can use Sol-Attn after `--sparse-start`. An explicit `--sparse-min-tokens`
+applies to the draft and full-size steps alike.
 
 A spatial draft with [workers](distributed.md), and so the [server](server.md), opens one session for the
 draft steps and another for the steps at full size, on the same connections.
@@ -48,7 +48,9 @@ The 73-frame clip has 22 latent frames. A temporal draft keeps frames 0, 2, …,
 at their original positions relative to the audio. It interpolates the missing clean
 latents according to the time each latent covers, then adds noise for the next step.
 The draft needs more than two latent frames. The DiT steps run locally because worker
-sessions do not carry the selected frame times.
+sessions do not carry the selected frame times. The server uses such a session even
+on one GPU unless the request uses `dwd`. For temporal drafts without DWD, use
+`mmh3 generate` with local steps.
 
 Use `--draft-mode both` to reduce time and space together, for example at 640×384.
 The temporal interpolation runs before the spatial upscaler. Only `spatial` and `both`

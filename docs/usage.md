@@ -79,7 +79,8 @@ through ffmpeg on a GPU or in a container without NVENC.
 - `--draft-mode spatial|temporal|both` chooses which axes shrink. The default, `spatial`,
   halves the width and height. Experimental `temporal` keeps every other video latent and
   the last one, and `both` also halves the width and height. Temporal drafts need local DiT
-  steps. The audio always runs at full length.
+  steps. A server uses a worker even on one GPU unless the request uses `dwd`, so temporal
+  drafts on the server require `dwd`. The audio always runs at full length.
 - `--latent-upscaler FILE` (default none): The latent upscaler that enlarges the draft of
   `--draft-steps`, a path or a file name in `latent_upscale_models` of the models directory, such as
   `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`. Without it, the draft is enlarged
