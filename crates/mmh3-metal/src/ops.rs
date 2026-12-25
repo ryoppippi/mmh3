@@ -92,6 +92,17 @@ pub(crate) struct Lora<'a> {
 }
 
 impl Finish<'_> {
+    fn packed_width(&self, rows: usize, cols: usize, outputs: usize) -> Option<usize> {
+        let fits = |m: usize, n| m.checked_mul(n).is_some_and(|len| len <= i32::MAX as usize);
+        // SwiGLU reads both halves of the weights but only indexes the gated result.
+        let width = if self.swiglu.is_some() {
+            outputs / 2
+        } else {
+            outputs
+        };
+        (fits(rows, cols) && fits(outputs, cols) && fits(rows, width)).then_some(width)
+    }
+
     fn check(&self, rows: usize, outputs: usize) -> Result<()> {
         let vector = |v: Option<&Array>| v.is_none_or(|v| v.shape() == [1, outputs]);
         if !vector(self.scales)
@@ -410,11 +421,7 @@ impl Array {
         // quantized input is [-127,127], checkpoint weights can contain -128.
         if precision == LinearPrecision::Fp32
             || self.len() > i32::MAX as usize
-            || outputs * cols > i32::MAX as usize
-            || self
-                .rows
-                .checked_mul(outputs)
-                .is_none_or(|n| n > i32::MAX as usize)
+            || finish.packed_width(self.rows, cols, outputs).is_none()
             || (precision == LinearPrecision::Int8 && cols > i32::MAX as usize / (127 * 128))
         {
             let input = match packing {
@@ -531,6 +538,9 @@ impl Array {
         finish: Finish,
     ) -> Result<Self> {
         finish.check(rows, outputs)?;
+        let width = finish
+            .packed_width(rows, cols, outputs)
+            .ok_or_else(|| Error::new("packed matrix too large".into()))?;
         if finish.swiglu.is_some() && precision != LinearPrecision::Int8 {
             return Err(Error::new("SwiGLU is the INT8 product's own".into()));
         }
@@ -591,8 +601,7 @@ impl Array {
         };
         let out = match finish.addend {
             Some(addend) => addend,
-            None if finish.swiglu.is_some() => Self::empty(device, rows, outputs / 2)?,
-            None => Self::empty(device, rows, outputs)?,
+            None => Self::empty(device, rows, width)?,
         };
         device.run(
             if precision != LinearPrecision::Int8 {
@@ -1442,15 +1451,7 @@ impl PackedRows {
 
     /// The product of these rows with a ConvRot layer's INT8 `weight` of `outputs` rows.
     pub(crate) fn product(&self, weight: &Buffer, outputs: usize, finish: Finish) -> Result<Array> {
-        if outputs.checked_mul(self.cols) != Some(weight.0.bytes)
-            || [
-                self.rows * self.cols,
-                outputs * self.cols,
-                self.rows * outputs,
-            ]
-            .iter()
-            .any(|&n| n > i32::MAX as usize)
-        {
+        if outputs.checked_mul(self.cols) != Some(weight.0.bytes) {
             return Err(Error::new("packed matrix shape mismatch".into()));
         }
         Array::product_of_packed(
@@ -2197,6 +2198,30 @@ mod tests {
                 .to_f32()
                 .unwrap();
             assert_eq!(first, fused, "{precision:?}");
+        }
+    }
+
+    #[test]
+    fn a_fused_product_only_indexes_the_gated_output() {
+        use mmh3_core::dwd::{DIM, FFN, Grid};
+
+        let grid = Grid {
+            time: 37,
+            height: 48,
+            width: 84,
+        };
+        assert_eq!(grid.output_frames(), 124);
+        let full = Finish::default();
+        assert_eq!(full.packed_width(grid.rows(), DIM, 2 * FFN), None);
+        for mode in [SwiGlu::Interleaved, SwiGlu::Halves] {
+            let gated = Finish {
+                swiglu: Some(mode),
+                ..Default::default()
+            };
+            assert_eq!(gated.packed_width(grid.rows(), DIM, 2 * FFN), Some(FFN));
+            assert_eq!(gated.packed_width(1 << 18, DIM, 2 * FFN), None);
+            assert_eq!(gated.packed_width(1, 1 << 17, 2 * FFN), None);
+            assert_eq!(gated.packed_width(1 << 20, DIM, 32), None);
         }
     }
 
