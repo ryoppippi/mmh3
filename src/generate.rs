@@ -25,7 +25,13 @@ fn command_options<'a>(
 ) -> Result<HashMap<&'a str, &'a str>, Box<dyn Error>> {
     parse_options(
         arguments,
-        &[OPTIONS, &["out", "audio-vae", "save-draft", "resume-draft"]].concat(),
+        &[
+            OPTIONS,
+            &["out", "audio-vae", "save-draft", "resume-draft"],
+            #[cfg(feature = "metal")]
+            &["dit-weights"],
+        ]
+        .concat(),
         FLAGS,
         usage,
     )

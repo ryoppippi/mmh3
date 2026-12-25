@@ -157,6 +157,12 @@ impl MetalDit {
         Self::from_weights(Weights::load(file, prefix)?, config, None)
     }
 
+    /// Keeps all main blocks resident, rounding groups of 32 ConvRot weights to four bits.
+    pub fn load_int4(file: &SafeTensors, prefix: &str) -> Result<Self> {
+        let config = DitConfig::of(file, prefix)?;
+        Self::from_weights(Weights::load_int4(file, prefix)?, config, None)
+    }
+
     /// `load`, or, without the room for the whole DiT, a DiT that reads its blocks on the way and
     /// keeps back what fits once it knows the shape of its first call.
     pub fn load_fitting(file: &SafeTensors, prefix: &str) -> Result<Self> {

@@ -120,6 +120,12 @@ through ffmpeg on a GPU or in a container without NVENC.
   its down projection on the layer's INT8 input. `merge` adds it into the INT8 weights at load time,
   like ComfyUI, so the steps run as fast as without a LoRA, but updates smaller than the INT8 step
   are lost: most of the TaoMate LoRA, with visibly worse detail.
+- `--dit-weights int8|int4` selects how `mmh3 generate` stores the DiT on one local Metal device.
+  The default keeps the original weights and can stream blocks from disk. Experimental `int4`
+  keeps the main blocks resident and uses 18 bytes per 32 ConvRot weights, including their minimum
+  and maximum. It unpacks one matrix at a time for the usual products, with the original scales
+  and adapters. Allow room for those products and the activations. Loading fails if the compressed
+  DiT cannot fit. This is lossy and can slow down a run whose original weights already fit.
 - `--linear-precision int8|nvfp4` (default `int8`): `nvfp4` runs the video rows of the DiT blocks'
   linear layers in NVFP4, which takes about a quarter off each step and loses some detail.
   Experimental, see [NVFP4 linear layers](nvfp4.md).

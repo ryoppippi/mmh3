@@ -483,6 +483,8 @@ impl Settings {
                 .all(|(_, units)| units & mmh3_core::worker::CAPABILITY_DIT_SHARD == 0)
             {
                 crate::metal::validate_step_options(options)?;
+            } else if options.contains_key("dit-weights") {
+                return Err("--dit-weights needs local Metal DiT steps".into());
             }
         }
         let shift_video = option_float(options, "shift-video", 12.0)?;
