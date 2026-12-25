@@ -9,10 +9,10 @@ const USAGE: &str = "usage:
               [--token FILE] [--vram-budget GB] [--consistent] [--ffmpeg ARGS...]
   mmh3 worker [--listen ADDR] [--models DIR] [--token FILE] [--devices CARD,CARD...] [--vram-budget GB]
               [--idle-unload SECONDS]
-  mmh3 generate (--prompt TEXT | --prompt-file FILE | --context <text.safetensors>) --out <video.mp4|video.webm> [--models DIR]
+  mmh3 generate (--prompt TEXT | --prompt-file FILE | --context <text.safetensors> | --resume-draft FILE) --out <video.mp4|video.webm> [--models DIR]
                 [--width N] [--height N] [--frames N] [--first-frame FILE] [--last-frame FILE] [--reference FILE]...
                 [--reference-audio FILE]... [--reference-video FILE]...
-                [--schedule uniform|taomate|pih3] [--steps N] [--sampler euler|renoise] [--draft-steps N] [--draft-mode spatial|temporal|both] [--seed N] [--shift-video X] [--shift-audio X]
+                [--schedule uniform|taomate|pih3] [--steps N] [--sampler euler|renoise] [--draft-steps N] [--draft-mode spatial|temporal|both] [--save-draft FILE] [--seed N] [--shift-video X] [--shift-audio X]
                 [--dit FILE] [--video-vae FILE] [--audio-vae FILE] [--text-encoder FILE] [--latent-upscaler FILE]
                 [--patch FILE | --dwd FILE] [--lora FILE] [--lora-strength X] [--lora-mode adapter|merge] [--attention dense|sol|vsa] [--attention-precision bf16|int8-fp8] [--linear-precision int8|nvfp4] [--sparse-tau X] [--sparse-min-tokens N] [--sparse-start X] [--vsa-sparsity X]
                 [--devices CARD,CARD...] [--worker HOST[:PORT] [--worker-units UNITS]]...

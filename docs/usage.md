@@ -81,6 +81,9 @@ through ffmpeg on a GPU or in a container without NVENC.
   the last one, and `both` also halves the width and height. Temporal drafts need local DiT
   steps. A server uses a worker even on one GPU unless the request uses `dwd`, so temporal
   drafts on the server require `dwd`. The audio always runs at full length.
+- `--save-draft FILE` stops after the draft, saves a new checkpoint and writes a preview video
+  to `--out`. `--resume-draft FILE` uses that checkpoint in place of a prompt. These are local
+  command-line paths, unavailable as server fields. See [Preview and resume](draft-steps.md#preview-and-resume).
 - `--latent-upscaler FILE` (default none): The latent upscaler that enlarges the draft of
   `--draft-steps`, a path or a file name in `latent_upscale_models` of the models directory, such as
   `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`. Without it, the draft is enlarged

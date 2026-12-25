@@ -2,6 +2,8 @@
 //! prompt's text states and the DiT's steps from the seed's noise, with the keyframes of
 //! first and last frame generation or the reference pictures of reference to video generation.
 
+mod checkpoint;
+
 use crate::audio::load_audio;
 use crate::cli::{option_float, option_number, option_values};
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -293,6 +295,15 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub(crate) fn preview_shape(&self) -> GenerationShape {
+        let mut shape = self.shape;
+        if self.draft.spatial {
+            shape.width /= 2;
+            shape.height /= 2;
+        }
+        shape
+    }
+
     /// The same as `workers_for`, for a caller that keeps the addresses.
     pub fn workers_owned(&self, unit: u32) -> Vec<String> {
         self.workers_for(unit)
@@ -634,6 +645,7 @@ impl Settings {
                 return Err("--draft-steps cannot be combined with keyframes or references".into());
             }
         }
+        checkpoint::validate(options, &settings)?;
         let checked = before_lending(&settings)?;
         settings.workers = machines
             .into_iter()
@@ -886,8 +898,16 @@ pub(crate) fn sample_video(
     // The prompt is encoded before the DiT is read, so the text encoder is gone by the time the
     // DiT arrives and the device holds one checkpoint at a time. The pictures, clips and sounds
     // encode in between, so that a DiT that does not fit keeps back what they leave free.
-    let (context, context_modalities) =
-        encode_context().map_err(|error| -> Box<dyn Error> { error.into() })?;
+    let (context, context_modalities, resume) = if let Some(path) = options.get("resume-draft") {
+        let (context, draft) =
+            checkpoint::Draft::load(Path::new(path), options, settings, config.text_dim)?;
+        println!("resuming {path} after {} draft steps", settings.draft_steps);
+        (context, Vec::new(), Some(draft))
+    } else {
+        let (context, modalities) =
+            encode_context().map_err(|error| -> Box<dyn Error> { error.into() })?;
+        (context, modalities, None)
+    };
     if options.contains_key("context") && !prompt_references.is_empty() {
         return Err("keyframes and references need a prompt, not --context".into());
     }
@@ -956,22 +976,31 @@ pub(crate) fn sample_video(
             .collect();
         (Vec::new(), references)
     };
-    // NOTE: the video noise is drawn before the audio noise, the order of the official pipeline.
     let shape = &settings.shape;
-    let mut noise = NormalSampler::new(settings.seed);
-    let (full_video_shape, audio_shape) = (shape.video_latent_shape(), shape.audio_latent_shape());
-    let video_shape = settings.draft.video_shape(shape);
-    if settings.draft_steps > 0 {
-        println!("draft video latent {video_shape:?} -> {full_video_shape:?}");
-    }
-    let mut video = Tensor::new(
-        video_shape.clone(),
-        noise.samples(video_shape.iter().product()),
-    );
-    let mut audio = Tensor::new(
-        audio_shape.clone(),
-        noise.samples(audio_shape.iter().product()),
-    );
+    let resuming = resume.is_some();
+    let (mut video, mut audio, mut noise) = if let Some(draft) = resume {
+        draft.finish(options, settings)?
+    } else {
+        // The official pipeline draws video noise before audio noise.
+        let mut noise = NormalSampler::new(settings.seed);
+        let video_shape = settings.draft.video_shape(shape);
+        let audio_shape = shape.audio_latent_shape();
+        if settings.draft_steps > 0 {
+            println!(
+                "draft video latent {video_shape:?} -> {:?}",
+                shape.video_latent_shape()
+            );
+        }
+        let video = Tensor::new(
+            video_shape.clone(),
+            noise.samples(video_shape.iter().product()),
+        );
+        let audio = Tensor::new(
+            audio_shape.clone(),
+            noise.samples(audio_shape.iter().product()),
+        );
+        (video, audio, noise)
+    };
     let (steps, seed) = (settings.steps, settings.seed);
     println!(
         "{}×{}, {} frames ({:.2} s), {} text tokens, {steps} steps, seed {seed}",
@@ -988,7 +1017,7 @@ pub(crate) fn sample_video(
     // A run with draft steps opens one session for them and another for the steps at full size,
     // since a session holds one shape. The connections to the workers carry over between them.
     let draft_steps = settings.draft_steps;
-    let phases = (draft_steps > 0)
+    let phases = (draft_steps > 0 && !resuming)
         .then_some(0..draft_steps)
         .into_iter()
         .chain(std::iter::once(draft_steps..steps));
@@ -1107,30 +1136,27 @@ pub(crate) fn sample_video(
             if step + 1 == settings.draft_steps {
                 // The clean latent the draft predicts, enlarged to the full canvas and noised to
                 // the next sigma, starts the steps at full size.
-                let (sigma, sigma_next) = (schedule.video[step], schedule.video[step + 1]);
-                for (value, &slope) in video.data.iter_mut().zip(&velocity.video) {
-                    *value -= sigma * slope;
-                }
                 let enlarged = Instant::now();
+                euler_step(&mut video.data, &velocity.video, schedule.video[step], 0.0);
                 if let Some(draft) = settings.draft.temporal {
                     video = draft.expand(&video)?;
                 }
-                if settings.draft.spatial {
-                    video =
-                        enlarge_draft(options, &video, full_video_shape[2], full_video_shape[3])?;
+                let draft = checkpoint::Draft {
+                    video,
+                    audio,
+                    audio_velocity: velocity.audio,
+                    noise,
+                };
+                if let Some(path) = options.get("save-draft") {
+                    draft.save(Path::new(path), options, settings, &context)?;
+                    println!("saved the draft after {} steps to {path}", step + 1);
+                    #[cfg(feature = "cuda")]
+                    save_algorithm_cache();
+                    let (video, audio) = draft.preview(settings);
+                    return Ok((SampledVideo::Latent(video), audio));
                 }
+                (video, audio, noise) = draft.finish(options, settings)?;
                 enlarging = enlarged.elapsed().as_secs_f64();
-                let fresh = noise.samples(video.data.len());
-                for (value, fresh) in video.data.iter_mut().zip(fresh) {
-                    *value = (1.0 - sigma_next) * *value + sigma_next * fresh;
-                }
-                let (sigma, sigma_next) = (schedule.audio[step], schedule.audio[step + 1]);
-                if settings.sampler == Sampler::Renoise {
-                    let fresh = noise.samples(audio.data.len());
-                    renoise_step(&mut audio.data, &velocity.audio, &fresh, sigma, sigma_next);
-                } else {
-                    euler_step(&mut audio.data, &velocity.audio, sigma, sigma_next);
-                }
             } else if settings.sampler == Sampler::Renoise && step + 1 < steps {
                 let fresh = noise.samples(video.data.len());
                 renoise_step(

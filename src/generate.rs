@@ -38,7 +38,7 @@ pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Erro
     let (arguments, ffmpeg_arguments) = split_ffmpeg_arguments(arguments);
     let mut options = parse_options(
         arguments,
-        &[OPTIONS, &["out", "audio-vae"]].concat(),
+        &[OPTIONS, &["out", "audio-vae", "save-draft", "resume-draft"]].concat(),
         FLAGS,
         usage,
     )?;
@@ -73,10 +73,19 @@ pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Erro
     // Where the video goes is checked before this machine's cards are lent, so that a run that
     // could not write it starts no worker.
     let (settings, mut output) = Settings::parse_then(&options, arguments, |settings| {
+        let shape = if options.contains_key("save-draft") {
+            let path = video_vae_path(&options)?;
+            if !Path::new(&path).is_file() {
+                return Err(format!("a draft preview needs a video VAE at {path}").into());
+            }
+            settings.preview_shape()
+        } else {
+            settings.shape
+        };
         let spec = MediaSpec {
-            width: settings.shape.width,
-            height: settings.shape.height,
-            frames: settings.shape.frames,
+            width: shape.width,
+            height: shape.height,
+            frames: shape.frames,
             fps: FPS,
             sample_rate: SAMPLE_RATE,
             channels: 2,

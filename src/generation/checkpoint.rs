@@ -1,0 +1,308 @@
+//! Pause before spatial enlargement and re-noising. The VAE sees the clean predictions.
+//! The next diffusion step needs the original noisy audio and its velocity instead.
+
+use super::{Settings, enlarge_draft, session_adapters};
+use crate::models::{DIT_FILE, option_path};
+use mmh3_core::{
+    dit::sampler::{Sampler, euler_step, renoise_step},
+    random::NormalSampler,
+    safetensors::{DType, SafeTensors, write_f32},
+    tensor::Tensor,
+};
+use std::{collections::HashMap, error::Error, path::Path};
+
+pub(super) fn validate(
+    options: &HashMap<&str, &str>,
+    settings: &Settings,
+) -> Result<(), Box<dyn Error>> {
+    let save = options.get("save-draft");
+    let resume = options.get("resume-draft");
+    if save.is_none() && resume.is_none() {
+        return Ok(());
+    }
+    if settings.draft_steps == 0 {
+        return Err("saving or resuming a draft requires --draft-steps".into());
+    }
+    if resume.is_some()
+        && (save.is_some()
+            || ["prompt", "prompt-file", "context"]
+                .iter()
+                .any(|name| options.contains_key(name)))
+    {
+        return Err("--resume-draft supplies its own context and cannot save another draft".into());
+    }
+    if let Some(path) = save
+        && Path::new(path).try_exists()?
+    {
+        return Err(format!("draft already exists: {path}").into());
+    }
+    if let (Some(out), Some(draft)) = (options.get("out"), save.or(resume)) {
+        let normalise = |path: &str| -> std::io::Result<_> {
+            let path = std::path::absolute(path)?;
+            match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),
+                _ => Ok(path),
+            }
+        };
+        if normalise(out)? == normalise(draft)? {
+            return Err("the draft checkpoint and output video need different paths".into());
+        }
+    }
+    Ok(())
+}
+
+fn metadata(
+    options: &HashMap<&str, &str>,
+    settings: &Settings,
+) -> Result<Vec<(&'static str, String)>, Box<dyn Error>> {
+    let path = option_path(options, "dit", DIT_FILE)?;
+    let dit = crate::worker::digest(&SafeTensors::open(Path::new(&path))?);
+    let adapters = session_adapters(options)?
+        .iter()
+        .map(|a| format!("{}:{}:{}", a.digest, a.strength, a.mode))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sigmas = |values: &[f32]| {
+        values
+            .iter()
+            .map(f32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let shape = settings.shape;
+    Ok(vec![
+        ("format", "mmh3-draft-v1".into()),
+        (
+            "canvas",
+            format!("{}x{}x{}", shape.width, shape.height, shape.frames),
+        ),
+        ("seed", settings.seed.to_string()),
+        ("draft_steps", settings.draft_steps.to_string()),
+        (
+            "draft_mode",
+            options
+                .get("draft-mode")
+                .copied()
+                .unwrap_or("spatial")
+                .into(),
+        ),
+        (
+            "sampler",
+            options.get("sampler").copied().unwrap_or("euler").into(),
+        ),
+        ("video_schedule", sigmas(&settings.schedule.video)),
+        ("audio_schedule", sigmas(&settings.schedule.audio)),
+        (
+            "shifts",
+            format!("{},{}", settings.shift_video, settings.shift_audio),
+        ),
+        ("dit", dit.to_string()),
+        ("adapters", adapters),
+        ("patch", options.contains_key("patch").to_string()),
+        ("dwd", options.contains_key("dwd").to_string()),
+    ])
+}
+
+pub(super) struct Draft {
+    pub video: Tensor,
+    pub audio: Tensor,
+    pub audio_velocity: Vec<f32>,
+    pub noise: NormalSampler,
+}
+
+impl Draft {
+    pub fn save(
+        &self,
+        path: &Path,
+        options: &HashMap<&str, &str>,
+        settings: &Settings,
+        context: &Tensor,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut fields = metadata(options, settings)?;
+        fields.push(("noise", self.noise.checkpoint()));
+        let fields = fields
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect::<Vec<_>>();
+        let temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("invalid draft path")?)?;
+        write_f32(
+            temp.path(),
+            &[
+                ("video", &self.video.shape, &self.video.data),
+                ("audio", &self.audio.shape, &self.audio.data),
+                ("audio_velocity", &self.audio.shape, &self.audio_velocity),
+                ("context", &context.shape, &context.data),
+            ],
+            &fields,
+        )?;
+        temp.persist_noclobber(path)?;
+        Ok(())
+    }
+
+    pub fn load(
+        path: &Path,
+        options: &HashMap<&str, &str>,
+        settings: &Settings,
+        text_dim: usize,
+    ) -> Result<(Tensor, Self), Box<dyn Error>> {
+        let file = SafeTensors::open(path)?;
+        let field = |key: &str| {
+            file.metadata()
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str())
+        };
+        for (name, expected) in metadata(options, settings)? {
+            if field(name) != Some(&expected) {
+                return Err(format!("draft {name} does not match this generation").into());
+            }
+        }
+        let noise = field("noise")
+            .and_then(NormalSampler::restore)
+            .ok_or("invalid draft noise state")?;
+        let read = |name: &str, shape: &[usize]| -> Result<Tensor, String> {
+            let info = file
+                .get(name)
+                .ok_or_else(|| format!("missing draft {name}"))?;
+            if info.dtype != DType::F32 || info.shape != shape {
+                return Err(format!("invalid draft {name} tensor"));
+            }
+            let tensor = Tensor::load(&file, info)?;
+            if !tensor.data.iter().all(|value| value.is_finite()) {
+                return Err(format!("non-finite draft {name} tensor"));
+            }
+            Ok(tensor)
+        };
+        let tokens = file
+            .get("context")
+            .and_then(|info| info.shape.first())
+            .copied()
+            .filter(|&n| n > 0)
+            .ok_or("missing draft context tokens")?;
+        let context = read("context", &[tokens, text_dim])?;
+        let shape = settings.preview_shape();
+        let draft = Self {
+            video: read("video", &shape.video_latent_shape())?,
+            audio: read("audio", &shape.audio_latent_shape())?,
+            audio_velocity: read("audio_velocity", &shape.audio_latent_shape())?.data,
+            noise,
+        };
+        Ok((context, draft))
+    }
+
+    pub fn preview(mut self, settings: &Settings) -> (Tensor, Tensor) {
+        let sigma = settings.schedule.audio[settings.draft_steps - 1];
+        euler_step(&mut self.audio.data, &self.audio_velocity, sigma, 0.0);
+        (self.video, self.audio)
+    }
+
+    pub fn finish(
+        self,
+        options: &HashMap<&str, &str>,
+        settings: &Settings,
+    ) -> Result<(Tensor, Tensor, NormalSampler), Box<dyn Error>> {
+        let Self {
+            mut video,
+            mut audio,
+            audio_velocity,
+            mut noise,
+        } = self;
+        if settings.draft.spatial {
+            let full = settings.shape.video_latent_shape();
+            video = enlarge_draft(options, &video, full[2], full[3])?;
+        }
+        let next = settings.draft_steps;
+        let sigma = settings.schedule.video[next];
+        for value in &mut video.data {
+            *value = (1.0 - sigma) * *value + sigma * noise.sample();
+        }
+        let (sigma, next_sigma) = (
+            settings.schedule.audio[next - 1],
+            settings.schedule.audio[next],
+        );
+        match settings.sampler {
+            Sampler::Renoise => {
+                let fresh = noise.samples(audio.data.len());
+                renoise_step(&mut audio.data, &audio_velocity, &fresh, sigma, next_sigma);
+            }
+            Sampler::Euler => euler_step(&mut audio.data, &audio_velocity, sigma, next_sigma),
+        }
+        Ok((video, audio, noise))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/dit_tiny.safetensors"
+    );
+
+    fn options() -> HashMap<&'static str, &'static str> {
+        HashMap::from([
+            ("width", "128"),
+            ("height", "64"),
+            ("frames", "22"),
+            ("steps", "4"),
+            ("draft-steps", "2"),
+            ("dit", FIXTURE),
+            ("seed", "7"),
+        ])
+    }
+
+    #[test]
+    fn a_saved_draft_continues_the_video_audio_and_noise_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        for sampler in ["euler", "renoise"] {
+            let path = dir.path().join(format!("{sampler}.safetensors"));
+            let mut options = options();
+            options.insert("sampler", sampler);
+            let settings = Settings::parse(&options, &[]).unwrap();
+            let shape = settings.preview_shape();
+            assert_eq!((shape.width, shape.height, shape.frames), (64, 32, 22));
+            let mut noise = NormalSampler::new(7);
+            let mut tensor = |shape: Vec<usize>| {
+                Tensor::new(shape.clone(), noise.samples(shape.iter().product()))
+            };
+            let context = tensor(vec![3, 4]);
+            let draft = Draft {
+                video: tensor(shape.video_latent_shape()),
+                audio: tensor(shape.audio_latent_shape()),
+                audio_velocity: tensor(shape.audio_latent_shape()).data,
+                noise,
+            };
+            draft.save(&path, &options, &settings, &context).unwrap();
+            assert!(draft.save(&path, &options, &settings, &context).is_err());
+            let (loaded, restored) = Draft::load(&path, &options, &settings, 4).unwrap();
+            assert_eq!(context, loaded);
+            let (video, audio, mut noise) = draft.finish(&options, &settings).unwrap();
+            let (actual_video, actual_audio, mut actual_noise) =
+                restored.finish(&options, &settings).unwrap();
+            assert_eq!(actual_video, video);
+            assert_eq!(actual_audio, audio);
+            assert_eq!(actual_noise.samples(128), noise.samples(128));
+            assert!(Draft::load(&path, &options, &settings, 5).is_err());
+            options.insert("seed", "8");
+            let other = Settings::parse(&options, &[]).unwrap();
+            assert!(Draft::load(&path, &options, &other, 4).is_err());
+        }
+    }
+
+    #[test]
+    fn a_resume_never_accepts_another_prompt_or_a_missing_boundary() {
+        let mut options = options();
+        options.insert("resume-draft", "draft.safetensors");
+        for key in ["prompt", "prompt-file", "context", "save-draft", "out"] {
+            options.insert(key, "draft.safetensors");
+            assert!(Settings::parse(&options, &[]).is_err(), "{key}");
+            options.remove(key);
+        }
+        options.insert("out", "./draft.safetensors");
+        assert!(Settings::parse(&options, &[]).is_err());
+        options.remove("out");
+        options.remove("draft-steps");
+        assert!(Settings::parse(&options, &[]).is_err());
+    }
+}
