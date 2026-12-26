@@ -289,10 +289,7 @@ impl Stream {
         self.start()?;
         // The regions units read on the way take turns in, and one more for a region Metal has not
         // let go of yet, besides what the call computes in.
-        let reserved = work
-            .saturating_add(self.staging_bytes())
-            .saturating_add(self.largest())
-            .saturating_add(HEADROOM);
+        let reserved = work + (REGIONS + 1) * self.largest() + HEADROOM;
         let mut room = match self.keeps {
             true => free_bytes()?.saturating_sub(reserved),
             false => 0,
