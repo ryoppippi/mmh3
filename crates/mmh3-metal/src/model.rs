@@ -2,7 +2,7 @@ mod int4;
 
 use crate::{
     AttentionPrecision, Buffer, Device, Error, LinearPrecision, Region, Result,
-    ops::{Array, Finish, Lora, PackedRows, Packing, convert, dtype_code},
+    ops::{Array, Finish, Lora, PackedRows, Packing, SwiGlu, convert, dtype_code},
 };
 use int4::Int4;
 use mmh3_core::{
@@ -609,7 +609,7 @@ impl Weights {
                 bias: bias.as_ref(),
                 addend,
                 lora,
-                swiglu: false,
+                swiglu: None,
             };
             return if self.linear_precision == LinearPrecision::Fp32 {
                 finish.apply(x.rotate()?.linear_packed(&w.buffer, w.shape[0], w.dtype)?)
@@ -628,7 +628,7 @@ impl Weights {
             bias: bias.as_ref(),
             addend,
             lora,
-            swiglu: false,
+            swiglu: None,
         }
         .apply(result)
     }
@@ -649,6 +649,36 @@ impl Weights {
         packed: &crate::ops::PackedRows,
         normed: Option<&Array>,
         name: &str,
+    ) -> Result<Array> {
+        self.project_prepacked(packed, normed, name, None)
+    }
+
+    pub(crate) fn mlp_prepacked(
+        &self,
+        packed: &PackedRows,
+        normed: Option<&Array>,
+        prefix: &str,
+    ) -> Result<Array> {
+        let first = format!("{prefix}.mlp.fc1");
+        let second = format!("{prefix}.mlp.fc2");
+        if self.linear_precision == LinearPrecision::Int8
+            && !matches!(self.adapters.get(&first), Some(Adapter::Fp32 { .. }))
+            && SwiGlu::fits(self.shape(&format!("{first}.weight"))?[0])
+        {
+            let gated = self.project_prepacked(packed, normed, &first, Some(SwiGlu::Halves))?;
+            self.linear(&gated, &second)
+        } else {
+            let expanded = self.linear_prepacked(packed, normed, &first)?;
+            self.linear_gated(&expanded, &second)
+        }
+    }
+
+    fn project_prepacked(
+        &self,
+        packed: &PackedRows,
+        normed: Option<&Array>,
+        name: &str,
+        swiglu: Option<SwiGlu>,
     ) -> Result<Array> {
         let w = self.weight(&format!("{name}.weight"))?;
         if w.dtype != DType::I8 {
@@ -709,7 +739,7 @@ impl Weights {
                 bias: bias.as_ref(),
                 addend,
                 lora,
-                swiglu: false,
+                swiglu,
             },
         )
     }
@@ -763,29 +793,12 @@ impl Weights {
         normed: Option<&Array>,
         name: &str,
     ) -> Result<Array> {
-        let w = self.weight(&format!("{name}.weight"))?;
-        if w.dtype != DType::I8 || self.linear_precision != LinearPrecision::Int8 {
-            return self
-                .linear_prepacked(packed, normed, name)?
-                .swiglu_interleaved();
-        }
-        let bias = format!("{name}.bias");
-        let bias = if self.contains(&bias) {
-            Some(self.vector(&bias)?)
+        if self.linear_precision == LinearPrecision::Int8 {
+            self.project_prepacked(packed, normed, name, Some(SwiGlu::Interleaved))
         } else {
-            None
-        };
-        let scales = self.vector(&format!("{name}.weight_scale"))?;
-        packed.product(
-            &w.buffer,
-            w.shape[0],
-            Finish {
-                scales: Some(&scales),
-                bias: bias.as_ref(),
-                swiglu: true,
-                ..Finish::default()
-            },
-        )
+            self.linear_prepacked(packed, normed, name)?
+                .swiglu_interleaved()
+        }
     }
 
     /// `linear` of SwiGLU of `x`, an MLP's gate and up halves side by side. A ConvRot layer
@@ -826,7 +839,7 @@ impl Weights {
                 bias: bias.as_ref(),
                 addend: None,
                 lora: None,
-                swiglu: false,
+                swiglu: None,
             },
         )
     }
@@ -924,7 +937,7 @@ impl Weights {
                 bias: bias.as_ref(),
                 addend,
                 lora,
-                swiglu: false,
+                swiglu: None,
             },
         )
     }
