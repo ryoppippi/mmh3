@@ -19,6 +19,7 @@ const USAGE: &str = "usage:
                 [--local-worker [--worker-units UNITS]] [--token FILE] [--consistent] [--vram-budget GB]
                 [--ffmpeg [FFMPEG_ARGUMENTS...]]
 
+Metal DiT storage: --dit-weights int8 (default) or int4 (experimental, local steps only).
 Metal linear precision: int8 (MPP, default on macOS 26), fp16 (MPP), mps-fp16 (default before macOS 26), or fp32.
 Metal attention precision: fp16 (MPP, default on macOS 26) or fp32.
 
