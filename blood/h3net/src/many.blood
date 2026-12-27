@@ -1,0 +1,173 @@
+namespace h3net
+
+enum Operation {
+    Select { device: u32, consistent: bool }
+    Prepare(h3wire.Checkpoint)
+    Text(h3wire.EncodeText)
+    Audio { request: h3wire.DecodeAudio, latent: Vec<u8> }
+    Video { request: h3wire.DecodeVideo, latent: Vec<u8>, whole: bool }
+    Open { request: h3wire.OpenSession, context: Vec<u8> }
+    Join(h3wire.SessionTable)
+    Step { request: h3wire.StepShard, latents: Vec<u8> }
+    Close
+}
+
+enum Answer {
+    Welcome(h3wire.Welcome)
+    Done
+    Text(Output<h3wire.TextStates>)
+    Audio(Output<h3wire.Samples>)
+    Canvas(Vec<u8>)
+    Frames(Output<h3wire.Frames>)
+    Ready(h3wire.SessionReady)
+    Velocity(Output<h3wire.VelocityPart>)
+    Error(Remote)
+}
+
+linear struct Call { slot: u64, op: Operation, reply: std.sync.Sink<Answer> }
+
+fn abandon(move call: Call) {
+    let Call { reply, .. } = move call
+    std.sync.Sink.release(move reply)
+}
+
+fn stopped() -> Remote { Remote { message: "worker stopped" } }
+
+fn invoke(queue: std.sync.Channel<Call>, slot: u64, move op: Operation) -> Answer fails { Remote } {
+    let answer = std.sync.Channel.new<Answer>(1)
+    defer std.sync.Channel.release(move answer)
+    let call = Call { slot, op: move op, reply: answer.sink() }
+    match queue.send(move call) {
+        .Ok(_) => (),
+        .Err(e) => {
+            match move e { .Closed { item } => abandon(move item), .Full { item } => abandon(move item) }
+            fail stopped()
+        }
+    }
+    let result = answer.recv() ?? fail stopped()
+    if result is .Error(e) { fail e.clone() }
+    move result
+}
+
+layer Proxy(queue: std.sync.Channel<Call>, slot: u64): Model {
+    fn select(device: u32, consistent: bool) -> h3wire.Welcome fails { Remote } {
+        let .Welcome(w) = invoke(queue, slot, .Select { device, consistent })? else { fail stopped() }
+        move w
+    }
+    fn prepare(checkpoint: h3wire.Checkpoint) {
+        let _ = invoke(queue, slot, .Prepare(checkpoint.clone())) ?? return
+    }
+    fn encode_text(request: h3wire.EncodeText) -> Output<h3wire.TextStates> fails { Remote } {
+        let .Text(t) = invoke(queue, slot, .Text(request.clone()))? else { fail stopped() }
+        move t
+    }
+    fn decode_audio(request: h3wire.DecodeAudio, latent: [u8]) -> Output<h3wire.Samples> fails { Remote } {
+        let .Audio(a) = invoke(queue, slot, .Audio { request: request.clone(), latent: latent.to_vec() })? else { fail stopped() }
+        move a
+    }
+    fn decode_video(request: h3wire.DecodeVideo, latent: [u8]) -> Vec<u8> fails { Remote } {
+        let .Canvas(c) = invoke(queue, slot, .Video { request: request.clone(), latent: latent.to_vec(), whole: false })? else { fail stopped() }
+        move c
+    }
+    fn decode_whole(request: h3wire.DecodeVideo, latent: [u8]) -> Output<h3wire.Frames> fails { Remote } {
+        let .Frames(f) = invoke(queue, slot, .Video { request: request.clone(), latent: latent.to_vec(), whole: true })? else { fail stopped() }
+        move f
+    }
+    fn open(request: h3wire.OpenSession, context: [u8]) -> h3wire.SessionReady fails { Remote } {
+        let .Ready(offer) = invoke(queue, slot, .Open { request: request.clone(), context: context.to_vec() })? else { fail stopped() }
+        move offer
+    }
+    fn join(table: h3wire.SessionTable) fails { Remote } {
+        let _ = invoke(queue, slot, .Join(table.clone()))?
+    }
+    fn step(request: h3wire.StepShard, latents: [u8]) -> Output<h3wire.VelocityPart> fails { Remote } {
+        let .Velocity(v) = invoke(queue, slot, .Step { request, latents: latents.to_vec() })? else { fail stopped() }
+        move v
+    }
+    fn close() { let _ = invoke(queue, slot, .Close) ?? return }
+}
+
+fn execute(slot: u64, op: Operation, mut owner: u64) -> Answer needs { Model } fails { Remote } {
+    match op {
+        .Select { device, consistent } => .Welcome(Model.select(device, consistent)?),
+        .Prepare(c) => { Model.prepare(c); .Done },
+        .Text(t) => .Text(Model.encode_text(t)?),
+        .Audio { request, latent } => .Audio(Model.decode_audio(request, latent)?),
+        .Video { request, latent, whole } => {
+            if whole { .Frames(Model.decode_whole(request, latent)?) } else { .Canvas(Model.decode_video(request, latent)?) }
+        },
+        .Open { request, context } => {
+            if owner != 0 { fail Remote { message: "shard session already active" } }
+            let offer = Model.open(request, context)?
+            owner = slot
+            .Ready(move offer)
+        },
+        .Join(table) => {
+            check_owner(owner, slot)?
+            Model.join(table)?
+            .Done
+        },
+        .Step { request, latents } => {
+            check_owner(owner, slot)?
+            .Velocity(Model.step(request, latents)?)
+        },
+        .Close => {
+            check_owner(owner, slot)?
+            Model.close()
+            owner = 0
+            .Done
+        }
+    }
+}
+
+fn check_owner(owner: u64, slot: u64) fails { Remote } {
+    if owner != slot { fail Remote { message: "no active shard session" } }
+}
+
+// A slot serves one connection through its deferred close before accepting another.
+fn handle(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel<Call>, slot: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    while true {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        provide { Proxy(queue, slot) } { serve(fd, token, limit) ?? continue }
+    }
+}
+
+fn handlers(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel<Call>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    defer std.sync.Channel.close(queue)
+    race {
+        handle(listener, token, limit, queue, 1)?,
+        handle(listener, token, limit, queue, 2)?,
+        handle(listener, token, limit, queue, 3)?,
+        handle(listener, token, limit, queue, 4)?,
+        handle(listener, token, limit, queue, 5)?,
+        handle(listener, token, limit, queue, 6)?
+    }
+}
+
+pub fn serve_many(listener: std.os.Fd, token: str, limit: u64) needs { std.sys.Net, std.tasks.Tasks, Model } fails { std.sys.IoError, std.Malformed } {
+    check(limit > 0 && limit <= BODY_LIMIT)?
+    let queue = std.sync.Channel.new<Call>(6)
+    defer std.sync.Channel.close_drain(move queue) { move call => abandon(move call) }
+    scope {
+        let sockets = fork { handlers(listener, token, limit, queue)? }
+        let cancel = std.tasks.scope_token()
+        let owner = 0u64
+        while !cancel.is_cancelled() {
+            let call = queue.recv() ?? break
+            if cancel.is_cancelled() {
+                abandon(move call)
+                break
+            }
+            let Call { slot, op, reply } = move call
+            defer std.sync.Sink.release(move reply)
+            let result = try { execute(slot, op, mut owner)? } catch { Remote { message } => Answer.Error(Remote { message }) }
+            let _ = reply.send(move result)
+        }
+        std.sync.Channel.close(queue)
+        // A deferred shard close waits even under cancellation. Release its reply before joining.
+        while queue.try_recv() is .Ok(call) { abandon(move call) }
+        if owner != 0 { Model.close() }
+        std.tasks.Task.join(move sockets)?
+    }
+}

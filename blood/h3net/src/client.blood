@@ -1,0 +1,170 @@
+namespace h3net
+
+pub linear struct Worker {
+    fd: std.os.Fd,
+    welcome: h3wire.Welcome,
+    request: u64,
+    limit: u64,
+    phase: Phase,
+    step_bytes: u64,
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Idle, Links, Ready, Table, Active, Waiting, Broken }
+
+pub struct Reply<T> {
+    value: T,
+    body: Vec<u8>,
+    position: u64,
+}
+
+pub fn connect(address: std.sys.SocketAddr, hello: h3wire.Hello, limit: u64) -> Worker needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(limit > 0 && limit <= BODY_LIMIT && hello.protocol == h3wire.PROTOCOL && hello.rdma.len() == 0)?
+    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 60, nsec: 0 }))?
+    errdefer std.sys.Net.close(move fd) ?? ()
+    send(fd, .Hello, 1, h3wire.encode_hello(hello)?, [], CONTROL_LIMIT)?
+    let body = expect(fd, .Welcome, 1, CONTROL_LIMIT)?
+    let reply = h3wire.decode_welcome(body)?
+    check(reply.position == body.len() && reply.value.protocol == h3wire.PROTOCOL)?
+    check((reply.value.transports & h3wire.TRANSPORT_TCP) != 0 && hello.device < reply.value.devices)?
+    Worker { fd, welcome: reply.value, request: 1, limit, phase: .Idle, step_bytes: 0 }
+}
+
+pub fn disconnect(move worker: Worker) needs { std.sys.Net } fails { std.sys.IoError } {
+    let Worker { fd, .. } = move worker
+    std.sys.Net.close(move fd)?
+}
+
+fn call(mut w: Worker, kind: h3wire.Kind, descriptor: [u8], payload: [u8], answer: h3wire.Kind, limit: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(w.phase == .Idle && w.request < std.u64.MAX)?
+    w.phase = .Broken
+    w.request += 1
+    send(w.fd, kind, w.request, descriptor, payload, w.limit)?
+    let body = try { expect(w.fd, answer, w.request, limit)? } catch {
+        Remote { message } => {
+            w.phase = .Idle
+            fail Remote { message }
+        },
+        _ => ?,
+    }
+    w.phase = .Idle
+    body
+}
+
+pub fn ping(mut w: Worker) -> u64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Remote } {
+    let start = std.sys.Clock.now()
+    let _ = call(mut w, .Ping, [], [], .Pong, 0)?
+    std.sys.Clock.now() - start
+}
+
+pub fn bandwidth(mut w: Worker, size: u64) -> f64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(size <= w.limit)?
+    let data = std.bytes.Bytes.zeroed(size)
+    let start = std.sys.Clock.now()
+    let echo = call(mut w, .Bandwidth, [], data, .BandwidthDone, size)?
+    let elapsed = std.num.max(1, std.sys.Clock.now() - start)
+    check(std.bytes.cmp(data, echo) == .Equal)?
+    (size * 2).to_f64() / elapsed.to_f64()
+}
+
+pub fn prepare(mut w: Worker, checkpoint: h3wire.Checkpoint) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    check(w.phase == .Idle)?
+    w.phase = .Broken
+    send(w.fd, .PrepareCheckpoint, 0, h3wire.encode_checkpoint(checkpoint)?, [], w.limit)?
+    w.phase = .Idle
+}
+
+pub fn encode_text(mut w: Worker, request: h3wire.EncodeText) -> Reply<h3wire.TextStates> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    let limit = w.limit
+    let body = call(mut w, .EncodeText, h3wire.encode_encode_text(request)?, [], .TextStates, limit)?
+    let decoded = h3wire.decode_text_states(body)?
+    check(body.len() - decoded.position == states_size(decoded.value)?)?
+    Reply { value: decoded.value, body, position: decoded.position }
+}
+
+pub fn decode_audio(mut w: Worker, request: h3wire.DecodeAudio, latent: [u8]) -> Reply<h3wire.Samples> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(latent.len() == floats(h3wire.elements(request.shape)?)?)?
+    let limit = w.limit
+    let body = call(mut w, .DecodeAudio, h3wire.encode_decode_audio(request)?, latent, .Samples, limit)?
+    let decoded = h3wire.decode_samples(body)?
+    check(body.len() - decoded.position == samples_size(decoded.value)?)?
+    Reply { value: decoded.value, body, position: decoded.position }
+}
+
+pub fn decode_video(mut w: Worker, request: h3wire.DecodeVideo, latent: [u8]) -> Reply<h3wire.Canvas> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(!request.hand_over && latent.len() == floats(h3wire.elements(request.shape)?)?)?
+    let limit = w.limit
+    let body = call(mut w, .DecodeVideo, h3wire.encode_decode_video(request)?, latent, .Canvas, limit)?
+    let decoded = h3wire.decode_canvas(body)?
+    check(decoded.value.chunk == request.chunk && decoded.value.handed == 0)?
+    check(decoded.value.remote_address == 0 && decoded.value.remote_keys.len() == 0)?
+    check(body.len() - decoded.position == decoded.value.bytes)?
+    Reply { value: decoded.value, body, position: decoded.position }
+}
+
+pub fn decode_whole(mut w: Worker, request: h3wire.DecodeVideo, latent: [u8]) -> Reply<h3wire.Frames> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(!request.hand_over && latent.len() == floats(h3wire.elements(request.shape)?)?)?
+    let limit = w.limit
+    let body = call(mut w, .DecodeWhole, h3wire.encode_decode_video(request)?, latent, .Frames, limit)?
+    let decoded = h3wire.decode_frames(body)?
+    check(body.len() - decoded.position == frames_size(decoded.value)?)?
+    Reply { value: decoded.value, body, position: decoded.position }
+}
+
+pub fn open_session(mut w: Worker, request: h3wire.OpenSession, context: [u8]) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    check(w.phase == .Idle)?
+    w.step_bytes = session_size(request, context.len(), w.limit)?
+    w.phase = .Broken
+    send(w.fd, .OpenSession, 0, h3wire.encode_open_session(request)?, context, w.limit)?
+    w.phase = .Links
+}
+
+pub fn exchange_links(mut w: Worker) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(w.phase == .Links)?
+    w.phase = .Broken
+    let data = expect(w.fd, .SessionLinks, 0, CONTROL_LIMIT)?
+    check(h3wire.decode_peer_links(data)?.position == data.len())?
+    send(w.fd, .SessionLinks, 0, h3wire.encode_peer_links([])?, [], CONTROL_LIMIT)?
+    w.phase = .Ready
+}
+
+pub fn ready(mut w: Worker) -> h3wire.SessionReady needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(w.phase == .Ready)?
+    w.phase = .Broken
+    let data = expect(w.fd, .SessionReady, 0, CONTROL_LIMIT)?
+    let result = h3wire.decode_session_ready(data)?
+    check(result.position == data.len() && result.value.listen_port <= 65535)?
+    w.phase = .Table
+    result.value
+}
+
+pub fn send_table(mut w: Worker, table: h3wire.SessionTable) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    check(w.phase == .Table)?
+    w.phase = .Broken
+    send(w.fd, .SessionReady, 0, h3wire.encode_session_table(table)?, [], CONTROL_LIMIT)?
+    w.phase = .Active
+}
+
+pub fn step_shard(mut w: Worker, step: h3wire.StepShard, latents: [u8]) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    check(w.phase == .Active && latents.len() == w.step_bytes)?
+    w.phase = .Broken
+    send(w.fd, .StepShard, 0, h3wire.encode_step_shard(step), latents, w.limit)?
+    w.phase = .Waiting
+}
+
+pub fn velocity(mut w: Worker) -> Reply<h3wire.VelocityPart> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(w.phase == .Waiting)?
+    w.phase = .Broken
+    let body = expect(w.fd, .VelocityPart, 0, w.limit)?
+    let result = h3wire.decode_velocity_part(body)?
+    check(velocity_size(result.value)? == body.len() - result.position)?
+    w.phase = .Active
+    Reply { value: result.value, body, position: result.position }
+}
+
+pub fn close_session(mut w: Worker) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    check(w.phase == .Active)?
+    w.phase = .Broken
+    send(w.fd, .CloseSession, 0, [], [], w.limit)?
+    w.phase = .Idle
+}

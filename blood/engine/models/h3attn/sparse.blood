@@ -1,0 +1,121 @@
+namespace h3attn
+
+@derive(Copy)
+priv enum Routing {
+    Sol { tau: f32, keys: (u64, u64), queries: (u64, u64) }
+    Vsa { prefix: u64, kept: u64 }
+}
+
+pub struct SparsePass {
+    priv routing: Routing, priv rows: u64, priv heads: u64
+    priv starts: h3graph.Buffer, priv lengths: h3graph.Buffer
+    priv q: h3graph.Buffer, priv k: h3graph.Buffer, priv v: h3graph.Buffer
+    priv mean: h3graph.Buffer, priv variance: h3graph.Buffer
+    priv routes: h3graph.Buffer, priv counts: h3graph.Buffer, priv tails: h3graph.Buffer
+    priv routed: h3graph.Buffer
+}
+
+/// Reuse one pass across blocks of the same sequence. Sink ranges are half-open block indices.
+pub fn sol(mut g: h3graph.Graph, tokens: u64, heads: u64, tau: f32, key_blocks: (u64, u64), query_blocks: (u64, u64)) -> SparsePass fails { h3graph.Problem } {
+    if tokens == 0 || tokens > 4096 * 64 { fail h3graph.Problem { message: "invalid SOL token count" } }
+    let tiles = (tokens + 63) / 64
+    if key_blocks.0 > key_blocks.1 || key_blocks.1 > tiles || query_blocks.0 > query_blocks.1 || query_blocks.1 > tiles {
+        fail h3graph.Problem { message: "invalid SOL sinks" }
+    }
+    let starts = Vec.with_capacity<u32>(tiles)
+    let lengths = Vec.with_capacity<u32>(tiles)
+    for t in 0..tiles {
+        starts.push((t * 64).to_u32())
+        lengths.push(std.num.min(tokens - t * 64, 64).to_u32())
+    }
+    allocate(mut g, tokens, heads, move starts, move lengths, .Sol { tau, keys: key_blocks, queries: query_blocks })?
+}
+
+/// Pass VsaPlan's tables unchanged. The input rows and optional gate must already be in plan order.
+pub fn vsa(mut g: h3graph.Graph, heads: u64, starts: [u32], lengths: [u32], prefix: u64, kept: u64) -> SparsePass fails { h3graph.Problem } {
+    if starts.len() == 0 || starts.len() > 4096 || starts.len() != lengths.len() || prefix > starts.len() || kept > starts.len() - prefix {
+        fail h3graph.Problem { message: "invalid VSA plan" }
+    }
+    let rows: u64 = 0
+    let offsets = Vec.with_capacity<u32>(starts.len())
+    let sizes = Vec.with_capacity<u32>(starts.len())
+    for i in 0..starts.len() {
+        if lengths[i] == 0 || lengths[i] > 64 { fail h3graph.Problem { message: "invalid VSA tile length" } }
+        rows += lengths[i].to_u64()
+        offsets.push(starts[i])
+        sizes.push(lengths[i])
+    }
+    let covered = Vec.with_capacity<bool>(rows)
+    for i in 0..rows { covered.push(false) }
+    for i in 0..starts.len() {
+        let start = starts[i].to_u64()
+        for row in start..start + lengths[i].to_u64() {
+            if row >= rows || covered[row] { fail h3graph.Problem { message: "VSA tiles must partition the sequence" } }
+            covered[row] = true
+        }
+    }
+    allocate(mut g, rows, heads, move offsets, move sizes, .Vsa { prefix, kept })?
+}
+
+priv fn allocate(mut g: h3graph.Graph, rows: u64, heads: u64, move starts: Vec<u32>, move lengths: Vec<u32>, move routing: Routing) -> SparsePass fails { h3graph.Problem } {
+    if heads == 0 || heads > 4294967295 / rows / 128 { fail h3graph.Problem { message: "invalid sparse heads" } }
+    let tiles = starts.len()
+    let groups = heads * tiles
+    let offsets = g.words(move starts)?
+    let sizes = g.words(move lengths)?
+    let q = g.empty(groups, 128)?
+    let k = g.empty(groups, 128)?
+    let v = g.empty(groups, 128)?
+    let mean = g.empty(heads, 128)?
+    let variance = g.empty(heads, 128)?
+    let routes = g.raw(groups * tiles * 2)?
+    let counts = g.empty(groups, 1)?
+    let tails = g.empty(groups, 130)?
+    let routed = g.words([0])?
+    SparsePass { routing: move routing, rows, heads, starts: offsets, lengths: sizes, q, k, v, mean, variance, routes, counts, tails, routed }
+}
+
+/// Returns FP32 rows of heads × 128. Only VSA accepts a gate of the same shape.
+pub fn sparse(mut g: h3graph.Graph, p: SparsePass, x: Inputs, gate: Option<h3graph.Buffer>) -> h3graph.Buffer fails { h3graph.Problem } {
+    if x.q.rows != p.rows || x.heads != p.heads || x.dim != 128 { fail h3graph.Problem { message: "sparse inputs do not match pass" } }
+    let mask = p.starts
+    let gated = gate.is_some()
+    if gate is .Some(b) {
+        if !floats(b) || b.rows != p.rows || b.cols != x.q.cols || p.routing is .Sol { .. } { fail h3graph.Problem { message: "invalid sparse gate" } }
+        mask = b
+    }
+    let tiles = p.starts.len()
+    let groups = tiles * p.heads
+    let pairs = (p.heads + 1) / 2
+    let t = tiles.to_u32()
+    let h = p.heads.to_u32()
+    let scale: f32 = 1.0 / 128.0f32.sqrt()
+    let log_scale = (scale * 1.4426950408889634).to_bits()
+    g.run("sparse_pool", [x.q, x.k, x.v, p.starts, p.lengths, p.q, p.k, p.v], [t, h, flag(x.half)], tiles * pairs, true)?
+    let is_vsa = false
+    match p.routing {
+        .Sol { tau, keys, queries } => {
+            g.run("sparse_center_keys", [p.k, p.mean, p.variance], [t, h], pairs, true)?
+            g.run("sol_route", [p.q, p.k, p.v, p.variance, p.lengths, p.routes, p.counts, p.tails, p.routed],
+                [t, h, tau.to_bits(), log_scale, keys.0.to_u32(), keys.1.to_u32(), queries.0.to_u32(), queries.1.to_u32()], groups, true)?
+        }
+        .Vsa { prefix, kept } => {
+            is_vsa = true
+            g.run("vsa_select", [p.q, p.k, p.v, p.lengths, p.routes, p.counts, p.tails],
+                [t, h, prefix.to_u32(), kept.to_u32(), scale.to_bits(), flag(gated)], groups, true)?
+        }
+    }
+    let out = g.empty(p.rows, x.q.cols)?
+    let args: Vec<h3graph.Buffer> = [x.q, x.k, x.v, out, p.starts, p.lengths, p.routes, p.counts, p.tails, p.mean, mask]
+    let params: Vec<u32> = [t, h, flag(is_vsa), flag(gated), log_scale]
+    let kernel = if x.half { "mpp_sparse_attention_128" } else { "attention_sparse_128" }
+    if x.quant is .Some(i) {
+        args.push(i.q)
+        args.push(i.k)
+        args.push(i.scales)
+        params.push(p.rows.to_u32())
+        kernel = "mpp_sparse_attention_int8_128"
+    }
+    g.run(kernel, args, params, if x.half { groups } else { groups * 8 }, true)?
+    out
+}

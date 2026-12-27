@@ -1,0 +1,37 @@
+namespace h3
+
+pub fn index(mut g: h3graph.Graph, header: h3file.Index, file: u64, prefix: str) fails { h3graph.Problem } {
+    for t in header.tensors {
+        if !t.name.starts_with(prefix) { continue }
+        let name = t.name[prefix.len()..].clone()
+        if t.dtype == "I8" && name.ends_with(".weight") {
+            let stem = t.name[0..t.name.len() - 7]
+            if header.lookup("${stem}.comfy_quant") is .None { fail h3graph.Problem { message: "missing quantisation metadata for ${t.name}" } }
+        }
+        if g.has(name) { fail h3graph.Problem { message: "overlapping tensor name $name" } }
+        g.tensors.insert(move name, h3graph.Tensor { shape: t.shape.clone(), dtype: t.dtype.clone(), file, offset: t.offset, bytes: t.length })
+    }
+}
+
+pub fn context(mut g: h3graph.Graph, ids: [u32]) -> h3graph.Buffer fails { h3graph.Problem } {
+    let pos = Vec.with_capacity<h3qwen.Position>(ids.len())
+    for i in 0..ids.len() { pos.push(h3qwen.Position { time: i, height: i, width: i }) }
+    h3qwen.encode_prompt(mut g, ids, pos, [], [], true)?.context
+}
+
+pub fn report(g: h3graph.Graph, outputs: [h3graph.Buffer]) needs { std.sys.Stdio } fails { h3graph.Problem } {
+    let plan = g.schedule(outputs)?
+    std.sys.Stdio.eprintln("graph ${g.ops.len()} operations, ${plan.reads} reads (${plan.traffic} bytes), peak live ${plan.peak} bytes")
+}
+
+pub fn trace(g: h3graph.Graph, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = ""
+    for op in g.ops {
+        if op is .Kernel { name, args, params, .. } {
+            log.push("$name\t${args.len()}\t${params.len()}\n")
+        }
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(log)
+    std.sys.Fs.write(path, bytes.into_vec())?
+}

@@ -1,0 +1,25 @@
+namespace h3gpu.probe
+
+pub fn main() fails { h3graph.Problem, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, h3gpu.Serial, h3gpu.Gpu, h3gpu.Disk } {
+        let args = std.os.args()
+        if args.len() != 2 { fail h3graph.Problem { message: "expected the paths of ops.metal and matmul.metal" } }
+        let d = h3gpu.Device.open(std.sys.Fs.read(args[0])?, std.sys.Fs.read(args[1])?)?
+        defer h3gpu.Device.close(move d)
+        let files = h3gpu.Files.new()
+        defer h3gpu.Files.close(move files)
+        let g = h3graph.Graph.new()
+        let x = g.floats(2, 3, [1.0, 2.0, 3.0, -1.0, -2.0, -3.0])?
+        let w = g.input("weight", 2, 3)?
+        let inputs = Map.new<str,Vec<f32>>()
+        inputs.insert("weight", [3.0, 4.0, 5.0, 0.0, 2.0, 1.0])
+        let y = g.matmul(x, w)?
+        let t = g.transpose(y)?
+        let z = g.add(t, y)?
+        let values = d.execute(files, g, inputs, [z, y])?
+        assert values[0] == [52.0, -19.0, -19.0, -14.0]
+        assert values[1] == [26.0, 7.0, -26.0, -7.0]
+        let stats = d.stats()
+        std.sys.Stdio.eprintln("GPU arithmetic OK, tensor operations ${d.fast}, ${stats[0]} command buffers")
+    }
+}

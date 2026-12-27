@@ -1,0 +1,95 @@
+namespace h3gpu
+
+pub shareable extern service Disk {
+    fn open(@ptr path: [u8], flags: i32) -> i32 = "open"
+    fn pread(fd: i32, address: u64, bytes: u64, at: i64) -> i64 = "pread"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+pub linear struct Files { priv fds: Vec<i32> }
+
+pub fn Files.new() -> Files { Files { fds: [] } }
+
+pub fn Files.add(mut files: Files, path: str) -> u64 needs { Disk } fails { h3graph.Problem } {
+    let fd = Disk.open(terminated(path)?, 0)
+    if fd < 0 { fail h3graph.Problem { message: "cannot open $path" } }
+    let id = files.fds.len()
+    files.fds.push(fd)
+    id
+}
+
+pub fn Files.close(move files: Files) needs { Disk } {
+    let Files { fds } = move files
+    for fd in fds { let _ = Disk.close(fd) }
+}
+
+priv fn fill(fd: i32, base: u64, offset: u64, size: u64) -> bool needs { Disk } {
+    let i: u64 = 0
+    while i < size {
+        let n = Disk.pread(fd, base + i, std.num.min(size - i, 536870912), (offset + i).to_i64())
+        if n <= 0 { return false }
+        i += n.to_u64()
+    }
+    true
+}
+
+pub service Reader {
+    fn read(fd: i32, base: u64, offset: u64, size: u64) -> bool
+}
+
+@derive(Copy)
+pub struct Part { fd: i32, base: u64, offset: u64, size: u64 }
+
+@derive(Copy)
+pub struct Lanes { jobs: view std.sync.Channel<Part>, done: view std.sync.Channel<bool> }
+
+pub fn serve_reads(lanes: Lanes) needs { Disk } {
+    while (try lanes.jobs.recv()) is .Ok(p) {
+        let _ = lanes.done.send(fill(p.fd,p.base,p.offset,p.size))
+    }
+}
+
+pub layer Serial: Reader needs { Disk } {
+    fn read(fd: i32, base: u64, offset: u64, size: u64) -> bool {
+        fill(fd,base,offset,size)
+    }
+}
+
+// Only the device owner submits reads. Workers borrow disjoint byte ranges,
+// so even a short read must wait for every writer before freeing the buffer.
+pub layer Pooled(lanes: Lanes, readers: u64): Reader needs { Disk } {
+    fn read(fd: i32, base: u64, offset: u64, size: u64) -> bool {
+        let chunks = (size + 8388607) / 8388608
+        if readers == 1 || chunks <= 1 { return fill(fd, base, offset, size) }
+        let count = std.num.min(readers, chunks)
+        let bytes = ((size + count - 1) / count + 16383) / 16384 * 16384
+        let sent = 0u64
+        let ok = true
+        for i in 0..count {
+            let start = i * bytes
+            if start >= size { break }
+            let part = Part { fd, base: base+start, offset: offset+start, size: std.num.min(size-start,bytes) }
+            if lanes.jobs.send(part) is .Ok(_) { sent += 1 } else { ok = false; break }
+        }
+        for _i in 0..sent {
+            let next = lanes.done.recv() ?? false
+            ok = ok && next
+        }
+        ok
+    }
+}
+
+priv fn load(d: Device, files: Files, id: u64, offset: u64, size: u64, key: str) -> u64 needs { Gpu, Reader } fails { h3graph.Problem } {
+    if id >= files.fds.len() || offset > 9223372036854775807 - size {
+        fail h3graph.Problem { message: "invalid read for $key" }
+    }
+    let buf = Gpu.alloc(d.ctx, size, .None)
+    if buf == 0 { fail h3graph.Problem { message: "cannot allocate $size bytes for $key" } }
+    errdefer Gpu.release(d.ctx, buf)
+    let base = Gpu.storage(buf, size)
+    if base == 0 { fail h3graph.Problem { message: "no shared storage for $key" } }
+    if !Reader.read(files.fds[id], base, offset, size) {
+        fail h3graph.Problem { message: "incomplete read of $size bytes for $key" }
+    }
+    buf
+}

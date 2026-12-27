@@ -1,0 +1,17 @@
+namespace h3dwd
+
+struct Plan { rotation: h3graph.Buffer, groups: Vec<Group> }
+
+fn plan(mut g: h3graph.Graph, grid: Grid, st: u64, s: u64) -> Plan fails { h3graph.Problem } {
+    let rotation = g.floats(grid.rows(), 24, angles(grid, st, s))?
+    Plan { rotation, groups: windows(grid, st, s) }
+}
+
+fn attend(mut g: h3graph.Graph, p: Plan, qkv: h3graph.Buffer, unit: h3graph.Buffer, half: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    let x = h3attn.inputs(mut g, qkv, 32, unit, unit, 0.00001, .Some(p.rotation), half, true, false)?
+    let out = g.empty(qkv.rows, 2048)?
+    for batch in p.groups {
+        h3attn.attend_windows(mut g, x, batch.nq, batch.queries, batch.nk, batch.keys, out)?
+    }
+    out
+}

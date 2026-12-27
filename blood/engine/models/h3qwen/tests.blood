@@ -1,0 +1,53 @@
+namespace h3qwen
+
+test "embedding binds ordered BF16 rows including repeated tokens" {
+    let g = h3graph.Graph.new()
+    g.tensors.insert("embed_tokens.weight", h3graph.Tensor { shape: [10, 4], dtype: "BF16", offset: 100, bytes: 80, file: 9 })
+    let x = embed(mut g, [7, 0, 7])?
+    assert x.rows == 3 && x.cols == 4
+    let offsets: Vec<u64> = []
+    for op in g.ops {
+        if op is .Bind { buf, source } {
+            if source is .Checkpoint { key, file, offset } {
+                assert key == "embed_tokens.weight" && file == 9 && buf.bytes == 8
+                offsets.push(offset)
+            }
+        }
+    }
+    assert offsets.len() == 3 && offsets[0] == 156 && offsets[1] == 100 && offsets[2] == 156
+}
+
+test "interleaved MRoPE returns to time at frequency sixty" {
+    let a = angles([Position { time: 3, height: 5, width: 7 }])
+    let theta: f32 = 5000000.0
+    assert a[0] == 3.0 && a[1] == 5.0 / theta.pow(1.0 / 64.0)
+    assert a[59] == 7.0 / theta.pow(59.0 / 64.0)
+    assert a[61] == 3.0 / theta.pow(61.0 / 64.0)
+}
+
+test "capture precedes picture feature injection" {
+    let g = h3graph.Graph.new()
+    g.tensors.insert("embed_tokens.weight", h3graph.Tensor { shape: [2, 128], dtype: "BF16", bytes: 512, offset: 0 })
+    for name in ["input_layernorm", "post_attention_layernorm", "self_attn.q_norm", "self_attn.k_norm"] {
+        g.tensors.insert("layers.0.${name}.weight", h3graph.Tensor { shape: [128], dtype: "F32", bytes: 512, offset: 0 })
+    }
+    for name in ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"] {
+        g.tensors.insert("layers.0.${name}.weight", h3graph.Tensor { shape: [128, 128], dtype: "F32", bytes: 65536, offset: 0 })
+    }
+    let merged = g.input("merged", 1, 128)?
+    let feature = g.input("feature", 1, 128)?
+    let picture = Picture { start: 1, merged, deepstack: [feature] }
+    let p = Position { time: 0, height: 0, width: 0 }
+    let result = encode_prompt(mut g, [1, 0], [p, p], [move picture], [0], false)?
+    let captured = result.layers.lookup(0) ?? result.context
+    assert captured.index() < result.context.index()
+    assert g.last[captured.index()] == g.ops.len()
+    assert result.context.rows == 2 && result.context.cols == 128
+    let added = false
+    for op in g.ops {
+        if op is .Kernel { name, args, .. } {
+            if name == "binary_op" && args[1] == feature { added = args[0].index() > captured.index() }
+        }
+    }
+    assert added
+}

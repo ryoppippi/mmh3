@@ -1,0 +1,119 @@
+namespace h3gpu
+
+priv fn grab(d: Device, size: u64, source: h3graph.Source, inputs: Map<str, Vec<f32>>) -> u64 needs { Gpu } fails { h3graph.Problem } {
+    let handle = match source {
+        .Empty => Gpu.alloc(d.ctx, size, .None)
+        .Checkpoint { .. } => fail h3graph.Problem { message: "unbound checkpoint" }
+        .Floats(v) => {
+            if v.len() * 4 != size { fail h3graph.Problem { message: "wrong float allocation size" } }
+            Gpu.upload_f32(d.ctx, size, v.view_of())
+        }
+        .Words(v) => {
+            if v.len() * 4 != size { fail h3graph.Problem { message: "wrong word allocation size" } }
+            Gpu.upload_u32(d.ctx, size, v)
+        }
+        .Input(key) => {
+            let .Some(v) = inputs.get_view(key) else { fail h3graph.Problem { message: "missing graph input $key" } }
+            if v.len() * 4 != size { fail h3graph.Problem { message: "wrong input size for $key" } }
+            Gpu.upload_f32(d.ctx, size, v.view_of())
+        }
+    }
+    if handle == 0 { fail h3graph.Problem { message: "GPU allocation of $size bytes failed" } }
+    handle
+}
+
+priv fn clear(d: Device, handles: [u64], borrowed: [bool]) needs { Gpu } {
+    for i in 0..handles.len() { if handles[i] != 0 && !borrowed[i] { Gpu.release(d.ctx, handles[i]) } }
+}
+
+priv fn launch(d: Device, files: Files, mut cache: Cache, limit: u64, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str, Vec<f32>>, mut handles: [u64], mut borrowed: [bool]) needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
+    let ids = Vec.with_capacity<u64>(30)
+    for i in 0..g.ops.len() {
+        match g.ops[i] {
+            .Bind { buf, source } => {
+                if source is .Checkpoint { file, offset, key } {
+                    let (h, kept) = cache.weight(d, files, file, offset, buf.bytes, key, limit)?
+                    handles[buf.index()] = h
+                    borrowed[buf.index()] = kept
+                } else {
+                    handles[buf.index()] = grab(d, buf.bytes, source, inputs)?
+                }
+            }
+            .Gather { x,scales,values,factors } => {
+                d.sync()?
+                let (rows,steps) = Collective.gather(download(handles,x)?,download(handles,scales)?)?
+                upload(handles,values,rows)?
+                upload(handles,factors,steps)?
+            }
+            .Scatter { sent,received } => {
+                d.sync()?
+                let columns = Collective.scatter(download(handles,sent)?)?
+                upload(handles,received,columns)?
+            }
+            .Product { x,w,out,offset,half } => {
+                if Gpu.product(d.ctx, handles[x.index()], handles[w.index()], handles[out.index()], x.rows, w.rows, x.cols, out.cols, offset, half) != 0 {
+                    fail h3graph.Problem { message: "failed matrix multiplication at op $i" }
+                }
+            }
+            .Kernel { name,args,params,count,groups } => {
+                ids.clear()
+                for b in args { ids.push(handles[b.index()]) }
+                if Gpu.run(d.ctx, terminated(name)?, ids, params, params.len() * 4, count, group_size(name), groups) != 0 {
+                    fail h3graph.Problem { message: "failed dispatch of $name at op $i" }
+                }
+            }
+        }
+        for id in plan.release[i] {
+            if !borrowed[id] { Gpu.release(d.ctx, handles[id]) }
+            handles[id] = 0
+        }
+    }
+}
+
+pub fn Device.execute(d: Device, files: Files, g: h3graph.Graph, inputs: Map<str, Vec<f32>>, outputs: [h3graph.Buffer]) -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
+    let plan = g.schedule(outputs)?
+    let _ = room(d, plan.peak)?
+    let cache = Cache { buffers: Map.new() }
+    provide { Collective.Local } { execute(d, files, mut cache, 0, g, plan, inputs, outputs)? }
+}
+
+fn execute(d: Device, files: Files, mut cache: Cache, limit: u64, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str, Vec<f32>>,
+    outputs: [h3graph.Buffer]) -> Vec<Vec<f32>> needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
+    let handles = Vec.filled<u64>(g.last.len(), 0)
+    let borrowed = Vec.filled<bool>(g.last.len(), false)
+    defer clear(d, handles, borrowed)
+    launch(d, files, mut cache, limit, g, plan, inputs, mut handles, mut borrowed)?
+    d.sync()?
+    let result = Vec.with_capacity<Vec<f32>>(outputs.len())
+    for b in outputs {
+        let data = Vec.filled<f32>(b.len(), 0.0)
+        if Gpu.read(handles[b.index()], mut data, b.bytes) != 0 { fail h3graph.Problem { message: "device read failed" } }
+        result.push(move data)
+    }
+    result
+}
+
+pub linear struct Output { priv raw: u64, priv ctx: u64, bytes: u64 }
+
+pub fn Output.handle(output: Output) -> u64 { output.raw }
+
+pub fn Output.close(move output: Output) needs { Gpu } {
+    let Output { raw,ctx,.. } = move output
+    Gpu.release(ctx,raw)
+}
+
+pub fn Device.output(d: Device, files: Files, g: h3graph.Graph, out: h3graph.Buffer) -> Output
+    needs { Gpu, Reader } fails { h3graph.Problem } {
+    let plan = g.schedule([out])?
+    let _ = room(d,plan.peak)?
+    let handles = Vec.filled<u64>(g.last.len(),0)
+    let borrowed = Vec.filled<bool>(g.last.len(),false)
+    defer clear(d,handles,borrowed)
+    let cache = Cache { buffers: Map.new() }
+    provide { Collective.Local } { launch(d,files,mut cache,0,g,plan,Map.new(),mut handles,mut borrowed)? }
+    d.sync()?
+    let raw = handles[out.index()]
+    if raw == 0 || borrowed[out.index()] { fail h3graph.Problem { message: "expected an owned result" } }
+    handles[out.index()] = 0
+    Output { raw, ctx: d.ctx, bytes: out.bytes }
+}

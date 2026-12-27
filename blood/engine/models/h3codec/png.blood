@@ -1,0 +1,64 @@
+namespace h3codec
+
+fn big(mut bytes: std.bytes.Bytes, n: u64) {
+    bytes.push_byte(((n >> 24) & 255).to_u8())
+    bytes.push_byte(((n >> 16) & 255).to_u8())
+    bytes.push_byte(((n >> 8) & 255).to_u8())
+    bytes.push_byte((n & 255).to_u8())
+}
+
+fn chunk(mut out: std.bytes.Bytes, name: [u8], data: [u8]) needs { Media } {
+    big(mut out, data.len())
+    out.push_bytes(name)
+    out.push_bytes(data)
+    let crc = Media.checksum(0,name,4)
+    if !data.is_empty() { crc = Media.checksum(crc,data,data.len().to_u32()) }
+    big(mut out,crc)
+}
+
+pub fn image(path: str, pixels: [f32], width: u64, height: u64) needs { Media, std.sys.Fs }
+    fails { h3media.Error, std.sys.IoError } {
+    if path.is_empty() || path.contains("\0") { fail bad("invalid image destination") }
+    let rgb = h3media.rgb(pixels,width,height)?
+    let stride = width*3
+    let rows = std.bytes.Bytes.with_capacity(height*(stride+1))
+    for y in 0..height {
+        let line = rgb[y*stride..(y+1)*stride]
+        rows.push_byte(1)
+        rows.push_bytes(line[0..3])
+        for i in 3..stride {
+            rows.push_byte(((line[i].to_u64()+256-line[i-3].to_u64()) & 255).to_u8())
+        }
+    }
+    let raw = rows.into_vec()
+    let size: [u64;1] = [Media.compress_bound(raw.len())]
+    if size[0] == 0 || size[0] > 2147483647 { fail bad("PNG exceeds a single data chunk") }
+    let data = Vec.filled<u8>(size[0],0)
+    if Media.compress(mut data,mut size,raw,raw.len(),3) != 0 { fail bad("PNG compression failed") }
+    let header = std.bytes.Bytes.new()
+    big(mut header,width)
+    big(mut header,height)
+    header.push_bytes([8,2,0,0,0])
+    let out = std.bytes.Bytes.with_capacity(size[0]+57)
+    out.push_bytes([137,80,78,71,13,10,26,10])
+    chunk(mut out,[73,72,68,82],header.into_vec())
+    chunk(mut out,[73,68,65,84],data[0..size[0]])
+    chunk(mut out,[73,69,78,68],[])
+    std.sys.Fs.write_atomic(path,out.into_vec())?
+}
+
+test "PNG preserves truncated RGB codes across rows and channels" {
+    provide { std.sys.Host, Media } {
+        let tmp = std.r#test.TempDir.with_prefix("h3png")?
+        defer tmp.close()?
+        let path = std.path.join(tmp.path(), "odd name.png")
+        image(path,[0.5,1.1,0.0,1.0, 0.0,-0.1,1.0,0.5, 1.0,0.25,0.5,1.0],2,2)?
+        let expected: Vec<u8> = [127,0,255,255,0,63,0,255,127,255,127,255]
+        let pic = h3media.still(path)?
+        assert pic.width == 2 && pic.height == 2
+        assert h3media.rgb(pic.pixels,2,2)? == expected
+        let native = still(path)?
+        assert h3media.rgb(native.pixels,2,2)? == expected
+    }
+}
+

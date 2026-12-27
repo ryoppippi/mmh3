@@ -1,0 +1,1 @@
+Package { name: "h3net", deps: [Dep { name: "h3wire" }] }

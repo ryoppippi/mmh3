@@ -1,0 +1,57 @@
+# mmh3 in Blood
+
+An experimental port of the mmh3 host program to Blood 0.0.25. It covers the image and video
+commands, the HTTP server, workers and the model tools. The Rust program remains the reference.
+
+The Metal kernels in `crates/mmh3-metal/kernels` and the Swift runtime beside them are shared with
+the Rust build. The port adds a few kernels of its own for audio, reference and upscaling layouts.
+A speed difference therefore comes from scheduling, loading and graph construction, not from a
+different matrix product.
+
+## Build and run
+
+Run from the repository root on an Apple silicon Mac with Metal tensor operations and Xcode.
+
+```sh
+export BLOOD=/path/to/blood-0.0.25/blood
+make -C blood app tools
+blood/build/mmh3-blood image --models models --prompt 'A red boat at a jetty.' --seed 1 --out boat.png
+blood/build/mmh3-blood generate --models models --schedule pih3 \
+  --dwd minimax_h3_pih3_2step_dwd.safetensors --width 640 --height 384 --frames 73 \
+  --prompt 'A red boat drifts down a river.' --seed 1 --out boat.mp4
+blood/build/mmh3-blood server --models models
+```
+
+Set `MMH3_ROOT` to the repository to start the program from another directory. `MMH3_READ_WORKERS`
+sets the number of checkpoint readers, from 1 to 64. Options and HTTP routes follow the Rust
+program. See [the documentation](../docs/README.md) for what they mean.
+
+## Tests
+
+```sh
+make -C blood check
+make -C blood test
+make -C blood metal-test
+make -C blood host-test
+```
+
+`test` needs ffmpeg on the `PATH`. `h3proof` explores every buffer schedule of up to five
+operations over three buffers and checks that each buffer is released once, after its last use.
+It says nothing about longer graphs, the kernels, or numerical accuracy.
+
+## What has been compared with Rust
+
+Measured on an Apple M5 Max with the INT8 checkpoints. Equality means identical decoded RGB, raw
+video frames and floating-point PCM.
+
+| Workload | Result |
+| --- | --- |
+| Two seeds at 2048 × 2048 in one batch | Equal |
+| Text and keyframe video, drafts | Equal |
+| One worker, either language on either side | Equal |
+| Two workers, either language on either side | Equal to each other. Splitting the attention changes rounding, so the output differs from a local run in both languages. |
+| AAC in the final MP4 | Differs, since the encoders differ. The PCM before encoding is equal. |
+
+The two-worker runs used processes on one Mac. Speed across several machines, and speed and
+accuracy on NVIDIA hardware, have not been measured. The CUDA host code compiles on Linux ARM64
+and passes its tests without a GPU.

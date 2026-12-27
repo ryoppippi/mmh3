@@ -1,0 +1,34 @@
+namespace h3
+
+fn phase(shape: h3layout.GenerationShape, draft: bool) -> h3layout.GenerationShape {
+    if draft { h3layout.GenerationShape { height: shape.height / 2, width: shape.width / 2, ..shape } } else { shape }
+}
+
+fn enlarge(d: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationShape, latent: Vec<f32>) -> Vec<f32>
+    needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let h = shape.height / 16
+    let w = shape.width / 16
+    let frames = shape.latent_frames
+    if o.latent_upscaler.is_empty() {
+        return h3upscale.resize_video(latent, 24, frames, h, w, h * 2, w * 2)?
+    }
+    let g = h3graph.Graph.new()
+    let files = h3gpu.Files.new()
+    defer h3gpu.Files.close(move files)
+    index(mut g, checkpoint(o.latent_upscaler)?, files.add(o.latent_upscaler)?, "")?
+    let x = g.floats(24, frames * h * w, latent.clone())?
+    let out = h3upscale.upscale(mut g, x, frames, h, w)?
+    run_one(d, files, g, Map.new(), out)?
+}
+
+fn redraw(d: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationShape, cfg: Step, latent: [f32], velocity: [f32],
+    mut rng: h3sampler.NormalSampler) -> Vec<f32>
+    needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    if latent.len() != velocity.len() { fail h3graph.Problem { message: "invalid draft velocity" } }
+    let clean = Vec.with_capacity<f32>(latent.len())
+    for i in 0..latent.len() { clean.push(latent[i] - cfg.sigma * velocity[i]) }
+    let pixels = enlarge(d, o, shape, clean)?
+    let fresh = rng.samples(pixels.len())
+    for i in 0..pixels.len() { pixels[i] = (1.0 - cfg.next) * pixels[i] + cfg.next * fresh[i] }
+    pixels
+}
