@@ -1,0 +1,193 @@
+{
+  "baseline": "63594b5070ac7a83403418362c759aab006e207f",
+  "candidate": "af8eee3948806afb0314e5d3598d42ea0e507070",
+  "device": "Apple M5 Max",
+  "prompts": {
+    "image": "A small bright red wooden boat is tied to a weathered oak jetty on a quiet river by a stone bridge. The bow bears the neatly painted word ALBA in white. The soft early morning sun lights the ropes and the rippling reflections of the arches. A realistic colour photograph, detailed wood grain, calm composition.",
+    "video": "A small bright red wooden boat drifts down a calm river under a stone bridge. The camera slowly tracks the boat from the bank. Sunlight glitters on the ripples. Only splashing water and birds chirping are audible."
+  },
+  "note": "Decoded stream digests refer to the original RGB or raw video and floating-point PCM. MP4 files are viewing copies. Timing samples failed the background load filter.",
+  "cases": {
+    "image": {
+      "hashes": {
+        "1": [
+          "0,v,SHA256=b722bcffc5cd0106dc4af246b424896a6aa3daabea37d5919e7d86587de2bc5b"
+        ],
+        "2": [
+          "0,v,SHA256=c2082bdd77b32ff69c2e777cc3dd8626635268dca113f7e9489131510835a81b"
+        ]
+      },
+      "samples": [
+        {
+          "trial": 0,
+          "size": 0,
+          "seconds": 79.68389037504676,
+          "overlap": false,
+          "other_cpu_percent": 69.54758871006212,
+          "swap_mib": 1.484375,
+          "other_gpu_percent": 38.08052161256214,
+          "seeds": [
+            "1",
+            "2"
+          ],
+          "equal": true
+        },
+        {
+          "trial": 0,
+          "size": 2,
+          "seconds": 68.95561083400389,
+          "overlap": false,
+          "other_cpu_percent": 67.024852318965,
+          "swap_mib": 7.015625,
+          "other_gpu_percent": 60.651916975516066,
+          "seeds": [
+            "1",
+            "2"
+          ],
+          "equal": true
+        },
+        {
+          "trial": 1,
+          "size": 2,
+          "seconds": 65.20421700002044,
+          "overlap": false,
+          "other_cpu_percent": 67.57076013268342,
+          "swap_mib": 49.78125,
+          "other_gpu_percent": 22.124042543131036,
+          "seeds": [
+            "1",
+            "2"
+          ],
+          "equal": true
+        },
+        {
+          "trial": 1,
+          "size": 0,
+          "seconds": 77.63928799997666,
+          "overlap": false,
+          "other_cpu_percent": 68.60017664428891,
+          "swap_mib": 23.515625,
+          "other_gpu_percent": 13.648395381991634,
+          "seeds": [
+            "1",
+            "2"
+          ],
+          "equal": true
+        }
+      ],
+      "filter": [
+        {
+          "trial": 0,
+          "load": "busy",
+          "excluded": [
+            "other GPU work"
+          ]
+        },
+        {
+          "trial": 1,
+          "load": "busy",
+          "excluded": [
+            "other GPU work"
+          ]
+        }
+      ]
+    },
+    "video": {
+      "hashes": {
+        "1": [
+          "0,v,SHA256=5d78b92f496f86f34fd47f7e2c67eb8cdf18c98b6ebb458f7cb3c5b7fe5d9e28",
+          "1,a,SHA256=d572c2d88f35ebe75262287d18143d2f6d4ea4904fbbce0d7bb3c7a60a49d66e"
+        ],
+        "2": [
+          "0,v,SHA256=e58d91838ba13166f518ddf911a6361b835520def1059f9dc11d05fa060ea3be",
+          "1,a,SHA256=8ab46757f23b00571a0853a8f078b54c6ca233144e83f6fcce3cb843d0838ad7"
+        ]
+      },
+      "samples": [
+        {
+          "trial": 0,
+          "size": 0,
+          "seconds": 49.952203375985846,
+          "overlap": false,
+          "other_cpu_percent": 76.67021588457844,
+          "swap_mib": 2.984375,
+          "other_gpu_percent": 20.12240524475488,
+          "seeds": [
+            "1",
+            "2"
+          ],
+          "equal": true
+        },
+        {
+          "trial": 0,
+          "size": 2,
+          "seconds": 35.72270387498429,
+          "overlap": false,
+          "other_cpu_percent": 68.90631963897634,
+          "swap_mib": 0.875,
+          "other_gpu_percent": 22.533820934078264,
+          "seeds": [
+            "1",
+            "2"
+          ],
+          "equal": true
+        },
+        {
+          "trial": 1,
+          "size": 2,
+          "seconds": 36.766192541021155,
+          "overlap": false,
+          "other_cpu_percent": 70.08073064121334,
+          "swap_mib": 0.4375,
+          "other_gpu_percent": 20.12590663758321,
+          "seeds": [
+            "1",
+            "2"
+          ],
+          "equal": true
+        },
+        {
+          "trial": 1,
+          "size": 0,
+          "seconds": 45.47156062501017,
+          "overlap": false,
+          "other_cpu_percent": 70.66305999948513,
+          "swap_mib": 1.234375,
+          "other_gpu_percent": 15.131017491877563,
+          "seeds": [
+            "1",
+            "2"
+          ],
+          "equal": true
+        }
+      ],
+      "filter": [
+        {
+          "trial": 0,
+          "load": "busy",
+          "excluded": [
+            "other GPU work",
+            "uneven CPU load"
+          ]
+        },
+        {
+          "trial": 1,
+          "load": "busy",
+          "excluded": [
+            "other GPU work"
+          ]
+        }
+      ]
+    }
+  },
+  "worker": {
+    "one-step": [
+      "0,v,SHA256=c577ef50e235f90b0acd5df88af7a001aa54b947dbee9255c1641a64479b57c9",
+      "1,a,SHA256=1bd412aa464c41533e2cf80f5f671a7934b9ffd62a5d4001a7a77fa903e26e8c"
+    ],
+    "keyframes": [
+      "0,v,SHA256=08230232eb4f448cdb0eeece353660ad1a157035f1495be2322ca987e9a7a0d9",
+      "1,a,SHA256=eaebb0727d849da38d036e57a0da5cb995c912ed9476740221b96c5969f6443a"
+    ]
+  }
+}
