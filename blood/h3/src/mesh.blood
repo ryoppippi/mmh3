@@ -21,7 +21,11 @@ priv fn peer_absent(peer: u64) -> h3net.Remote { invalid_work("no connection to 
 priv fn shard_rows(span: h3wire.ShardSpan) -> u64 { (span.tokens[1] - span.tokens[0]).to_u64() }
 priv fn shard_heads(span: h3wire.ShardSpan) -> u64 { (span.heads[1] - span.heads[0]).to_u64() }
 
-fn open_mesh(shard: h3shard.Shard, hidden: u64, token: str) -> Mesh needs { std.sys.Net } fails { h3net.Remote } {
+fn peer_address(listen: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.from_ip(listen.ip(),0)
+}
+
+fn open_mesh(shard: h3shard.Shard, hidden: u64, token: str, address: std.sys.SocketAddr) -> Mesh needs { std.sys.Net } fails { h3net.Remote } {
     let exchange = h3shard.Exchange.new(shard,hidden,false) ?? fail invalid_work("invalid rank assignment")
     let _ = exchange.regions() ?? fail invalid_work("rank assignment is too large")
     let ranks = shard.spans.len()
@@ -36,7 +40,7 @@ fn open_mesh(shard: h3shard.Shard, hidden: u64, token: str) -> Mesh needs { std.
             listener: .None, peers: move peers }
     }
     errdefer close_peer_sockets(move peers)
-    let listener = h3net.listen(std.sys.SocketAddr.unspecified(0)) ?? fail invalid_work("cannot listen for peer ranks")
+    let listener = h3net.listen(peer_address(address)) ?? fail invalid_work("cannot listen for peer ranks")
     errdefer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener) ?? fail invalid_work("cannot listen for peer ranks")
     Mesh { port: port.to_u32(), shard: shard.clone(), exchange: move exchange, hidden, token: token.clone(),
@@ -291,9 +295,15 @@ priv fn mesh_failure(result: Result<(Vec<u8>,Vec<u8>),h3net.Remote>) -> str {
     match result { .Ok(_) => "", .Err(e) => e.message.clone() }
 }
 
+test "peer listeners keep the worker interface and choose a fresh port" {
+    assert peer_address(std.sys.SocketAddr.localhost(7833)) == std.sys.SocketAddr.localhost(0)
+    assert peer_address(std.sys.SocketAddr.localhost_v6(7833)) == std.sys.SocketAddr.localhost_v6(0)
+    assert peer_address(std.sys.SocketAddr.unspecified(7833)) == std.sys.SocketAddr.unspecified(0)
+}
+
 test "one rank gathers and scatters without a socket" {
     provide { std.sys.Host } {
-        let mesh = open_mesh(mesh_shard(0,1)?,8,"")?
+        let mesh = open_mesh(mesh_shard(0,1)?,8,"",std.sys.SocketAddr.localhost(0))?
         defer close_mesh(move mesh)
         assert mesh.port == 0
         let offer = mesh_offer(mesh)?
@@ -308,7 +318,7 @@ test "one rank gathers and scatters without a socket" {
 
 priv fn mesh_rank(rank: u32, ranks: u64, offers: std.sync.Channel<(u32,u32)>, tables: std.sync.Channel<h3wire.SessionTable>) -> bool
     needs { std.sys.Net, std.sys.Dns } fails { h3net.Remote, std.Malformed } {
-    let mesh = open_mesh(mesh_shard(rank,ranks)?,8,"secret")?
+    let mesh = open_mesh(mesh_shard(rank,ranks)?,8,"secret",std.sys.SocketAddr.localhost(0))?
     defer close_mesh(move mesh)
     assert offers.try_send((rank,mesh.port)).is_ok()
     let table = tables.recv() ?? return false
@@ -377,7 +387,7 @@ priv fn mesh_gather_frames(rank: u32, to: u32) -> Vec<u8> fails { std.Malformed 
 // Gathers on rank 1 against a rank 0 whose whole side of the trade is already in the socket.
 priv fn mesh_against(script: [u8], mut heard: std.bytes.Bytes) -> str needs { std.sys.Net, std.sys.Dns }
     fails { std.sys.IoError, std.Malformed, h3net.Remote } {
-    let mesh = open_mesh(mesh_shard(1,2)?,8,"secret")?
+    let mesh = open_mesh(mesh_shard(1,2)?,8,"secret",std.sys.SocketAddr.localhost(0))?
     defer close_mesh(move mesh)
     let peer = h3net.dial_peer(std.sys.SocketAddr.localhost(mesh.port.to_u16()),0,"secret")?
     defer std.sys.Net.close_quiet(move peer)
@@ -421,7 +431,7 @@ test "the wire bytes of a gather match the Rust exchange and damaged ones are re
 
 test "a rank offers the regions Rust registers with no remote memory" {
     provide { std.sys.Host } {
-        let mesh = open_mesh(mesh_shard(1,3)?,8,"")?
+        let mesh = open_mesh(mesh_shard(1,3)?,8,"",std.sys.SocketAddr.localhost(0))?
         defer close_mesh(move mesh)
         let offer = mesh_offer(mesh)?
         assert offer.listen_port == mesh.port && mesh.port != 0
@@ -436,7 +446,7 @@ test "a rank offers the regions Rust registers with no remote memory" {
 }
 
 priv fn mesh_refuses(shard: h3shard.Shard, hidden: u64) -> bool needs { std.sys.Net } {
-    let mesh = open_mesh(shard,hidden,"") ?? return true
+    let mesh = open_mesh(shard,hidden,"",std.sys.SocketAddr.localhost(0)) ?? return true
     close_mesh(move mesh)
     false
 }
@@ -444,7 +454,7 @@ priv fn mesh_refuses(shard: h3shard.Shard, hidden: u64) -> bool needs { std.sys.
 test "a mesh refuses strangers, repeated ranks and incomplete tables" {
     provide { std.sys.Host } {
         for i in 0..2 {
-            let mesh = open_mesh(mesh_shard(2,3)?,8,"secret")?
+            let mesh = open_mesh(mesh_shard(2,3)?,8,"secret",std.sys.SocketAddr.localhost(0))?
             defer close_mesh(move mesh)
             let address = std.sys.SocketAddr.localhost(mesh.port.to_u16())
             let first = h3net.dial_peer(address,0,if i == 0 { "wrong" } else { "secret" })?
@@ -455,7 +465,7 @@ test "a mesh refuses strangers, repeated ranks and incomplete tables" {
             let message = match result { .Ok(_) => "", .Err(e) => e.message.clone() }
             assert message == if i == 0 { "a peer failed to authenticate" } else { "rank 0 joined twice" }
         }
-        let mesh = open_mesh(mesh_shard(0,2)?,8,"")?
+        let mesh = open_mesh(mesh_shard(0,2)?,8,"",std.sys.SocketAddr.localhost(0))?
         defer close_mesh(move mesh)
         assert (try gather_rows(mesh,mesh_bytes([0,2],[0,1],8,0),mesh_bytes([0,2],[0,1],4,0))).is_err()
         assert (try join_mesh(mut mesh,mesh_table([1]))).is_err()

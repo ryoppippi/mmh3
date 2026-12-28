@@ -79,7 +79,7 @@ fn session_options(models: str, request: h3wire.OpenSession, shape: h3layout.Gen
     o
 }
 
-fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str, request: h3wire.OpenSession, data: [u8]) -> h3wire.SessionReady
+fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str, address: std.sys.SocketAddr, request: h3wire.OpenSession, data: [u8]) -> h3wire.SessionReady
     needs { std.sys.Net, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3net.Remote } {
     if state.session.is_some() { fail invalid_work("worker already has an active session") }
     if request.ranks > 1 && request.sparse.method != h3wire.DENSE { fail invalid_work("multiple ranks require dense attention") }
@@ -101,7 +101,7 @@ fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str,
     if !shard.is_whole() && shard.spans[0].tokens[1].to_u64() < layout.segment(.Text).end {
         fail invalid_work("the first rank must hold all text rows")
     }
-    let mesh = open_mesh(shard,dit.model.width,token)?
+    let mesh = open_mesh(shard,dit.model.width,token,address)?
     errdefer close_mesh(move mesh)
     let offer = mesh_offer(mesh)?
     dit.conditions = move conditions
