@@ -29,6 +29,7 @@ fn PromptCache.hit<T>(mut c: PromptCache<T>, matches: T -> bool) -> bool {
     false
 }
 
+// Call after a miss. A hit has already moved the matching entry to the front.
 fn PromptCache.keep<T>(mut c: PromptCache<T>, move value: T, tokens: T -> u64) {
     let total = tokens(value)
     c.entries.push(move value)

@@ -54,7 +54,7 @@ fn identify_model(o: h3cli.Options, move files: Vec<ModelFile>) -> ModelIdentity
 
 fn same_model(a: ModelIdentity, b: ModelIdentity) -> bool { a.strength == b.strength && same_files(a.files,b.files) }
 
-struct PromptIdentity { files: Vec<ModelFile>, command: str, precision: str, text: str, media: [u8; 32] }
+struct PromptIdentity { files: Vec<ModelFile>, command: str, precision: str, text: [u8; 32], media: [u8; 32] }
 
 fn media_digest(media: Media) -> [u8; 32] {
     let hash = std.hash.Blake3.new()
@@ -90,15 +90,21 @@ fn media_digest(media: Media) -> [u8; 32] {
 
 // Only a locally encoded prompt has an identity: a worker may hold another checkpoint, and
 // --save-context has to write its file every time.
+fn local_prompt(o: h3cli.Options) -> bool {
+    o.context.is_empty() && o.save_context.is_empty() && o.workers.is_empty()
+}
+
 fn prompt_identity(o: h3cli.Options, root: str, media: Media) -> Option<PromptIdentity>
     needs { std.sys.Fs } fails { std.sys.IoError, h3cli.Error } {
-    if !o.context.is_empty() || !o.save_context.is_empty() || !o.workers.is_empty() { return .None }
+    if !local_prompt(o) { return .None }
     let files: Vec<ModelFile> = [
         model_file("text_encoder",o.text_encoder)?,
         model_file("tokenizer","$root/crates/mmh3-core/src/tokenizer/merges.txt")?
     ]
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(h3cli.read_prompt(o)?)
     .Some(PromptIdentity { files, command: o.command.clone(), precision: o.attention_precision.clone(),
-        text: h3cli.read_prompt(o)?, media: media_digest(media) })
+        text: std.hash.blake3(bytes.view_of()), media: media_digest(media) })
 }
 
 fn same_prompt(a: Option<PromptIdentity>, b: Option<PromptIdentity>) -> bool {
@@ -222,7 +228,7 @@ fn encode_inputs(card: h3gpu.Device, o: h3cli.Options, root: str, media: Media, 
         std.sys.Stdio.eprintln("reused the encoded prompt")
         conditions.modalities = kept.entries[0].modalities.clone()
     } else {
-        if kept.limit == 1 || identity.is_none() { kept.entries.clear() }
+        if kept.limit == 1 { kept.entries.clear() }
         let context = multimodal(card,o,root,media,mut conditions)?
         if identity is .Some(id) { require_unchanged(id.files)? }
         kept.keep(EncodedPrompt { identity: move identity, context: move context, modalities: conditions.modalities.clone() },
@@ -355,12 +361,12 @@ fn Resident.generate(mut held: Resident, root: str, args: [str])
     }
     let .Some(r) = held.device.take() else { fail h3graph.Problem { message: "no resident device" } }
     defer close_device(std.mem.replace(mut held.device,.Some(move r)))
-    defer {
-        if !held.prompt.entries.is_empty() && held.prompt.entries[0].identity.is_none() {
-            held.prompt.entries.clear()
-        }
+    if local_prompt(o) {
+        r.generate(root,mut o,mut held.prompt)?
+    } else {
+        let transient = PromptCache<EncodedPrompt> {}
+        r.generate(root,mut o,mut transient)?
     }
-    r.generate(root,mut o,mut held.prompt)?
 }
 
 fn Resident.healthy(held: Resident) -> bool needs { h3gpu.Gpu } {

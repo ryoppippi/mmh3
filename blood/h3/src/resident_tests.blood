@@ -70,6 +70,15 @@ test "an encoded prompt is reused only for the same words, media, precision and 
         let o = h3cli.Options { command: "image", out: "", prompt: "a cat", text_encoder: encoder.clone() }
         let media = Media {}
         let first = prompt_identity(o,root,media)?
+        let .Some(id) = first else { fail h3graph.Problem { message: "missing local prompt" } }
+        assert id.text == std.hash.blake3([97u8,32u8,99u8,97u8,116u8])
+        assert local_prompt(o)
+        o.context = "source"
+        assert !local_prompt(o) && prompt_identity(o,root,media)?.is_none()
+        o.context = ""
+        o.save_context = "destination"
+        assert !local_prompt(o) && prompt_identity(o,root,media)?.is_none()
+        o.save_context = ""
         o.seed = 9
         o.steps = 4
         assert same_prompt(first,prompt_identity(o,root,media)?)
@@ -97,7 +106,7 @@ test "an encoded prompt is reused only for the same words, media, precision and 
 
         o.workers.push(h3cli.Machine { local: false, address: "host" })
         let remote = prompt_identity(o,root,plain)?
-        assert remote.is_none() && !same_prompt(remote,remote)
+        assert !local_prompt(o) && remote.is_none() && !same_prompt(remote,remote)
     }
 }
 

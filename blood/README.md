@@ -59,8 +59,8 @@ the prompt. Other values keep the default. The least recently used entries go fi
 when their count or the total of 4096 tokens would be exceeded. Only enable extra
 history where it is appropriate to keep earlier inputs across requests.
 
-The server keys local encodings by command, precision, prompt text, reference input,
-tokeniser and encoder files. A longer local prompt can stay as the sole entry.
+The server keys local encodings by command, precision, digests of the prompt text
+and reference input, and the tokeniser and encoder files. A longer local prompt can stay as the sole entry.
 Explicit context input, context saving and requests to remote encoders skip this cache.
 `--idle-unload` clears all entries.
 
