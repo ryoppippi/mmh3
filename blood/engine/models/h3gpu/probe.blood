@@ -26,7 +26,7 @@ priv fn read_checkpoint(d: h3gpu.Device, files: h3gpu.Files, file: u64, bytes: u
 }
 
 priv fn check_submissions(d: h3gpu.Device, path: str, bytes: u64)
-    needs { std.sys.Fs, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError } {
+    needs { h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
     let weights = h3gpu.Weights.new(d,h3gpu.Files.new())
     defer h3gpu.Weights.close(move weights)
     let file = weights.files.add(path)?
