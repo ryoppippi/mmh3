@@ -76,7 +76,7 @@ priv fn verify_decoder(mut media: MediaCache, offer: Offer, role: h3server.Model
 priv fn worker_audio(mut media: MediaCache, d: h3gpu.Device, offer: Offer, frames: u64, audio: Vec<f32>) -> Vec<f32>
     needs { h3numeric.HostMath, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { h3net.Remote } {
     verify_decoder(mut media,offer,.AudioVae)?
-    let samples: Option<Vec<f32>> = try media.decode_audio(d,offer.path,frames,audio)
+    let samples: Option<Vec<f32>> = try media.decode_audio(d,offer.path,.Some(offer.version),frames,audio)
     verify_decoder(mut media,offer,.AudioVae)?
     move samples ?? fail invalid_work("audio decode failed")
 }
@@ -101,7 +101,7 @@ fn worker_video(mut media: MediaCache, d: h3gpu.Device, offers: [Offer], r: h3wi
     let pixels = try {
         let x = g.floats(24,frames*h*w,move latent)?
         let precision = vae_precision(d, d.fast, d.fast)
-        let (i,output) = media.plan(offer.path,.VideoVae,{ header,id =>
+        let (i,output) = media.plan(offer.path,.VideoVae,.Some(offer.version),{ header,id =>
             try {
                 index(mut g,header,id,"")?
                 if whole {
@@ -120,10 +120,17 @@ fn worker_video(mut media: MediaCache, d: h3gpu.Device, offers: [Offer], r: h3wi
         std.sys.IoError { .. } => fail invalid_work("video checkpoint unavailable"),
         std.Malformed { .. } => fail invalid_work("invalid video checkpoint"),
     }
-    verify_decoder(mut media,offer,.VideoVae)?
     let value = h3wire.Frames { frames: count.to_u32(),height: (h*16).to_u32(),width: (w*16).to_u32() }
+    worker_frames(mut media,offer,value,pixels,whole)?
+}
+
+fn worker_frames(mut media: MediaCache, offer: Offer, value: h3wire.Frames, pixels: [f32], whole: bool)
+    -> h3net.Output<h3wire.Frames> needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk } fails { h3net.Remote } {
+    verify_decoder(mut media,offer,.VideoVae)?
     let payload = if whole {
-        h3media.yuv420(pixels,w*16,h*16,count) ?? fail invalid_work("video conversion failed")
+        // A failed first response never starts the idle timer.
+        errdefer media.forget_source(.VideoVae,offer.path)
+        h3media.yuv420(pixels,value.width.to_u64(),value.height.to_u64(),value.frames.to_u64()) ?? fail invalid_work("video conversion failed")
     } else { wire_floats(pixels) }
     h3net.Output { value, payload }
 }
