@@ -142,6 +142,20 @@ pub struct MemoryBandwidth {
     pub memcpy_gigabytes_per_second: f32,
 }
 
+/// The target lacks an instruction or there is no usable kernel configuration.
+pub const UNAVAILABLE: c_int = -1;
+
+fn measurement(value: f32) -> Result<f32, CudaError> {
+    if value.is_finite() && value > 0.0 {
+        Ok(value)
+    } else {
+        Err(CudaError {
+            code: 1,
+            message: "invalid CUDA benchmark result".to_string(),
+        })
+    }
+}
+
 fn count(value: usize, name: &str) -> Result<c_int, CudaError> {
     if (1..=c_int::MAX as usize).contains(&value) {
         Ok(value as c_int)
@@ -213,7 +227,7 @@ pub fn gemm(
         return Err(failure(code, &message));
     }
     Ok(GemmTiming {
-        milliseconds,
+        milliseconds: measurement(milliseconds)?,
         candidates_timed,
     })
 }
@@ -236,7 +250,7 @@ pub fn mma_peak(kind: MmaKind, iterations: usize) -> Result<f32, CudaError> {
     if code != 0 {
         return Err(failure(code, &message));
     }
-    Ok(throughput)
+    measurement(throughput)
 }
 
 /// Milliseconds per dense attention call over `tokens` tokens and `heads` heads of dimension 128.
@@ -260,7 +274,7 @@ pub fn attention(tokens: usize, heads: usize, iterations: usize) -> Result<f32, 
     if code != 0 {
         return Err(failure(code, &message));
     }
-    Ok(milliseconds)
+    measurement(milliseconds)
 }
 
 pub fn memory_copy(bytes: usize, iterations: usize) -> Result<MemoryBandwidth, CudaError> {
@@ -283,14 +297,22 @@ pub fn memory_copy(bytes: usize, iterations: usize) -> Result<MemoryBandwidth, C
         return Err(failure(code, &message));
     }
     Ok(MemoryBandwidth {
-        copy_kernel_gigabytes_per_second: copy_kernel,
-        memcpy_gigabytes_per_second: memcpy,
+        copy_kernel_gigabytes_per_second: measurement(copy_kernel)?,
+        memcpy_gigabytes_per_second: measurement(memcpy)?,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_positive_finite_measurements_are_reportable() {
+        assert_eq!(measurement(1.25).unwrap(), 1.25);
+        for value in [0.0, -1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert!(measurement(value).is_err());
+        }
+    }
 
     #[test]
     fn device_counts_do_not_wrap_or_accept_zero() {

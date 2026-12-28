@@ -88,7 +88,7 @@ $(OBJ)/gemm.o: $(CUDA)/gemm/gemm.cu | $(OBJ)
 	$(NVCC) $(NVFLAGS) -c "$<" -o "$@"
 
 $(OBJ)/bench_memory.o $(OBJ)/mma_peak.o: $(OBJ)/%.o: $(BENCH)/%.cu $(BENCH)/bench_common.cuh | $(OBJ)
-	$(NVCC) $(NVFLAGS) -c "$<" -o "$@"
+	$(NVCC) $(filter-out -O2,$(NVFLAGS)) -O3 -lineinfo -c "$<" -o "$@"
 
 $(OBJ)/%.o: $(CUDA)/%.cu $(CUDA)/launch.h $(CUDA)/video.h | $(OBJ)
 	$(NVCC) $(NVFLAGS) -c "$<" -o "$@"

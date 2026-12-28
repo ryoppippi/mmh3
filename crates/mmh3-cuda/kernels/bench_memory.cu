@@ -16,7 +16,8 @@ extern "C" int mmh3_bench_memory_copy(size_t bytes, int iterations,
                                       float *kernel_gigabytes_per_second,
                                       float *memcpy_gigabytes_per_second, char *message,
                                       size_t message_size) {
-    if (bytes < sizeof(uint4) || bytes > SIZE_MAX / 2 || iterations <= 0) {
+    if (!kernel_gigabytes_per_second || !memcpy_gigabytes_per_second || bytes < sizeof(uint4) ||
+        bytes > SIZE_MAX / 2 || iterations <= 0) {
         return cuda_failure(cudaErrorInvalidValue, "memory copy", message, message_size);
     }
     int processors;
@@ -41,9 +42,12 @@ extern "C" int mmh3_bench_memory_copy(size_t bytes, int iterations,
         return cudaGetLastError();
     };
     float elapsed;
-    if ((status = copy()) != cudaSuccess ||
-        (status = measure_cuda(&elapsed, iterations, copy)) != cudaSuccess) {
+    if ((status = copy()) != cudaSuccess) {
         return cuda_failure(status, "copy kernel", message, message_size);
+    }
+    if (int error =
+            measure_cuda(&elapsed, iterations, "copy kernel", message, message_size, copy)) {
+        return error;
     }
     *kernel_gigabytes_per_second =
         static_cast<float>(2.0 * bytes * iterations / (elapsed * 1e-3) / 1e9);
@@ -53,9 +57,12 @@ extern "C" int mmh3_bench_memory_copy(size_t bytes, int iterations,
                                cudaMemcpyDeviceToDevice);
     };
     if ((status = cudaMemcpy(destination.pointer, source.pointer, bytes,
-                             cudaMemcpyDeviceToDevice)) != cudaSuccess ||
-        (status = measure_cuda(&elapsed, iterations, transfer)) != cudaSuccess) {
+                             cudaMemcpyDeviceToDevice)) != cudaSuccess) {
         return cuda_failure(status, "cudaMemcpy", message, message_size);
+    }
+    if (int error =
+            measure_cuda(&elapsed, iterations, "cudaMemcpy", message, message_size, transfer)) {
+        return error;
     }
     *memcpy_gigabytes_per_second =
         static_cast<float>(2.0 * bytes * iterations / (elapsed * 1e-3) / 1e9);

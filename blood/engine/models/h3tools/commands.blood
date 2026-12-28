@@ -78,9 +78,6 @@ fn request(command: str, args: [str]) -> Request fails { h3graph.Problem, h3cli.
         }
         r.iterations = r.number("iterations",runs)?
         if r.iterations == 0 { fail problem("iterations must be positive") }
-        if (mode == "mma" || mode == "memory") && r.iterations > 2147483647 {
-            fail problem("iterations exceed the CUDA int range")
-        }
         if mode == "memory" {
             r.megabytes = r.number("megabytes",r.megabytes)?
             if r.megabytes == 0 || r.megabytes > std.u64.MAX/2/1048576 {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -63,28 +65,38 @@ inline cudaError_t benchmark_processors(int *processors) {
     if (status != cudaSuccess) {
         return status;
     }
-    return cudaDeviceGetAttribute(processors, cudaDevAttrMultiProcessorCount, device);
+    status = cudaDeviceGetAttribute(processors, cudaDevAttrMultiProcessorCount, device);
+    if (status != cudaSuccess) {
+        return status;
+    }
+    return *processors > 0 && *processors <= INT_MAX / 16 ? cudaSuccess : cudaErrorInvalidValue;
 }
 
-template <typename Run> cudaError_t measure_cuda(float *elapsed, int iterations, Run run) {
+template <typename Run>
+int measure_cuda(float *elapsed, int iterations, const char *name, char *message,
+                 size_t message_size, Run run) {
     EventPair events;
     cudaError_t status;
     if ((status = cudaEventCreate(&events.start)) != cudaSuccess ||
         (status = cudaEventCreate(&events.stop)) != cudaSuccess ||
         (status = cudaEventRecord(events.start)) != cudaSuccess) {
-        return status;
+        return cuda_failure(status, name, message, message_size);
     }
     for (int i = 0; i < iterations; i++) {
         if ((status = run()) != cudaSuccess) {
-            return status;
+            return cuda_failure(status, name, message, message_size);
         }
     }
     if ((status = cudaEventRecord(events.stop)) != cudaSuccess ||
         (status = cudaEventSynchronize(events.stop)) != cudaSuccess ||
         (status = cudaEventElapsedTime(elapsed, events.start, events.stop)) != cudaSuccess) {
-        return status;
+        return cuda_failure(status, name, message, message_size);
     }
-    return *elapsed > 0.0f ? cudaSuccess : cudaErrorInvalidValue;
+    if (!std::isfinite(*elapsed) || *elapsed <= 0.0f) {
+        write_message(message, message_size, "CUDA events reported an invalid elapsed time");
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    return 0;
 }
 
 } // namespace

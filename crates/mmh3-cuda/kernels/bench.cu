@@ -1,4 +1,3 @@
-#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -67,6 +66,9 @@ int lt_failure(cublasStatus_t status, const char *what, char *message, size_t me
     char text[256];
     std::snprintf(text, sizeof(text), "%s: %s", what, cublasLtGetStatusString(status));
     write_message(message, message_size, text);
+    if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH) {
+        return -1;
+    }
     return 1000 + static_cast<int>(status);
 }
 
@@ -158,10 +160,13 @@ extern "C" int mmh3_bench_cublaslt_gemm(int kind, int64_t m, int64_t n, int64_t 
     }
     cublasOperation_t transpose = CUBLAS_OP_T;
     cublasOperation_t no_transpose = CUBLAS_OP_N;
-    cublasLtMatmulDescSetAttribute(lt.operation, CUBLASLT_MATMUL_DESC_TRANSA, &transpose,
-                                   sizeof(transpose));
-    cublasLtMatmulDescSetAttribute(lt.operation, CUBLASLT_MATMUL_DESC_TRANSB, &no_transpose,
-                                   sizeof(no_transpose));
+    auto set = [&](cublasLtMatmulDescAttributes_t attr, const auto &value) {
+        return cublasLtMatmulDescSetAttribute(lt.operation, attr, &value, sizeof(value));
+    };
+    if ((status = set(CUBLASLT_MATMUL_DESC_TRANSA, transpose)) != CUBLAS_STATUS_SUCCESS ||
+        (status = set(CUBLASLT_MATMUL_DESC_TRANSB, no_transpose)) != CUBLAS_STATUS_SUCCESS) {
+        return lt_failure(status, "matmul transpose", message, message_size);
+    }
 
     if (kind == GEMM_KIND_NVFP4) {
         // NOTE: block scales use cuBLASLt's swizzled layout, which needs 128-row by 4-column
@@ -180,15 +185,16 @@ extern "C" int mmh3_bench_cublaslt_gemm(int kind, int64_t m, int64_t n, int64_t 
             return cuda_failure(cuda_status, "cudaMemset scales", message, message_size);
         }
         cublasLtMatmulMatrixScale_t scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
-        cublasLtMatmulDescSetAttribute(lt.operation, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scale_mode,
-                                       sizeof(scale_mode));
-        cublasLtMatmulDescSetAttribute(lt.operation, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scale_mode,
-                                       sizeof(scale_mode));
-        cublasLtMatmulDescSetAttribute(lt.operation, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-                                       &weight_scales.pointer, sizeof(weight_scales.pointer));
-        cublasLtMatmulDescSetAttribute(lt.operation, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-                                       &activation_scales.pointer,
-                                       sizeof(activation_scales.pointer));
+        if ((status = set(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, scale_mode)) !=
+                CUBLAS_STATUS_SUCCESS ||
+            (status = set(CUBLASLT_MATMUL_DESC_B_SCALE_MODE, scale_mode)) !=
+                CUBLAS_STATUS_SUCCESS ||
+            (status = set(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, weight_scales.pointer)) !=
+                CUBLAS_STATUS_SUCCESS ||
+            (status = set(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, activation_scales.pointer)) !=
+                CUBLAS_STATUS_SUCCESS) {
+            return lt_failure(status, "matmul scale", message, message_size);
+        }
     }
 
     // Column-major view: D[n, m] = W^T[k, n]^T * X^T[k, m], which is row-major y[m, n].
@@ -204,8 +210,12 @@ extern "C" int mmh3_bench_cublaslt_gemm(int kind, int64_t m, int64_t n, int64_t 
         return lt_failure(status, "cublasLtMatmulPreferenceCreate", message, message_size);
     }
     size_t workspace_bytes = WORKSPACE_BYTES;
-    cublasLtMatmulPreferenceSetAttribute(lt.preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                         &workspace_bytes, sizeof(workspace_bytes));
+    status = cublasLtMatmulPreferenceSetAttribute(lt.preference,
+                                                  CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                  &workspace_bytes, sizeof(workspace_bytes));
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        return lt_failure(status, "matmul workspace", message, message_size);
+    }
 
     cublasLtMatmulHeuristicResult_t results[REQUESTED_ALGORITHMS];
     int returned = 0;
@@ -233,25 +243,32 @@ extern "C" int mmh3_bench_cublaslt_gemm(int kind, int64_t m, int64_t n, int64_t 
                                   lt.layout_d, output.pointer, lt.layout_d, algorithm,
                                   workspace.pointer, WORKSPACE_BYTES, nullptr);
         };
-        bool usable = true;
-        for (int run = 0; run < WARMUP_RUNS && usable; run++) {
-            usable = launch() == CUBLAS_STATUS_SUCCESS;
+        for (int run = 0; run < WARMUP_RUNS; run++) {
+            status = launch();
+            if (status != CUBLAS_STATUS_SUCCESS) {
+                break;
+            }
         }
-        if (!usable || cudaDeviceSynchronize() != cudaSuccess) {
+        if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH) {
             cudaGetLastError();
             continue;
         }
-        float elapsed;
-        cublasStatus_t result = CUBLAS_STATUS_SUCCESS;
-        cuda_status = measure_cuda(&elapsed, iterations, [&]() {
-            result = launch();
-            return result == CUBLAS_STATUS_SUCCESS ? cudaSuccess : cudaErrorLaunchFailure;
-        });
-        if (result != CUBLAS_STATUS_SUCCESS) {
-            return lt_failure(result, "cublasLtMatmul", message, message_size);
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            return lt_failure(status, "matmul warm-up", message, message_size);
         }
-        if (cuda_status != cudaSuccess) {
-            return cuda_failure(cuda_status, "cublasLtMatmul", message, message_size);
+        if ((cuda_status = cudaDeviceSynchronize()) != cudaSuccess) {
+            return cuda_failure(cuda_status, "matmul warm-up", message, message_size);
+        }
+        float elapsed;
+        int error =
+            measure_cuda(&elapsed, iterations, "cublasLtMatmul", message, message_size, [&]() {
+                status = launch();
+                return status == CUBLAS_STATUS_SUCCESS ? cudaSuccess : cudaErrorLaunchFailure;
+            });
+        if (error) {
+            return status == CUBLAS_STATUS_SUCCESS
+                       ? error
+                       : lt_failure(status, "cublasLtMatmul", message, message_size);
         }
         float average = elapsed / iterations;
         if (timed == 0 || average < best) {
@@ -309,19 +326,25 @@ extern "C" int mmh3_bench_int8_gemm(int64_t m, int64_t n, int64_t k, int iterati
                                    nullptr);
     };
     for (int tiling = 0; tiling < mmh3_int8_gemm_config_count() * height_count; tiling++) {
-        bool usable = true;
-        for (int warmup = 0; warmup < WARMUP_RUNS && usable; warmup++) {
-            usable = run(tiling) == 0;
+        auto launch = [&]() { return static_cast<cudaError_t>(run(tiling)); };
+        for (int warmup = 0; warmup < WARMUP_RUNS; warmup++) {
+            status = launch();
+            if (status != cudaSuccess) {
+                break;
+            }
         }
-        if (!usable || cudaDeviceSynchronize() != cudaSuccess) {
+        if (status == cudaErrorInvalidConfiguration || status == cudaErrorLaunchOutOfResources ||
+            status == cudaErrorNotSupported || status == cudaErrorInvalidValue) {
             cudaGetLastError();
             continue;
         }
+        if (status != cudaSuccess || (status = cudaDeviceSynchronize()) != cudaSuccess) {
+            return cuda_failure(status, "int8 GEMM warm-up", message, message_size);
+        }
         float elapsed;
-        status = measure_cuda(&elapsed, iterations,
-                              [&]() { return static_cast<cudaError_t>(run(tiling)); });
-        if (status != cudaSuccess) {
-            return cuda_failure(status, "int8 GEMM", message, message_size);
+        if (int error =
+                measure_cuda(&elapsed, iterations, "int8 GEMM", message, message_size, launch)) {
+            return error;
         }
         float average = elapsed / iterations;
         if (*configs_timed == 0 || average < *best_milliseconds) {
@@ -368,9 +391,9 @@ extern "C" int mmh3_bench_attention(int tokens, int heads, int iterations, float
                             message, message_size);
     }
     float elapsed;
-    status = measure_cuda(&elapsed, iterations, [&]() { return static_cast<cudaError_t>(run()); });
-    if (status != cudaSuccess) {
-        return cuda_failure(status, "attention", message, message_size);
+    if (int error = measure_cuda(&elapsed, iterations, "attention", message, message_size,
+                                 [&]() { return static_cast<cudaError_t>(run()); })) {
+        return error;
     }
     *milliseconds = elapsed / iterations;
     return 0;

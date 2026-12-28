@@ -150,7 +150,8 @@ cudaError_t launch_kind(int kind, int blocks, int iterations, uint32_t *sink,
 
 extern "C" int mmh3_bench_mma_peak(int kind, int iterations, float *tera_operations_per_second,
                                    char *message, size_t message_size) {
-    if (iterations <= 0 || kind < MMA_KIND_BF16_F32 || kind > MMA_KIND_E4M3_F16) {
+    if (!tera_operations_per_second || iterations <= 0 || kind < MMA_KIND_BF16_F32 ||
+        kind > MMA_KIND_E4M3_F16) {
         return cuda_failure(cudaErrorInvalidValue, "mma peak", message, message_size);
     }
     int arch;
@@ -179,9 +180,12 @@ extern "C" int mmh3_bench_mma_peak(int kind, int iterations, float *tera_operati
     };
     float elapsed;
     if ((status = launch(iterations / 8 + 1)) != cudaSuccess ||
-        (status = cudaDeviceSynchronize()) != cudaSuccess ||
-        (status = measure_cuda(&elapsed, 1, [&]() { return launch(iterations); })) != cudaSuccess) {
+        (status = cudaDeviceSynchronize()) != cudaSuccess) {
         return cuda_failure(status, "mma peak", message, message_size);
+    }
+    if (int error = measure_cuda(&elapsed, 1, "mma peak", message, message_size,
+                                 [&]() { return launch(iterations); })) {
+        return error;
     }
     const double warps = static_cast<double>(blocks) * THREADS_PER_BLOCK / 32;
     const double operations = warps * iterations * CHAINS * operations_per_mma;
