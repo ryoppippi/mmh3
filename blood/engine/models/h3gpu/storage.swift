@@ -26,6 +26,11 @@ public func gpuSync(_ ctx: UnsafeMutableRawPointer) -> Int32 { metalSynchronize(
 @_cdecl("mmh3_gpu_memory_info")
 public func gpuMemory(_ data: UnsafeMutablePointer<UInt64>) -> Int32 { metalMemoryInfo(data) }
 
+@_cdecl("mmh3_gpu_pool_limits")
+public func gpuPoolLimits(_ ctx: UnsafeMutableRawPointer, _ counts: UnsafeMutablePointer<UInt64>) {
+    metalPoolLimits(ctx, counts)
+}
+
 @_cdecl("mmh3_gpu_stats")
 public func gpuStats(_ ctx: UnsafeMutableRawPointer, _ counts: UnsafeMutablePointer<UInt64>) {
     metalStats(ctx, counts)

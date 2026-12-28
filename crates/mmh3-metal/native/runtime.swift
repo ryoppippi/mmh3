@@ -53,6 +53,7 @@ private final class Context {
     // The pool holds buffers up to a quarter of what the device recommends one process fill, up to
     // 8 GB. A DiT block allocates the same few outputs of hundreds of megabytes each, and a fresh
     // one costs its pages on first touch, so the pool gains most when it holds them across steps.
+    static let poolEntries = 256
     let poolLimit: Int
     let syncBudget: Int
     var submissions: UInt64 = 0
@@ -224,7 +225,7 @@ private final class Context {
         guard bytes <= poolLimit, buffer.label != weightsLabel, executionError == nil else {
             return
         }
-        if bytes > poolLimit - pooledBytes || pool.count >= 256 {
+        if bytes > poolLimit - pooledBytes || pool.count >= Self.poolEntries {
             // Keep large scratch buffers across neighbouring blocks. Do not evict anything
             // when the protected entries would keep the incoming buffer out anyway.
             var victims: [Int] = []
@@ -580,6 +581,13 @@ func metalMemoryInfo(_ output: UnsafeMutablePointer<UInt64>) -> Int32 {
         output[0] = device.recommendedMaxWorkingSetSize
         output[1] = UInt64(max(device.currentAllocatedSize - pooledBytes, 0))
         return 0
+    }
+}
+
+func metalPoolLimits(_ pointer: UnsafeMutableRawPointer, _ output: UnsafeMutablePointer<UInt64>) {
+    locked(pointer) { ctx in
+        output[0] = UInt64(ctx.poolLimit)
+        output[1] = UInt64(Context.poolEntries)
     }
 }
 

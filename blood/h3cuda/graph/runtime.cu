@@ -112,6 +112,10 @@ int mmh3_gpu_memory_info(uint64_t *counts) {
     return 0;
 }
 
+void mmh3_gpu_pool_limits(Context *, uint64_t *counts) {
+    counts[0] = counts[1] = 0;
+}
+
 void mmh3_gpu_stats(Context *ctx, uint64_t *counts) {
     counts[0] = ctx->submitted;
     counts[1] = ctx->allocations;

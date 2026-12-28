@@ -10,6 +10,7 @@ pub extern service Gpu {
     fn submit(ctx: u64) -> i32 = "mmh3_gpu_submit"
     fn sync(ctx: u64) -> i32 = "mmh3_gpu_synchronize"
     fn memory(@ptr mut counts: [u64]) -> i32 = "mmh3_gpu_memory_info"
+    fn pool_limits(ctx: u64, @ptr mut counts: [u64]) = "mmh3_gpu_pool_limits"
     fn stats(ctx: u64, @ptr mut counts: [u64]) = "mmh3_gpu_stats"
     fn scratch(ctx: u64, size: u64, flexible: bool, limit: u64) -> u64 = "mmh3_gpu_scratch"
     fn alloc(ctx: u64, size: u64, @ptr data: Option<[u8]>, limit: u64) -> u64 = "mmh3_gpu_alloc"

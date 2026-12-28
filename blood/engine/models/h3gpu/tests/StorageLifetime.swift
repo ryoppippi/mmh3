@@ -7,6 +7,9 @@ private enum StorageLifetime {
         // A long-lived worker can keep the outer pool until the process exits.
         autoreleasepool {
             let device = gpuCreate("#include <metal_stdlib>\nkernel void noop() {}", "")!
+            var caps = [UInt64](repeating: 0, count: 2)
+            gpuPoolLimits(device, &caps)
+            precondition(caps[0] > 0 && caps[1] > 0)
             let bytes = 4096
             let handle = gpuAlloc(device, bytes, nil, 0)!
             weak var buffer: AnyObject?

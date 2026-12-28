@@ -49,9 +49,10 @@ has been encoded. Checkpoint reads, host inputs, exchange destinations and expor
 outputs retain exact lengths. With a device budget, temporaries also use exact lengths.
 On a miss, the Metal runtime reclaims idle storage against the device budget even
 when a resident model has left a smaller allowance for the current graph.
-If the weights do not all fit, the graph also estimates the storage needed to
-reuse exact buffer lengths and overlap one checkpoint read. This reduces the
-number of weights it retains and can increase disk traffic. The live graph
+If the current graph cannot keep all its weights, it estimates how much space
+the Metal pool can use for idle buffers of matching lengths. It also leaves
+space for one overlapping transfer when there are multiple checkpoint reads.
+This can reduce the number of resident weights and increase disk traffic. The live graph
 still determines whether the operation fits. The budget is a target for this
 working set. Driver allocations, other contexts and live buffers can exceed it.
 
