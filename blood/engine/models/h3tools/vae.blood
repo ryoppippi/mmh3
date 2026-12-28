@@ -10,7 +10,7 @@ fn video_decode(d: h3gpu.Device, path: str, latent: Tensor, size: u64, overlap: 
     let g = h3graph.Graph.new()
     h3.index(mut g,h3.checkpoint(path)?,files.add(path)?,"")?
     let x = g.floats(24,latent.data.len()/24,latent.data.clone())?
-    let y = h3vae.decode_using(mut g,x,s[1],s[2],s[3],size,overlap,h3vae.Precision { accelerated: true, half_attention: true })?
+    let y = h3vae.decode_using(mut g,x,s[1],s[2],s[3],size,overlap,h3.vae_precision(d, true, true))?
     let data = h3.run_one(d,files,g,Map.new(),y)?
     Tensor { shape: [3,y.cols/(256*s[2]*s[3]),16*s[2],16*s[3]], data: move data }
 }

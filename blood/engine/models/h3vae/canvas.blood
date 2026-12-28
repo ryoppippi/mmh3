@@ -22,13 +22,12 @@ fn indices(grid: Grid, d: Decoder, chunk: u64, start: u64, batch: u64) -> Vec<u3
     values
 }
 
-fn canvas(mut g: h3graph.Graph, grid: Grid, d: Decoder, latent: h3graph.Buffer, chunk: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+fn canvas(mut g: h3graph.Graph, grid: Grid, d: Decoder, latent: h3graph.Buffer, chunk: u64, limit: u64) -> h3graph.Buffer fails { h3graph.Problem } {
     let frames = d.frames * d.patch
     let out = g.empty(3, frames * grid.height * grid.width * 256)?
     let previous = Vec.with_capacity<h3graph.Buffer>(grid.cols.len())
     let left = out
     let count = grid.rows.len() * grid.cols.len()
-    let limit: u64 = if d.patch == 1 && d.rotation.rows <= 16384 { 16384 / d.rotation.rows } else { 1 }
     let first: u64 = 0
     while first < count {
         let batch = if limit < count - first { limit } else { count - first }

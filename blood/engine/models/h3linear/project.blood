@@ -1,5 +1,18 @@
 namespace h3linear
 
+pub fn can_stack_rows(g: h3graph.Graph, name: str, rows: u64) -> bool fails { h3graph.Problem } {
+    if rows == 0 { return false }
+    let key = "${name}.weight"
+    if g.kind(key)? != "I8" { return false }
+    let s = g.shape(key)?
+    if s.len() != 2 || s[0] == 0 || s[1] == 0 || s[0] > 2147483647 / s[1] ||
+        std.num.max(s[0], s[1]) > 2147483647 / rows || !int8_fits(s[1]) { return false }
+    let down = "lora.${name}.down"
+    if !g.has(down) { return true }
+    let adapter = g.shape(down)?
+    adapter.len() == 2 && adapter[0] <= 2147483647 / rows
+}
+
 fn matrix(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
     let key = "${name}.weight"
     let w = g.weight(key)?
@@ -115,8 +128,21 @@ priv fn finish_qkv(mut g: h3graph.Graph, p: Packed, name: str, layout: QkvLayout
 pub fn prepacked_qkv(mut g: h3graph.Graph, p: Packed, name: str, heads: u64, q_norm: h3graph.Buffer,
     k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
     -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
-    if p.precision != .Int8 || !qkv_fits(g, p.values.rows, p.values.cols, name, .Planar128, heads, q_norm, k_norm, angles)? { return .None }
-    finish_qkv(mut g, p, name, .Planar128, heads, q_norm, k_norm, epsilon, angles)?
+    packed_qkv(mut g, p, name, .Planar128, heads, q_norm, k_norm, epsilon, angles)?
+}
+
+/// Prepacked projection with weights in [heads, 3, 64] order. Requires mpp_int8_qkv_per_head_64.
+pub fn prepacked_interleaved_qkv(mut g: h3graph.Graph, p: Packed, name: str, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
+    -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
+    packed_qkv(mut g, p, name, .Interleaved64, heads, q_norm, k_norm, epsilon, angles)?
+}
+
+priv fn packed_qkv(mut g: h3graph.Graph, p: Packed, name: str, layout: QkvLayout, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
+    -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
+    if p.precision != .Int8 || !qkv_fits(g, p.values.rows, p.values.cols, name, layout, heads, q_norm, k_norm, angles)? { return .None }
+    finish_qkv(mut g, p, name, layout, heads, q_norm, k_norm, epsilon, angles)?
 }
 
 priv fn plain_qkv(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, layout: QkvLayout, heads: u64, q_norm: h3graph.Buffer,

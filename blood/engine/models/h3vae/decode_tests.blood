@@ -210,3 +210,82 @@ test "reject invalid chunk indices, dimensions, canvas counts and storage" {
     } catch { h3graph.Problem { .. } => true }
     assert missing && wrong && oversized && g.ops.len() == 3
 }
+
+priv fn packed_layer(mut g: h3graph.Graph, name: str, outputs: u64, inputs: u64) {
+    g.tensors.insert("${name}.weight", h3graph.Tensor {
+        shape: [outputs, inputs], dtype: "I8", offset: 0, bytes: outputs * inputs
+    })
+    tensor(mut g, "${name}.weight_scale", [outputs, 1])
+}
+
+priv fn packed_video() -> h3graph.Graph {
+    let g = fixture(4)
+    let p = "decoder.transformer_blocks.0"
+    tensor(mut g, "decoder.x_embedder.weight", [256, 24])
+    tensor(mut g, "decoder.register_tokens", [1, 4, 256])
+    for part in ["norm1.weight", "norm2.weight", "scale1", "scale2"] {
+        tensor(mut g, "${p}.${part}", [256])
+    }
+    packed_layer(mut g, "${p}.attn.to_qkv", 768, 256)
+    packed_layer(mut g, "${p}.attn.to_out", 256, 256)
+    packed_layer(mut g, "${p}.ff.w1", 2048, 256)
+    packed_layer(mut g, "${p}.ff.w2", 256, 1024)
+    tensor(mut g, "decoder.norm_out.weight", [256])
+    tensor(mut g, "decoder.norm_out.bias", [256])
+    tensor(mut g, "decoder.proj_out.weight", [3072, 256])
+    g
+}
+
+test "packed video keeps one set of heads per tile and projects edges separately" {
+    let g = packed_video()
+    let x = g.input("latent", 24, 7 * 13 * 25)?
+    let mode = Precision { accelerated: true, half_attention: true, fused_qkv: true, available: std.u64.MAX }
+    let y = decode_using(mut g, x, 7, 13, 25, 128, 32, mode)?
+    let _ = g.schedule([y])?
+    let qkv: u64 = 0
+    let heads: Vec<u32> = []
+    let edges: u64 = 0
+    for op in g.ops {
+        if op is .Product { x: input, .. } {
+            assert input.rows == 448 || input.rows == 453
+            edges += 1
+        }
+        if op is .Kernel { name, args, params, .. } {
+            if name == "mpp_int8_qkv_per_head_64" {
+                assert args[9].rows == args[0].rows && args[9].cols == 24
+                qkv += 1
+            }
+            if name == "mpp_attention_unmasked_64" {
+                assert params[0] == 453 && params[5] == 453
+                heads.push(params[1])
+            }
+        }
+    }
+    assert qkv == 2 && edges == 24
+    assert heads.len() == 2 && heads[0] == 24 && heads[1] == 8
+}
+
+test "video chunks reduce the group to fit the scheduled peak and retain the separate path" {
+    let mode = Precision { accelerated: true, half_attention: true, fused_qkv: true, available: std.u64.MAX }
+    let full = packed_video()
+    let x = full.input("latent", 24, 7 * 8 * 13)?
+    let out = decode_chunk(mut full, x, 7, 8, 13, 128, 32, mode, 0)?
+    let peak = full.schedule([out])?.peak
+    for enabled in [true, false] {
+        let g = packed_video()
+        let latent = g.input("latent", 24, 7 * 8 * 13)?
+        let options = Precision { fused_qkv: enabled, available: if enabled { peak - 1 } else { std.u64.MAX }, ..mode }
+        let result = decode_chunk(mut g, latent, 7, 8, 13, 128, 32, options, 0)?
+        let _ = g.schedule([result])?
+        let batches: u64 = 0
+        let packed: u64 = 0
+        for op in g.ops {
+            if op is .Kernel { name, params, .. } {
+                if name == "video_unpatch" { assert params[5] == 1; batches += 1 }
+                if name == "mpp_int8_qkv_per_head_64" { packed += 1 }
+            }
+        }
+        assert batches == 2
+        assert packed == (if enabled { 2 } else { 0 })
+    }
+}

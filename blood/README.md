@@ -34,6 +34,12 @@ while the graph runs. It skips resident weights and uses only space left after b
 for the graph and retained weights. Small reads share the same concurrency limit.
 A single reader keeps the original synchronous path.
 
+The Metal video decoder can run the packed INT8 projections of up to six spatial
+tiles together. Each tile keeps its own attention heads and separate input and
+output products. The host checks the peak live bytes of the full graph, including
+any previous canvases, before accepting a group size. Distributed workers apply
+the same check to a single requested chunk.
+
 On Metal, the text encoder reuses transient weight buffers after the GPU has finished reading
 them. Evicting a retained weight returns its storage to Metal. The cache limit accounts for
 the live graph, other allocations reported by the device and any explicit memory budget.
