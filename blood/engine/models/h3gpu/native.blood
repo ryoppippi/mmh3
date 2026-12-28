@@ -2,6 +2,8 @@ namespace h3gpu
 
 pub extern service Gpu {
     fn backend() -> u32 = "mmh3_gpu_backend"
+    fn mma_peak(kind: i32, iterations: i32, @ptr mut result: [f32], @ptr mut error: [u8], capacity: u64) -> i32 = "mmh3_bench_mma_peak"
+    fn memory_copy(bytes: u64, iterations: i32, @ptr mut kernel: [f32], @ptr mut memcpy: [f32], @ptr mut error: [u8], capacity: u64) -> i32 = "mmh3_bench_memory_copy"
     fn create(@ptr ops: [u8], @ptr matmul: [u8]) -> u64 = "mmh3_gpu_create"
     fn destroy(ctx: u64) = "mmh3_gpu_destroy"
     fn supports(ctx: u64) -> bool = "mmh3_gpu_supports_tensor_ops"

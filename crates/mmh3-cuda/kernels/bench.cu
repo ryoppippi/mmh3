@@ -6,7 +6,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-#include "device.cuh"
+#include "bench_common.cuh"
 
 extern "C" int mmh3_attention_bf16(const __nv_bfloat16 *query, const __nv_bfloat16 *key,
                                    const __nv_bfloat16 *value, __nv_bfloat16 *output, int tokens,
@@ -32,28 +32,6 @@ enum GemmKind : int {
 constexpr size_t WORKSPACE_BYTES = 64ull << 20;
 constexpr int REQUESTED_ALGORITHMS = 8;
 constexpr int WARMUP_RUNS = 2;
-
-struct DeviceMemory {
-    void *pointer = nullptr;
-    ~DeviceMemory() {
-        if (pointer != nullptr) {
-            cudaFree(pointer);
-        }
-    }
-};
-
-struct EventPair {
-    cudaEvent_t start = nullptr;
-    cudaEvent_t stop = nullptr;
-    ~EventPair() {
-        if (start != nullptr) {
-            cudaEventDestroy(start);
-        }
-        if (stop != nullptr) {
-            cudaEventDestroy(stop);
-        }
-    }
-};
 
 struct LtObjects {
     cublasLtHandle_t handle = nullptr;
@@ -84,19 +62,6 @@ struct LtObjects {
     }
 };
 
-void write_message(char *message, size_t message_size, const char *text) {
-    if (message != nullptr && message_size > 0) {
-        std::snprintf(message, message_size, "%s", text);
-    }
-}
-
-int cuda_failure(cudaError_t status, const char *what, char *message, size_t message_size) {
-    char text[256];
-    std::snprintf(text, sizeof(text), "%s: %s", what, cudaGetErrorString(status));
-    write_message(message, message_size, text);
-    return static_cast<int>(status);
-}
-
 int lt_failure(cublasStatus_t status, const char *what, char *message, size_t message_size) {
     char text[256];
     std::snprintf(text, sizeof(text), "%s: %s", what, cublasLtGetStatusString(status));
@@ -104,31 +69,8 @@ int lt_failure(cublasStatus_t status, const char *what, char *message, size_t me
     return 1000 + static_cast<int>(status);
 }
 
-__global__ void fill_pattern_kernel(uint8_t *data, size_t bytes, uint32_t seed) {
-    size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; index < bytes;
-         index += stride) {
-        uint32_t hash = static_cast<uint32_t>(index) * 2654435761u ^ seed;
-        hash ^= hash >> 15;
-        data[index] = static_cast<uint8_t>(hash & 0x3F);
-    }
-}
-
-cudaError_t fill_pattern(void *data, size_t bytes, uint32_t seed) {
-    fill_pattern_kernel<<<1024, 256>>>(static_cast<uint8_t *>(data), bytes, seed);
-    return cudaGetLastError();
-}
-
 size_t round_up(size_t value, size_t multiple) {
     return (value + multiple - 1) / multiple * multiple;
-}
-
-__global__ void copy_kernel(const uint4 *source, uint4 *destination, size_t count) {
-    size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; index < count;
-         index += stride) {
-        destination[index] = source[index];
-    }
 }
 
 } // namespace
@@ -312,62 +254,6 @@ extern "C" int mmh3_bench_cublaslt_gemm(int kind, int64_t m, int64_t n, int64_t 
     }
     *best_milliseconds = best;
     *algorithm_count = timed;
-    return 0;
-}
-
-// Measures device memory copy throughput with a vectorized kernel and with cudaMemcpy.
-extern "C" int mmh3_bench_memory_copy(size_t bytes, int iterations,
-                                      float *kernel_gigabytes_per_second,
-                                      float *memcpy_gigabytes_per_second, char *message,
-                                      size_t message_size) {
-    bytes = bytes / sizeof(uint4) * sizeof(uint4);
-    DeviceMemory source, destination;
-    cudaError_t status;
-    if ((status = cudaMalloc(&source.pointer, bytes)) != cudaSuccess ||
-        (status = cudaMalloc(&destination.pointer, bytes)) != cudaSuccess) {
-        return cuda_failure(status, "cudaMalloc", message, message_size);
-    }
-    if ((status = fill_pattern(source.pointer, bytes, 3)) != cudaSuccess) {
-        return cuda_failure(status, "fill", message, message_size);
-    }
-    // Multiprocessors of the card this thread measures, which on a machine of two kinds need not
-    // be the first's.
-    const int multiprocessors = mmh3_multiprocessor_count();
-    size_t count = bytes / sizeof(uint4);
-    unsigned blocks = static_cast<unsigned>(multiprocessors * 16);
-
-    EventPair events;
-    cudaEventCreate(&events.start);
-    cudaEventCreate(&events.stop);
-    float elapsed = 0.0f;
-
-    copy_kernel<<<blocks, 256>>>(static_cast<const uint4 *>(source.pointer),
-                                 static_cast<uint4 *>(destination.pointer), count);
-    cudaEventRecord(events.start);
-    for (int run = 0; run < iterations; run++) {
-        copy_kernel<<<blocks, 256>>>(static_cast<const uint4 *>(source.pointer),
-                                     static_cast<uint4 *>(destination.pointer), count);
-    }
-    cudaEventRecord(events.stop);
-    if ((status = cudaEventSynchronize(events.stop)) != cudaSuccess) {
-        return cuda_failure(status, "copy kernel", message, message_size);
-    }
-    cudaEventElapsedTime(&elapsed, events.start, events.stop);
-    *kernel_gigabytes_per_second =
-        static_cast<float>(2.0 * bytes * iterations / (elapsed * 1e-3) / 1e9);
-
-    cudaMemcpy(destination.pointer, source.pointer, bytes, cudaMemcpyDeviceToDevice);
-    cudaEventRecord(events.start);
-    for (int run = 0; run < iterations; run++) {
-        cudaMemcpyAsync(destination.pointer, source.pointer, bytes, cudaMemcpyDeviceToDevice);
-    }
-    cudaEventRecord(events.stop);
-    if ((status = cudaEventSynchronize(events.stop)) != cudaSuccess) {
-        return cuda_failure(status, "cudaMemcpy", message, message_size);
-    }
-    cudaEventElapsedTime(&elapsed, events.start, events.stop);
-    *memcpy_gigabytes_per_second =
-        static_cast<float>(2.0 * bytes * iterations / (elapsed * 1e-3) / 1e9);
     return 0;
 }
 
