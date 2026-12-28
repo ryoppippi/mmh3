@@ -182,23 +182,23 @@ static int32_t writeFrames(const char *path, const T *pixels, const float *sound
     }
 }
 extern "C" int32_t h3codec_write(const char *path, const float *pixels, const float *sound,
-                                   uint64_t w, uint64_t h, uint64_t t, uint64_t samples,
-                                   char *error) {
+                                 uint64_t w, uint64_t h, uint64_t t, uint64_t samples,
+                                 char *error) {
     return writeFrames(path, pixels, sound, w, h, t, samples, error);
 }
 extern "C" int32_t h3codec_write_yuv(const char *path, const uint8_t *pixels, const float *sound,
-                                   uint64_t w, uint64_t h, uint64_t t, uint64_t samples,
-                                   char *error) {
+                                     uint64_t w, uint64_t h, uint64_t t, uint64_t samples,
+                                     char *error) {
     return writeFrames(path, pixels, sound, w, h, t, samples, error);
 }
 extern "C" int32_t h3codec_write_device(const char *, uint64_t, const float *, uint64_t, uint64_t,
-                                         uint64_t, uint64_t, char *error) {
+                                        uint64_t, uint64_t, char *error) {
     snprintf(error, 1024, "NVENC currently requires host frames");
     return -1;
 }
 extern "C" int32_t h3codec_apple() { return 0; }
-extern "C" uint64_t h3codec_read(const char *path, uint64_t mode, uint64_t limit, uint64_t *info, double *rate,
-                                   char *error) {
+extern "C" uint64_t h3codec_read(const char *path, uint64_t mode, uint64_t limit, uint64_t *info,
+                                 double *rate, char *error) {
     try {
         require(mode == 2 && path && *path && info && rate, "Invalid clip input");
         auto file = fs::absolute(path);

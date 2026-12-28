@@ -14,14 +14,18 @@ struct Context {
     uint64_t submitted = 0, allocations = 0, live = 0, peak = 0;
 
     ~Context() {
-        if (stream) cudaStreamSynchronize(stream);
-        if (blas) cublasDestroy(blas);
-        if (stream) cudaStreamDestroy(stream);
+        if (stream)
+            cudaStreamSynchronize(stream);
+        if (blas)
+            cublasDestroy(blas);
+        if (stream)
+            cudaStreamDestroy(stream);
     }
 };
 
 int status(cudaError_t err, const char *where) {
-    if (err == cudaSuccess) return 0;
+    if (err == cudaSuccess)
+        return 0;
     std::fprintf(stderr, "%s failed (%s)\n", where, cudaGetErrorString(err));
     return -1;
 }
@@ -43,12 +47,16 @@ struct Buffer {
     // Blood's pread tasks finish before the first use. The copy and all consuming
     // kernels share a stream, so neither can outlive their respective storage.
     cudaError_t prepare() {
-        if (!staging) return cudaSuccess;
+        if (!staging)
+            return cudaSuccess;
         auto err = cudaMemcpyAsync(device, staging, bytes, cudaMemcpyHostToDevice, ctx->stream);
-        if (err != cudaSuccess) return err;
+        if (err != cudaSuccess)
+            return err;
         err = cudaLaunchHostFunc(ctx->stream, [](void *p) { std::free(p); }, staging);
-        if (err == cudaSuccess) staging = nullptr;
-        else cudaStreamSynchronize(ctx->stream);
+        if (err == cudaSuccess)
+            staging = nullptr;
+        else
+            cudaStreamSynchronize(ctx->stream);
         return err;
     }
 };
@@ -66,14 +74,16 @@ void mmh3_gpu_set_nocache(int) {}
 Context *mmh3_gpu_create(const char *, const char *) {
     int gpu = 0, pools = 0;
     if (status(cudaGetDevice(&gpu), "cudaGetDevice") ||
-        status(cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported, gpu), "memory pools"))
+        status(cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported, gpu),
+               "memory pools"))
         return nullptr;
     if (!pools) {
         std::fprintf(stderr, "CUDA stream-ordered memory allocation is required\n");
         return nullptr;
     }
     auto *ctx = new (std::nothrow) Context;
-    if (!ctx) return nullptr;
+    if (!ctx)
+        return nullptr;
     if (status(cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking), "create stream") ||
         cublasCreate(&ctx->blas) != CUBLAS_STATUS_SUCCESS ||
         cublasSetStream(ctx->blas, ctx->stream) != CUBLAS_STATUS_SUCCESS) {
@@ -92,7 +102,8 @@ int mmh3_gpu_synchronize(Context *ctx) {
 
 int mmh3_gpu_memory_info(uint64_t *counts) {
     size_t available, total;
-    if (!counts || status(cudaMemGetInfo(&available, &total), "device memory")) return -1;
+    if (!counts || status(cudaMemGetInfo(&available, &total), "device memory"))
+        return -1;
     counts[0] = total;
     counts[1] = total - available;
     return 0;
@@ -106,9 +117,11 @@ void mmh3_gpu_stats(Context *ctx, uint64_t *counts) {
 }
 
 Buffer *mmh3_gpu_alloc(Context *ctx, size_t bytes, const void *data) {
-    if (!ctx || !bytes) return nullptr;
+    if (!ctx || !bytes)
+        return nullptr;
     auto *b = new (std::nothrow) Buffer{ctx, bytes};
-    if (!b) return nullptr;
+    if (!b)
+        return nullptr;
     if (status(cudaMallocAsync(&b->device, bytes, ctx->stream), "device allocation")) {
         delete b;
         return nullptr;
@@ -128,7 +141,8 @@ Buffer *mmh3_gpu_alloc(Context *ctx, size_t bytes, const void *data) {
 }
 
 void *mmh3_gpu_storage(Buffer *b, size_t bytes) {
-    if (!b || b->bytes != bytes || b->staging) return nullptr;
+    if (!b || b->bytes != bytes || b->staging)
+        return nullptr;
     b->staging = std::malloc(bytes);
     return b->staging;
 }
@@ -138,15 +152,18 @@ void mmh3_gpu_mark_weight(Buffer *) {}
 void mmh3_gpu_free(Context *, Buffer *b) { delete b; }
 
 int mmh3_gpu_write(Buffer *b, const void *data, size_t bytes) {
-    if (!data) return -1;
+    if (!data)
+        return -1;
     void *dest = mmh3_gpu_storage(b, bytes);
-    if (!dest) return -1;
+    if (!dest)
+        return -1;
     std::memcpy(dest, data, bytes);
     return 0;
 }
 
 int mmh3_gpu_read(Buffer *b, void *output, size_t bytes) {
-    if (!b || !output || bytes > b->bytes || status(b->prepare(), "upload")) return -1;
+    if (!b || !output || bytes > b->bytes || status(b->prepare(), "upload"))
+        return -1;
     auto stream = b->ctx->stream;
     if (status(cudaMemcpyAsync(output, b->device, bytes, cudaMemcpyDeviceToHost, stream), "read"))
         return -1;
@@ -154,10 +171,11 @@ int mmh3_gpu_read(Buffer *b, void *output, size_t bytes) {
 }
 
 int mmh3_gpu_dispatch(Context *ctx, const char *name, Buffer *const *buffers, size_t n,
-                      const uint32_t *p, size_t bytes, uint64_t count, uint64_t group, bool groups) {
+                      const uint32_t *p, size_t bytes, uint64_t count, uint64_t group,
+                      bool groups) {
     void *b[32];
-    if (!ctx || !name || !buffers || !n || n > 32 || !p || bytes % sizeof(*p) || !count ||
-        !group || group > 1024)
+    if (!ctx || !name || !buffers || !n || n > 32 || !p || bytes % sizeof(*p) || !count || !group ||
+        group > 1024)
         return -1;
     const auto words = bytes / sizeof(*p);
     for (size_t i = 0; i < n; ++i) {
@@ -168,17 +186,20 @@ int mmh3_gpu_dispatch(Context *ctx, const char *name, Buffer *const *buffers, si
     ++ctx->submitted;
     if (std::strncmp(name, "mpp_", 4) == 0) {
         if (std::strstr(name, "attention"))
-            return status(launch_attention(name, b, n, p, words, count, group, groups, ctx->stream), name);
-        auto *launch = std::strcmp(name, "mpp_video_convolution") == 0 ? launch_convolution : launch_gemm;
-        return status(launch(name, b, n, p, words, count, group, groups, ctx->stream, ctx->blas), name);
+            return status(launch_attention(name, b, n, p, words, count, group, groups, ctx->stream),
+                          name);
+        auto *launch =
+            std::strcmp(name, "mpp_video_convolution") == 0 ? launch_convolution : launch_gemm;
+        return status(launch(name, b, n, p, words, count, group, groups, ctx->stream, ctx->blas),
+                      name);
     }
     return status(launch_ops(name, b, n, p, words, count, group, groups, ctx->stream), name);
 }
 
 int mmh3_gpu_matmul(Context *ctx, Buffer *x, Buffer *w, Buffer *y, uint64_t m, uint64_t n,
                     uint64_t k, uint64_t stride, uint64_t offset, bool half_inputs) {
-    if (!ctx || !x || !w || !y || x->ctx != ctx || w->ctx != ctx || y->ctx != ctx ||
-        m > INT_MAX || n > INT_MAX || k > INT_MAX || stride > INT_MAX || stride < n ||
+    if (!ctx || !x || !w || !y || x->ctx != ctx || w->ctx != ctx || y->ctx != ctx || m > INT_MAX ||
+        n > INT_MAX || k > INT_MAX || stride > INT_MAX || stride < n ||
         !fits(x, m, k, half_inputs ? 2 : 4) || !fits(w, n, k, half_inputs ? 2 : 4) ||
         offset > y->bytes / 4 || (m - 1) * stride + n > y->bytes / 4 - offset)
         return -1;
@@ -189,10 +210,10 @@ int mmh3_gpu_matmul(Context *ctx, Buffer *x, Buffer *w, Buffer *y, uint64_t m, u
     auto type = half_inputs ? CUDA_R_16F : CUDA_R_32F;
     ++ctx->submitted;
     // Row-major X W^T is the column-major W^T X product of the same bytes.
-    auto result = cublasGemmEx(ctx->blas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &one, w->device,
-                               type, k, x->device, type, k, &zero,
-                               static_cast<float *>(y->device) + offset, CUDA_R_32F, stride,
-                               CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    auto result =
+        cublasGemmEx(ctx->blas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &one, w->device, type, k,
+                     x->device, type, k, &zero, static_cast<float *>(y->device) + offset,
+                     CUDA_R_32F, stride, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     return result == CUBLAS_STATUS_SUCCESS ? 0 : -1;
 }
 } // extern "C"

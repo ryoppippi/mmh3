@@ -1,12 +1,14 @@
 kernel void h3_reference_blend(device const half *moments [[buffer(0)]],
                                device const uint *mapping [[buffer(1)]],
-                               device float *mean [[buffer(2)]], device float *log_scale [[buffer(3)]],
+                               device float *mean [[buffer(2)]],
+                               device float *log_scale [[buffer(3)]],
                                constant uint *p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
 #ifdef __METAL_VERSION__
     // Host blending rounds each product before the addition.
     #pragma clang fp contract(off)
 #endif
-    if (i >= p[0]) return;
+    if (i >= p[0])
+        return;
     const uint channel = i % 24, pixel = i / 24 % p[1], token = i / 24 / p[1];
     device const uint *entry = mapping + pixel * 5;
     float2 values[3];

@@ -1,6 +1,6 @@
+#include "ops.cu"
 #include <cassert>
 #include <cstdio>
-#include "ops.cu"
 
 static Arguments captured;
 static const void *function;
@@ -66,7 +66,8 @@ int main() {
     uint p[11] = {3, 0, __float_as_uint(2)};
     auto invalid = [&](const char *name, size_t n, size_t np, uint64_t count, unsigned group,
                        bool grouped = false) {
-        assert(launch_ops(name, b, n, p, np, count, group, grouped, nullptr) == cudaErrorInvalidValue);
+        assert(launch_ops(name, b, n, p, np, count, group, grouped, nullptr) ==
+               cudaErrorInvalidValue);
     };
     invalid(nullptr, 1, 1, 1, 256);
     invalid("bogus", 1, 1, 1, 256);
@@ -78,8 +79,10 @@ int main() {
     invalid("hadamard", 2, 1, UINT32_MAX, 256, true);
     invalid("binary_op", 3, 3, 3, 256);
     invalid("add_norm_pack", 10, 11, 1, 256, true);
-    assert(launch_ops("fill_zero", nullptr, 1, p, 1, 1, 1, false, nullptr) == cudaErrorInvalidValue);
-    assert(launch_ops("fill_zero", b, 1, nullptr, 1, 1, 1, false, nullptr) == cudaErrorInvalidValue);
+    assert(launch_ops("fill_zero", nullptr, 1, p, 1, 1, 1, false, nullptr) ==
+           cudaErrorInvalidValue);
+    assert(launch_ops("fill_zero", b, 1, nullptr, 1, 1, 1, false, nullptr) ==
+           cudaErrorInvalidValue);
     assert(calls == total);
 
     assert(launch_ops("unary_op", b, 2, p, 3, 2, 32, false, nullptr) == cudaSuccess);
