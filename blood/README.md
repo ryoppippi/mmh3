@@ -41,7 +41,8 @@ the live graph, other allocations reported by the device and any explicit memory
 GPU operations on the same Metal queue can reuse a temporary after its last consumer
 has been encoded. Checkpoint reads, host inputs, exchange destinations and exported
 outputs retain exact lengths. With a device budget, temporaries also use exact lengths.
-Without one, a large temporary can reuse up to twice its logical size.
+Without one, a large temporary can reuse up to twice its logical size if the working
+set has space for the extra capacity after all retained and incoming weights.
 
 ## Worker placement
 

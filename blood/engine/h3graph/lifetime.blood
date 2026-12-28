@@ -34,7 +34,8 @@ pub fn Graph.schedule(g: Graph, outputs: [Buffer]) -> Schedule fails { Problem }
         release[last[i]].push(i)
     }
     let active = Vec.filled<u64>(last.len(), 0)
-    // Exported buffers and exchange destinations require exact lengths for host access.
+    // Host writes must wait for queued reads. Uploads, exchange destinations
+    // and exported buffers also need exact lengths for native access.
     let scratch = Vec.filled<bool>(last.len(), false)
     let peak: u64 = 0
     let total: u64 = 0

@@ -41,6 +41,31 @@ priv fn check_scratch(d: h3gpu.Device, files: h3gpu.Files, width: u64)
     assert after[2] == before[2] + 1
 }
 
+priv fn check_capacity(mut d: h3gpu.Device, files: h3gpu.Files)
+    needs { h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
+    let previous = d.budget
+    defer { d.budget = previous }
+    let mib = 1048576u64
+    // A different size on each request distinguishes larger matches from exact reuse.
+    for (size, budget, reuse) in [(288u64,0u64,false), (256u64,640u64,false), (272u64,0u64,true)] {
+        let g = h3graph.Graph.new()
+        let _ = g.raw(size*mib)?
+        d.budget = budget*mib
+        let before = d.stats()
+        let _ = d.execute(files,g,Map.new(),[])?
+        let after = d.stats()
+        assert after[2] == before[2] + (if reuse { 1 } else { 0 })
+    }
+    let g = h3graph.Graph.new()
+    let pixels = g.empty(1,280*mib/4)?
+    let out = d.output(files,g,pixels)?
+    defer h3gpu.Output.close(move out)
+    assert h3gpu.Gpu.storage(out.handle(),pixels.bytes) != 0
+    check_scratch(d,files,17)?
+    d.budget = 3 * 19 * 4
+    check_scratch(d,files,19)?
+}
+
 priv fn check_submissions(d: h3gpu.Device, path: str, bytes: u64)
     needs { h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
     let weights = h3gpu.Weights.new(d,h3gpu.Files.new())
@@ -158,10 +183,7 @@ pub fn main() fails { h3graph.Problem, std.sys.IoError } {
         assert values[1] == [26.0, 7.0, -26.0, -7.0]
         check_adjacent_graphs(mut d)?
         if h3gpu.Gpu.backend() == 1 {
-            check_scratch(d,files,17)?
-            d.budget = 3 * 19 * 4
-            check_scratch(d,files,19)?
-            d.budget = 0
+            check_capacity(mut d,files)?
             let file = files.add(args[0])?
             let before = d.stats()
             for offset in [0u64,4u64] {
