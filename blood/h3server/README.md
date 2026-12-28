@@ -130,8 +130,10 @@ New job directories have mode 0700. Restarting loses the index and leaves files 
   semicolons in filenames. Headers are limited to 16 KiB, part headers to 8 KiB,
   text fields to 1 MiB and the whole request to 64 MiB. Uploads are buffered in memory.
   Downloads use a 64 KiB buffer. The OS can impose a smaller limit on child arguments.
-- Supply prompt or prompt-file. Text values starting with two hyphens and unsafe filenames
-  are refused. Uploaded filenames receive unique prefixes. The Veda predictor must be a
-  basename in the models directory. Other model fields use their documented subdirectories.
+- Supply exactly one prompt source. Both endpoints accept `prompt` or an uploaded
+  `prompt-file`. Video also accepts a saved `context` file. The server refuses text values
+  starting with two hyphens and unsafe filenames. Uploaded filenames receive unique
+  prefixes. The Veda predictor must be a basename in the models directory. Other model
+  fields use their documented subdirectories.
 - With `run`, generator errors are summarised without exposing its stderr over HTTP.
   A successful HTTP submission only confirms that the job was queued.
