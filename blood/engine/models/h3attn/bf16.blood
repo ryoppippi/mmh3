@@ -4,14 +4,15 @@ namespace h3attn
 pub fn dense_bf16(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q: h3graph.Buffer, k: h3graph.Buffer,
     epsilon: f32, angles: Option<h3graph.Buffer>, windows: u64) -> h3graph.Buffer fails { h3graph.Problem } {
     let rows = qkv.rows
-    if heads == 0 || heads > 65535 || windows == 0 || windows > 65535 || rows % windows != 0 ||
-        qkv.cols != 3*heads*128 || qkv.bytes != 4*qkv.len() || q.len() != 128 || k.len() != 128 ||
+    if rows == 0 || heads == 0 || heads > 65535 || windows == 0 || windows > 65535 || rows % windows != 0 ||
+        qkv.cols != 3*heads*128 || rows > 4294967295/qkv.cols || qkv.bytes != 4*qkv.len() ||
+        q.rows > 128 || q.cols > 128 || k.rows > 128 || k.cols > 128 || q.len() != 128 || k.len() != 128 ||
         q.bytes != 512 || k.bytes != 512 || !epsilon.is_finite() || epsilon <= 0.0 {
         fail h3graph.Problem { message: "invalid dense BF16 attention layout" }
     }
     let pairs: u64 = 0
     if angles is .Some(a) {
-        if a.rows != rows || a.cols > 64 || a.bytes != 4*a.len() {
+        if a.rows != rows || a.cols == 0 || a.cols > 64 || a.bytes != 4*a.len() {
             fail h3graph.Problem { message: "invalid BF16 rotary embeddings" }
         }
         pairs = a.cols
