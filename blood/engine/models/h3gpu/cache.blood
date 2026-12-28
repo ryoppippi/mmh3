@@ -39,6 +39,19 @@ pub fn Weights.close(move w: Weights) needs { Gpu, Disk } {
     Files.close(move files)
 }
 
+// A checkpoint can itself be a graph result. Transfer ownership after the
+// last dispatch, when no other binding can refer to it.
+fn Cache.detach(mut c: Cache, raw: u64) fails { h3graph.Problem } {
+    for span in c.buffers.keys() {
+        if c.buffers.lookup(span) is .Some(h) && h == raw {
+            let _ = c.buffers.remove(span)
+            c.bytes -= span.2
+            return
+        }
+    }
+    fail h3graph.Problem { message: "missing cached graph output" }
+}
+
 fn Cache.fits(c: Cache, bytes: u64, reserved: u64) -> bool {
     c.bytes <= c.limit && reserved <= c.limit - c.bytes && bytes <= c.limit - c.bytes - reserved
 }
@@ -128,4 +141,15 @@ test "retaining a small weight preserves room for the queued read" {
     assert !cache.fits(1, std.u64.MAX)
     cache.limit = 7
     assert !cache.fits(0, 0)
+}
+
+test "returning a weight transfers just that allocation from the cache" {
+    let cache = Cache { buffers: Map.new(), keep: true, limit: 16, bytes: 12 }
+    cache.buffers.insert((0,0,4), 11)
+    cache.buffers.insert((0,4,8), 12)
+    cache.detach(12)?
+    assert cache.bytes == 4 && cache.buffers.len() == 1
+    assert cache.buffers.contains((0,0,4)) && !cache.buffers.contains((0,4,8))
+    assert (try cache.detach(12)).is_err()
+    assert cache.bytes == 4 && cache.buffers.len() == 1
 }

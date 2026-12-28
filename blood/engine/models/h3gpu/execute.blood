@@ -131,7 +131,8 @@ fn retain(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan: h3g
     launch(d,files,mut cache,g,plan,Map.new(),mut handles,mut borrowed)?
     d.sync()?
     let raw = handles[out.index()]
-    if raw == 0 || borrowed[out.index()] { fail h3graph.Problem { message: "expected an owned result" } }
+    if raw == 0 { fail h3graph.Problem { message: "missing graph output" } }
+    if borrowed[out.index()] { cache.detach(raw)? }
     handles[out.index()] = 0
     Output { raw, ctx: d.ctx, bytes: out.bytes }
 }

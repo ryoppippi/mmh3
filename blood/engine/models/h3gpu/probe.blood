@@ -36,9 +36,20 @@ priv fn check_pool(d: h3gpu.Device) needs { std.sys.Fs, std.sys.Env, h3gpu.Disk,
     std.bytes.store_u32_le_slice(mut data,2*bytes-8,0x40000000)
     std.sys.Fs.write(path,data)?
     let files = h3gpu.Files.new()
-    defer h3gpu.Files.close(move files)
-    let file = files.add(path)?
-    read_checkpoint(d,files,file,bytes)?
+    let weights = h3gpu.Weights.new(d,move files)
+    defer h3gpu.Weights.close(move weights)
+    let file = weights.files.add(path)?
+    read_checkpoint(d,weights.files,file,bytes)?
+    let graph = h3graph.Graph.new()
+    let _ = graph.bind(1,bytes/4,bytes,.Checkpoint { file, offset: 0, key: "left" })?
+    let _ = graph.bind(1,1,4,.Checkpoint { file, offset: 4, key: "scale" })?
+    let last = graph.bind(1,bytes/4,bytes,.Checkpoint { file, offset: bytes-4, key: "right" })?
+    let result = weights.output(d,graph,last)?
+    assert weights.stats().0 == bytes
+    defer h3gpu.Output.close(move result)
+    let data = Vec.filled<f32>(bytes/4,0.0)
+    assert h3gpu.Gpu.read(result.handle(),mut data,bytes) == 0
+    assert data[0] == 1.0 && data[bytes/4-1] == 2.0
 }
 
 pub fn main() fails { h3graph.Problem, std.sys.IoError } {
@@ -72,6 +83,8 @@ pub fn main() fails { h3graph.Problem, std.sys.IoError } {
             }
             let after = d.stats()
             assert after[2] > before[2]
+            // Room for two large weights, excluding the small weight between them.
+            d.budget = 3 * (8388608 + 4)
             let readers = h3gpu.ReadPool.new(2)
             defer h3gpu.ReadPool.release(move readers)
             let lanes = readers.lanes()
