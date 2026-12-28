@@ -65,7 +65,7 @@ test "DWD rectangular windows gather and scatter by query" {
     let a = kernel(g, "attention_inputs", [32, 24, 1, 925353388, 64, 1, 0, 6], 6, true)
     assert a[3] == angles && a[9] == a[6]
     let b = kernel(g, "gather_indexed_rows", [4, 256], 1024, false)
-    let c = kernel(g, "mpp_attention_64", [3, 32, 32, 64, 0, 2], 64, true)
+    let c = kernel(g, "mpp_attention_unmasked_64", [3, 32, 32, 64, 0, 2], 64, true)
     let d = kernel(g, "scatter_indexed_rows", [4, 512], 2048, false)
     assert b[2] == c[0] && c[3] == d[0] && d[1] == b[1] && d[2] == output
 }

@@ -38,11 +38,11 @@ fn remote_prompt(o: h3cli.Options, ids: [u32]) -> Option<Vec<f32>>
     .Some(from_wire(reply.body[reply.position..]) ?? fail h3graph.Problem { message: "invalid prompt states" })
 }
 
-fn soundtrack(d: h3gpu.Device, o: h3cli.Options, frames: u64, audio: Vec<f32>) -> Vec<f32>
+fn soundtrack(d: h3gpu.Device, mut media: MediaCache, o: h3cli.Options, frames: u64, audio: Vec<f32>) -> Vec<f32>
     needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     let .Some(job) = assign(o,h3wire.CAPABILITY_DECODE_AUDIO,"audio_vae.h3.fp32")? else {
-        return decode_audio(d,o.audio_vae,frames,audio)?
+        return media.decode_audio(d,o.audio_vae,frames,audio)?
     }
     let Assignment { node, checkpoint } = move job
     defer h3net.disconnect(move node) ?? ()

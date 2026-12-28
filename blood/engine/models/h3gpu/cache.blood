@@ -61,9 +61,21 @@ pub fn Weights.execute(mut w: Weights, d: Device, g: h3graph.Graph, inputs: Map<
 
 pub fn Weights.distributed(mut w: Weights, d: Device, g: h3graph.Graph, inputs: Map<str, Vec<f32>>, outputs: [h3graph.Buffer])
     -> Vec<Vec<f32>> needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
+    let (plan, limit) = w.admit(d, g, outputs)?
+    execute(d, w.files, mut w.cache, limit, g, plan, inputs, outputs)?
+}
+
+pub fn Weights.output(mut w: Weights, d: Device, g: h3graph.Graph, out: h3graph.Buffer)
+    -> Output needs { Gpu, Reader } fails { h3graph.Problem } {
+    let (plan, limit) = w.admit(d, g, [out])?
+    provide { Collective.Local } { retain(d, w.files, mut w.cache, limit, g, plan, out)? }
+}
+
+fn Weights.admit(mut w: Weights, d: Device, g: h3graph.Graph, outputs: [h3graph.Buffer])
+    -> (h3graph.Schedule, u64) needs { Gpu } fails { h3graph.Problem } {
     if w.ctx != d.ctx { fail h3graph.Problem { message: "wrong device for resident weights" } }
     let plan = g.schedule(outputs)?
     let limit = room(d, plan.peak)?
     if w.cache.bytes > limit { w.cache.purge(d.ctx) }
-    execute(d, w.files, mut w.cache, limit, g, plan, inputs, outputs)?
+    (move plan, limit)
 }

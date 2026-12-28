@@ -106,11 +106,16 @@ pub fn Device.output(d: Device, files: Files, g: h3graph.Graph, out: h3graph.Buf
     needs { Gpu, Reader } fails { h3graph.Problem } {
     let plan = g.schedule([out])?
     let _ = room(d,plan.peak)?
+    let cache = Cache { buffers: Map.new() }
+    provide { Collective.Local } { retain(d,files,mut cache,0,g,plan,out)? }
+}
+
+fn retain(d: Device, files: Files, mut cache: Cache, limit: u64, g: h3graph.Graph, plan: h3graph.Schedule, out: h3graph.Buffer) -> Output
+    needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
     let handles = Vec.filled<u64>(g.last.len(),0)
     let borrowed = Vec.filled<bool>(g.last.len(),false)
     defer clear(d,handles,borrowed)
-    let cache = Cache { buffers: Map.new() }
-    provide { Collective.Local } { launch(d,files,mut cache,0,g,plan,Map.new(),mut handles,mut borrowed)? }
+    launch(d,files,mut cache,limit,g,plan,Map.new(),mut handles,mut borrowed)?
     d.sync()?
     let raw = handles[out.index()]
     if raw == 0 || borrowed[out.index()] { fail h3graph.Problem { message: "expected an owned result" } }

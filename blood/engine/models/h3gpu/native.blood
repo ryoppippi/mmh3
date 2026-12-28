@@ -73,7 +73,7 @@ priv fn room(d: Device, peak: u64) -> u64 needs { Gpu } fails { h3graph.Problem 
 
 priv fn group_size(name: str) -> u64 {
     match name {
-        "mpp_lora" | "mpp_attention_64" | "mpp_attention_96" | "mpp_attention_128" | "mpp_attention_unmasked_128" |
+        "mpp_lora" | "mpp_attention_64" | "mpp_attention_unmasked_64" | "mpp_attention_96" | "mpp_attention_128" | "mpp_attention_unmasked_128" |
         "mpp_attention_int8_128" | "mpp_sparse_attention_128" | "mpp_sparse_attention_int8_128" => 128
         _ => 256
     }

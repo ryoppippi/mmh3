@@ -10,7 +10,10 @@ pub fn device(root: str) -> h3gpu.Device needs { std.sys.Fs, h3gpu.Gpu } fails {
     ops.push("\n")
     ops.push(std.sys.Fs.read_text("$root/blood/engine/models/h3upscale/layout.metal")?)
     let matmul = std.sys.Fs.read_text("$root/crates/mmh3-metal/kernels/matmul.metal")?
-    if !matmul.contains("ATTENTION(unmasked_128") && !matmul.contains("mpp_attention_unmasked_128") {
+    if !matmul.contains("ATTENTION(unmasked_64") && !matmul.contains("void mpp_attention_unmasked_64(") {
+        matmul.push("\n[[kernel, max_total_threads_per_threadgroup(128)]] void mpp_attention_unmasked_64(device half *q [[buffer(0)]], device half *k [[buffer(1)]], device half *v [[buffer(2)]], device float *o [[buffer(3)]], constant uint *p [[buffer(4)]], uint g [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { flash_attention<64, false>(q, k, v, o, nullptr, nullptr, nullptr, p, g, simd, lane); }\n")
+    }
+    if !matmul.contains("ATTENTION(unmasked_128") && !matmul.contains("void mpp_attention_unmasked_128(") {
         matmul.push("\n[[kernel, max_total_threads_per_threadgroup(128)]] void mpp_attention_unmasked_128(device half *q [[buffer(0)]], device half *k [[buffer(1)]], device half *v [[buffer(2)]], device float *o [[buffer(3)]], constant uint *p [[buffer(4)]], uint g [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { flash_attention<128, false>(q, k, v, o, nullptr, nullptr, nullptr, p, g, simd, lane); }\n")
     }
     let d = h3gpu.Device.open(ops, matmul)?
@@ -49,20 +52,26 @@ pub fn render(root: str, move o: h3cli.Options) needs { std.sys.Net, std.sys.Dns
     defer h3gpu.Weights.close(move weights)
     let dit = prepare_model(d, mut weights, o, shape, prompt)?
     dit.conditions = move conditions
+    let batch = std.num.min(seeds.len(), std.num.max(o.batch_size, 1u64))
+    let media = MediaCache.new(d, false)
+    defer MediaCache.close(move media)
     let begin: u64 = 0
     while begin < seeds.len() {
-        let count = std.num.min(seeds.len() - begin, std.num.max(o.batch_size, 1u64))
+        let count = std.num.min(seeds.len() - begin, batch)
         let paths = provide { h3server.Status.Silent } { dit.sample(d, mut weights, o, shape, seeds[begin..begin+count])? }
         begin += count
         let (bytes, hits, reads) = weights.stats()
         if bytes > 0 { std.sys.Stdio.eprintln("DiT read $reads bytes, retained $bytes bytes, reused $hits weights") }
         if begin == seeds.len() || o.vram_budget != 0.0 { weights.clear() }
+        // Only retain decoder GPU weights when the DiT cache is empty so both never coexist.
+        media.keep = o.vram_budget == 0.0 && paths.len() > 1 && weights.stats().0 == 0
         for tr in paths {
             let out = h3cli.output_path(o, tr.seed)
-            write_media(d, o, shape, tr.samples, out)?
+            write_media_using(d, mut media, o, shape, tr.samples, out)?
             let stats = d.stats()
             std.sys.Stdio.eprintln("wrote $out in ${(std.perf.now_ns()-start)/1000000} ms, peak device bytes ${stats[3]}")
         }
+        if begin < seeds.len() { media.clear() }
     }
 }
 

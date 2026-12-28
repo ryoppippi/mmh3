@@ -157,8 +157,9 @@ cudaError_t launch_attention(const char *name, void *const *b, size_t n, const u
     const bool sparse8 = !std::strcmp(name, "mpp_sparse_attention_int8_128");
     const bool sparse = sparse8 || !std::strcmp(name, "mpp_sparse_attention_128");
     const bool quant = sparse8 || !std::strcmp(name, "mpp_attention_int8_128");
-    const bool unmasked = !std::strcmp(name, "mpp_attention_unmasked_128");
-    const unsigned dim = !std::strcmp(name, "mpp_attention_64") ? 64 :
+    const bool unmasked64 = !std::strcmp(name, "mpp_attention_unmasked_64");
+    const bool unmasked = unmasked64 || !std::strcmp(name, "mpp_attention_unmasked_128");
+    const unsigned dim = (unmasked64 || !std::strcmp(name, "mpp_attention_64")) ? 64 :
                          !std::strcmp(name, "mpp_attention_96") ? 96 : 128;
     if (dim == 128 && !sparse && !quant && !unmasked && std::strcmp(name, "mpp_attention_128"))
         return cudaErrorNotSupported;
