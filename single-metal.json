@@ -1,0 +1,149 @@
+{
+  "scope": "Single M5 Max. Same prompt, seed 1 and dense attention. Compare each case to local upstream within that case. No timing claims. Each worker used the same build as its leader.",
+  "input": "A small bright red wooden boat drifts down a calm river under a stone bridge. The camera slowly tracks the boat from the bank. Sunlight glitters on the ripples. Only splashing water and birds chirping are audible.",
+  "checkpoint": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+  "format": "YUV420p and uncompressed stereo float32 PCM in NUT. Per-stream ffmpeg streamhash SHA256 on decoded data.",
+  "cases": [
+    {
+      "video": "640x384, 73 frames",
+      "sampling": "--steps 2 --schedule pih3 --attention dense --patch minimax_h3_pih3_2step_dwd.safetensors",
+      "runs": [
+        {
+          "host": "Rust",
+          "revision": "63594b5070ac7a83403418362c759aab006e207f",
+          "route": "local",
+          "decoded_sha256": [
+            "0,v,SHA256=cba65b49ddb8815f3984263b06f5a7e17601292dd57d9863210f7631f2f8f5c3",
+            "1,a,SHA256=d572c2d88f35ebe75262287d18143d2f6d4ea4904fbbce0d7bb3c7a60a49d66e"
+          ],
+          "both_tracks_match_local_upstream": true,
+          "container_matches_local_upstream": true
+        },
+        {
+          "host": "Rust",
+          "revision": "63594b5070ac7a83403418362c759aab006e207f",
+          "route": "one Metal worker",
+          "decoded_sha256": [
+            "0,v,SHA256=7f6b5575a5d31600d5e4bcfa2c61399fd6fa07d0986c03aff8aa42048809bcf4",
+            "1,a,SHA256=8f829f48b410fef49185dec7847ec3300a1ffa53eba97a2c6288e4d8b49c215c"
+          ],
+          "both_tracks_match_local_upstream": false,
+          "container_matches_local_upstream": false
+        },
+        {
+          "host": "Rust",
+          "revision": "d586828ac924562f7c9caae77edef271cdfa1917",
+          "route": "one Metal worker",
+          "decoded_sha256": [
+            "0,v,SHA256=cba65b49ddb8815f3984263b06f5a7e17601292dd57d9863210f7631f2f8f5c3",
+            "1,a,SHA256=d572c2d88f35ebe75262287d18143d2f6d4ea4904fbbce0d7bb3c7a60a49d66e"
+          ],
+          "both_tracks_match_local_upstream": true,
+          "container_matches_local_upstream": true
+        },
+        {
+          "host": "Rust",
+          "revision": "7dda01733a4843e581f5297aba5efc33f644cfb0",
+          "route": "one Metal worker",
+          "decoded_sha256": [
+            "0,v,SHA256=cba65b49ddb8815f3984263b06f5a7e17601292dd57d9863210f7631f2f8f5c3",
+            "1,a,SHA256=d572c2d88f35ebe75262287d18143d2f6d4ea4904fbbce0d7bb3c7a60a49d66e"
+          ],
+          "both_tracks_match_local_upstream": true,
+          "container_matches_local_upstream": true
+        },
+        {
+          "host": "Blood",
+          "revision": "3ef8ddd3ee5998236e1295edbb84961150c37ff9",
+          "route": "one Metal worker",
+          "decoded_sha256": [
+            "0,v,SHA256=cba65b49ddb8815f3984263b06f5a7e17601292dd57d9863210f7631f2f8f5c3",
+            "1,a,SHA256=d572c2d88f35ebe75262287d18143d2f6d4ea4904fbbce0d7bb3c7a60a49d66e"
+          ],
+          "both_tracks_match_local_upstream": true,
+          "container_matches_local_upstream": true
+        }
+      ]
+    },
+    {
+      "video": "320x192, 22 frames",
+      "sampling": "--steps 4 --shift-video 6 --shift-audio 3 --attention dense --lora minimax_h3_fl2v_turbo_4step_v1.2_768p_comfyui_bf16.safetensors",
+      "runs": [
+        {
+          "host": "Rust",
+          "revision": "63594b5070ac7a83403418362c759aab006e207f",
+          "route": "local",
+          "decoded_sha256": [
+            "0,v,SHA256=8cefaa0a7bf08b0e4d7533a729213af2c492570d186bf479a0f3cfdea353a6e4",
+            "1,a,SHA256=c9629b3c4db6b81c359600214f1ace012e2c855c5c0b52fd2353f566b0e373bc"
+          ],
+          "both_tracks_match_local_upstream": true,
+          "container_matches_local_upstream": true
+        },
+        {
+          "host": "Rust",
+          "revision": "d586828ac924562f7c9caae77edef271cdfa1917",
+          "route": "local",
+          "decoded_sha256": [
+            "0,v,SHA256=8cefaa0a7bf08b0e4d7533a729213af2c492570d186bf479a0f3cfdea353a6e4",
+            "1,a,SHA256=c9629b3c4db6b81c359600214f1ace012e2c855c5c0b52fd2353f566b0e373bc"
+          ],
+          "both_tracks_match_local_upstream": true,
+          "container_matches_local_upstream": true
+        },
+        {
+          "host": "Rust",
+          "revision": "7dda01733a4843e581f5297aba5efc33f644cfb0",
+          "route": "local",
+          "decoded_sha256": [
+            "0,v,SHA256=8cefaa0a7bf08b0e4d7533a729213af2c492570d186bf479a0f3cfdea353a6e4",
+            "1,a,SHA256=c9629b3c4db6b81c359600214f1ace012e2c855c5c0b52fd2353f566b0e373bc"
+          ],
+          "both_tracks_match_local_upstream": true,
+          "container_matches_local_upstream": true
+        },
+        {
+          "host": "Blood",
+          "revision": "3ef8ddd3ee5998236e1295edbb84961150c37ff9",
+          "route": "local",
+          "decoded_sha256": [
+            "0,v,SHA256=8cefaa0a7bf08b0e4d7533a729213af2c492570d186bf479a0f3cfdea353a6e4",
+            "1,a,SHA256=c9629b3c4db6b81c359600214f1ace012e2c855c5c0b52fd2353f566b0e373bc"
+          ],
+          "both_tracks_match_local_upstream": true,
+          "container_matches_local_upstream": true
+        },
+        {
+          "host": "Rust",
+          "revision": "7dda01733a4843e581f5297aba5efc33f644cfb0",
+          "route": "one Metal worker",
+          "decoded_sha256": [
+            "0,v,SHA256=8cefaa0a7bf08b0e4d7533a729213af2c492570d186bf479a0f3cfdea353a6e4",
+            "1,a,SHA256=c9629b3c4db6b81c359600214f1ace012e2c855c5c0b52fd2353f566b0e373bc"
+          ],
+          "both_tracks_match_local_upstream": true,
+          "container_matches_local_upstream": true
+        },
+        {
+          "host": "Blood",
+          "revision": "3ef8ddd3ee5998236e1295edbb84961150c37ff9",
+          "route": "one Metal worker",
+          "decoded_sha256": [
+            "0,v,SHA256=8cefaa0a7bf08b0e4d7533a729213af2c492570d186bf479a0f3cfdea353a6e4",
+            "1,a,SHA256=c9629b3c4db6b81c359600214f1ace012e2c855c5c0b52fd2353f566b0e373bc"
+          ],
+          "both_tracks_match_local_upstream": true,
+          "container_matches_local_upstream": true
+        }
+      ]
+    }
+  ],
+  "comparison": "On the 73-frame case the old worker and local upstream differ. This is a routing change, not a perceptual quality score. The current single worker agrees with local upstream. No old worker run for the Turbo case.",
+  "assets": {
+    "single-metal.png": "Frame 37 of 73, upstream worker left, integrated Rust worker right.",
+    "single-metal.mp4": "Side by side H.264 preview without audio.",
+    "single-upstream.mp4": "Upstream worker H.264/AAC preview.",
+    "single-local.mp4": "Integrated Rust worker H.264/AAC preview.",
+    "single-local.mkv": "Integrated Rust worker, lossless FFV1 and original float PCM checked against local upstream."
+  }
+}
