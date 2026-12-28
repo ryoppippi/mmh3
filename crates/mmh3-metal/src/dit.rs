@@ -1598,10 +1598,14 @@ mod tests {
         }
         let delta = hi - lo;
         assert!(delta > 0.0 && delta <= lo.abs() * 1e-6);
-        assert_eq!(at(lo), left, "repeating the same step changed the output");
+        let far = lo + 100.0 * delta;
+        let wide = at(far);
+        for (value, expected) in [(lo, &left), (hi, &right), (far, &wide)] {
+            assert!(at(value) == *expected, "step at {value} was not repeatable");
+        }
         let largest = left.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         let small = distance(&left, &right);
-        let large = distance(&left, &at(lo + 100.0 * delta));
+        let large = distance(&left, &wide);
         eprintln!("input {lo} to {hi}, peak {largest}, changes {small} and {large}");
         assert!(
             small > largest * 0.1,
