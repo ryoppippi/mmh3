@@ -70,12 +70,24 @@ priv fn slots(p: Packed, f: Finish) -> Slots {
     s
 }
 
-fn qkv_product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish, heads: u64, q_norm: h3graph.Buffer,
+@derive(Copy, Eq)
+enum QkvLayout { Planar128, Interleaved64 }
+
+fn QkvLayout.dim(layout: QkvLayout) -> u64 {
+    match layout { .Planar128 => 128, .Interleaved64 => 64 }
+}
+
+fn qkv_product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish, layout: QkvLayout, heads: u64, q_norm: h3graph.Buffer,
     k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
     -> (h3graph.Buffer, h3graph.Buffer, h3graph.Buffer) fails { h3graph.Problem } {
     let Slots { flags, scales, bias, mid, up, rank } = slots(p, f)
     let m = p.values.rows
-    let width = heads * 128
+    let width = heads * layout.dim()
+    let columns = width / 128
+    let kernel = match layout {
+        .Planar128 => "mpp_int8_qkv_inside"
+        .Interleaved64 => "mpp_int8_qkv_per_head_64"
+    }
     let pairs: u64 = 0
     let rotation = q_norm
     if angles is .Some(a) {
@@ -85,9 +97,9 @@ fn qkv_product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish, he
     let q = g.bind(m, width, m * width * 2, .Empty)?
     let k = g.bind(m, width, m * width * 2, .Empty)?
     let v = g.bind(m, width, m * width * 2, .Empty)?
-    g.run("mpp_int8_qkv_inside", [p.values, w, p.scales, scales, bias, mid, up, q_norm, k_norm, rotation, q, k, v],
-        [m.to_u32(), heads.to_u32(), p.values.cols.to_u32(), flags, rank, 4, pairs.to_u32(), epsilon.to_bits()],
-        tiles(m, 128) * 3 * heads, true)?
+    g.run(kernel, [p.values, w, p.scales, scales, bias, mid, up, q_norm, k_norm, rotation, q, k, v],
+        [m.to_u32(), columns.to_u32(), p.values.cols.to_u32(), flags, rank, 4, pairs.to_u32(), epsilon.to_bits()],
+        tiles(m, 128) * 3 * columns, true)?
     (q, k, v)
 }
 

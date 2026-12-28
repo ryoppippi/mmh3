@@ -5,12 +5,14 @@ struct Source { path: str, id: u64, header: h3file.Index, activations: Map<str, 
 linear struct MediaCache {
     weights: h3gpu.Weights
     keep: bool
+    dwd: h3dwd.Precision
     video: Option<Source> = .None
     audio: Option<Source> = .None
 }
 
 fn MediaCache.new(d: h3gpu.Device, keep: bool) -> MediaCache {
-    MediaCache { weights: h3gpu.Weights.new(d, h3gpu.Files.new()), keep }
+    let dwd = h3dwd.Precision { linear: .Int8, half_attention: true, fused_qkv: d.fused_qkv }
+    MediaCache { weights: h3gpu.Weights.new(d, h3gpu.Files.new()), keep, dwd }
 }
 
 fn MediaCache.clear(mut media: MediaCache) needs { h3gpu.Gpu } {
@@ -32,7 +34,7 @@ fn MediaCache.video_graph(mut media: MediaCache, mut g: h3graph.Graph, path: str
     let known = match media.video { .Some(source) => source.path == path, .None => false }
     if !known { media.video = .Some(media.source(path)?) }
     let .Some(source) = media.video else { fail h3graph.Problem { message: "no video checkpoint" } }
-    video_plan(mut g, source.header, source.id, shape, samples, half)?
+    video_plan(mut g, source.header, source.id, shape, samples, half, media.dwd)?
 }
 
 fn MediaCache.run(mut media: MediaCache, d: h3gpu.Device, g: h3graph.Graph, inputs: Map<str,Vec<f32>>, out: h3graph.Buffer) -> Vec<f32>
@@ -97,7 +99,7 @@ pub fn decode_video(d: h3gpu.Device, path: str, shape: h3layout.GenerationShape,
     media.decode_video(d, path, shape, samples, half)?
 }
 
-fn video_plan(mut g: h3graph.Graph, header: h3file.Index, id: u64, shape: h3layout.GenerationShape, samples: Samples, half: bool) -> h3graph.Buffer
+fn video_plan(mut g: h3graph.Graph, header: h3file.Index, id: u64, shape: h3layout.GenerationShape, samples: Samples, half: bool, dwd: h3dwd.Precision) -> h3graph.Buffer
     fails { h3graph.Problem } {
     let h = shape.height / 16
     let w = shape.width / 16
@@ -105,7 +107,7 @@ fn video_plan(mut g: h3graph.Graph, header: h3file.Index, id: u64, shape: h3layo
     index(mut g, header, id, if features { "dwd_pixel_refiner." } else { "" })?
     let out = if features {
         let x = g.floats(shape.latent_frames * (h / 2) * (w / 2), 5376, samples.features.clone())?
-        h3dwd.decode(mut g, x, shape.latent_frames, h / 2, w / 2, .Int8, true)?
+        h3dwd.decode_using(mut g, x, shape.latent_frames, h / 2, w / 2, dwd)?
     } else {
         let x = g.floats(24, shape.latent_frames * h * w, samples.video.clone())?
         h3vae.decode_using(mut g, x, shape.latent_frames, h, w, 256, if shape.audio_frames == 0 { 64 } else { 32 }, h3vae.Precision { accelerated: true, half_attention: half })?

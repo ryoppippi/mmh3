@@ -272,6 +272,29 @@ test "fused QKV packs plain rows and keeps the LoRA product" {
     assert args[9] == norm && args[5] != args[2] && args[6] != args[2]
 }
 
+test "interleaved QKV preserves whole tiles and the combined projection limit" {
+    let g = h3graph.Graph.new()
+    qkv_layer(mut g)
+    conv(mut g, "odd", 576, 256)
+    let rows = 2147483647u64 / 768
+    let x = g.input("tokens", 129, 256)?
+    let fits = g.input("last", rows, 256)?
+    let large = g.input("large", rows + 1, 256)?
+    let norm = g.empty(1, 64)?
+    let wide = g.empty(1, 128)?
+    let angles = g.empty(129, 33)?
+    let before = g.ops.len()
+    assert project_interleaved_qkv(mut g, x, "odd", 3, norm, norm, 1e-5, .None)?.is_none()
+    assert project_interleaved_qkv(mut g, x, "qkv", 4, wide, norm, 1e-5, .None)?.is_none()
+    assert project_interleaved_qkv(mut g, x, "qkv", 4, norm, norm, 1e-5, .Some(angles))?.is_none()
+    assert project_interleaved_qkv(mut g, large, "qkv", 4, norm, norm, 1e-5, .None)?.is_none()
+    assert g.ops.len() == before
+    let .Some((q, k, v)) = project_interleaved_qkv(mut g, x, "qkv", 4, norm, norm, 1e-5, .None)? else { assert false; return }
+    assert dispatch(g, "mpp_int8_qkv_per_head_64", [129, 2, 256, 3, 0, 4, 0, 925353388], 12, true)
+    for buf in [q, k, v] { assert buf.rows == 129 && buf.cols == 256 && buf.bytes == 129 * 256 * 2 }
+    assert project_interleaved_qkv(mut g, fits, "qkv", 4, norm, norm, 1e-5, .None)?.is_some()
+}
+
 test "ineligible QKV appends nothing" {
     let g = h3graph.Graph.new()
     qkv_layer(mut g)
