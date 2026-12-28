@@ -673,10 +673,8 @@ impl PeerLink {
         let mut encoder = Encoder::default();
         encoder.u32(links.len() as u32);
         for link in links {
-            encoder.u32(link.peer).u8(link.addresses.len() as u8);
-            for address in &link.addresses {
-                encoder.bytes(address);
-            }
+            encoder.u32(link.peer);
+            encode_rdma(&mut encoder, &link.addresses);
         }
         encoder.finish()
     }
@@ -1059,17 +1057,10 @@ pub struct TextStates {
     pub hidden: usize,
 }
 
-fn encode_rdma(encoder: &mut Encoder, addresses: &RdmaAddresses) {
-    match addresses {
-        Some(addresses) => {
-            encoder.u8(addresses.len().min(RDMA_PATHS) as u8);
-            for address in addresses.iter().take(RDMA_PATHS) {
-                encoder.bytes(address);
-            }
-        }
-        None => {
-            encoder.u8(0);
-        }
+fn encode_rdma(encoder: &mut Encoder, addresses: &[[u8; RDMA_ADDRESS_BYTES]]) {
+    encoder.u8(addresses.len().min(RDMA_PATHS) as u8);
+    for address in addresses.iter().take(RDMA_PATHS) {
+        encoder.bytes(address);
     }
 }
 
@@ -1119,7 +1110,7 @@ impl Hello {
     pub fn encode(&self) -> Vec<u8> {
         let mut encoder = Encoder::default();
         encoder.string(&self.leader).string(&self.token);
-        encode_rdma(&mut encoder, &self.rdma);
+        encode_rdma(&mut encoder, self.rdma.as_deref().unwrap_or_default());
         // After everything an older build reads, so that one reads its fields and ignores the rest,
         // which is what turns a version difference into a refusal instead of a hang. What came
         // after it came with a later protocol, so a build that meets it has already refused.
@@ -1171,7 +1162,7 @@ impl Welcome {
         for checkpoint in &self.checkpoints {
             encoder.string(&checkpoint.role).u64(checkpoint.digest);
         }
-        encode_rdma(&mut encoder, &self.rdma);
+        encode_rdma(&mut encoder, self.rdma.as_deref().unwrap_or_default());
         encoder
             .u32(self.protocol)
             .u32(self.devices)
@@ -1438,6 +1429,9 @@ mod tests {
         }];
         let mut encoded = PeerLink::encode_all(&valid);
         assert_eq!(PeerLink::decode_all(&encoded).unwrap(), valid);
+        let mut over = valid.clone();
+        over[0].addresses.push([1; RDMA_ADDRESS_BYTES]);
+        assert_eq!(PeerLink::encode_all(&over), encoded);
         assert!(PeerLink::decode_all(&encoded[..encoded.len() - 1]).is_err());
         encoded[8] += 1;
         assert!(PeerLink::decode_all(&encoded).is_err());

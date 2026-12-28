@@ -26,7 +26,7 @@ fn validate(o: h3cli.Options) fails { h3graph.Problem, h3cli.Error } {
     if devices.len() != 1 { fail h3graph.Problem { message: "this path requires one local device" } }
 }
 
-pub fn render(root: str, move o: h3cli.Options) needs { std.os.Libc, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+pub fn render(root: str, move o: h3cli.Options) needs { h3net.Route, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
     fails { h3cli.Error, h3media.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
     validate(o)?
     let start = std.perf.now_ns()
@@ -69,7 +69,7 @@ pub fn render(root: str, move o: h3cli.Options) needs { std.os.Libc, std.sys.Net
     }
 }
 
-pub fn dispatch(args: [str]) needs { h3codec.Media, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, h3gpu.Reader, std.tasks.Tasks, std.os.Libc, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+pub fn dispatch(args: [str]) needs { h3codec.Media, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, h3gpu.Reader, std.tasks.Tasks, std.os.Libc, h3net.Route, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
     fails { h3cli.Error, h3media.Error, h3server.Error, h3net.Remote, std.sys.IoError, std.Malformed, h3graph.Problem } {
     if args.is_empty() || args[0] == "--help" {
         std.sys.Stdio.eprintln("Usage: mmh3-blood image|generate (--prompt TEXT | --context FILE) --out PATH --models DIR [options]\n       mmh3-blood server [options]\n       mmh3-blood worker [--listen ADDRESS] --models DIR [--token FILE] | --probe ADDRESS\n       mmh3-blood encode plan|run REPO MODEL PROMPT OUT")
@@ -91,7 +91,7 @@ fn generation_options(args: [str]) -> h3cli.Options needs { std.sys.Env, std.sys
 }
 
 
-fn run_command(args: [str]) -> Option<str> needs { h3codec.Media, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, h3gpu.Reader, std.tasks.Tasks, std.os.Libc, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
+fn run_command(args: [str]) -> Option<str> needs { h3codec.Media, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, h3gpu.Reader, std.tasks.Tasks, std.os.Libc, h3net.Route, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
     let problem = try {
         dispatch(args)?
         return .None
@@ -108,7 +108,7 @@ fn run_command(args: [str]) -> Option<str> needs { h3codec.Media, std.sys.Env, s
 }
 
 pub fn main() {
-    provide { h3codec.Media, std.sys.Host, std.tasks.PoolTasks, std.os.Libc, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
+    provide { h3codec.Media, std.sys.Host, std.tasks.PoolTasks, std.os.Libc, SocketRoute, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
         let args = std.os.args()
         let .Some(n) = h3gpu.reader_count() else { std.os.exit(1); return }
         let result = if n == 1 {

@@ -334,6 +334,18 @@ layer LocalRoute: Route {
     fn local_address(fd: std.os.Fd) -> std.sys.SocketAddr { local(0) }
 }
 
+priv fn relay_worker(move fd: std.os.Fd, addr: std.sys.SocketAddr, phase: Phase) -> Worker {
+    Worker {
+        fd: move fd, address: addr, phase, request: 1, limit: 1024, step_bytes: 4,
+        welcome: h3wire.Welcome {
+            backend: h3wire.BACKEND_CUDA, device: "fixture", memory_bytes: 0,
+            capabilities: 15, transports: h3wire.TRANSPORT_TCP, speed: .None,
+            checkpoints: [], rdma: [], protocol: h3wire.PROTOCOL,
+            devices: 1, card: 0, process: 0,
+        }
+    }
+}
+
 test "a TCP leader relays address lists between workers and preserves the empty offer" {
     provide { std.sys.Host, LocalRoute } {
         let listener = listen(local(0))?
@@ -345,15 +357,7 @@ test "a TCP leader relays address lists between workers and preserves the empty 
         defer remote.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
         for _ in 0..3 {
             let fd = std.sys.Net.connect(addr, .None)?
-            workers.push_linear(Worker {
-                fd: move fd, address: addr, phase: .Links, request: 1, limit: 1024, step_bytes: 4,
-                welcome: h3wire.Welcome {
-                    backend: h3wire.BACKEND_CUDA, device: "fixture", memory_bytes: 0,
-                    capabilities: 15, transports: h3wire.TRANSPORT_TCP, speed: .None,
-                    checkpoints: [], rdma: [], protocol: h3wire.PROTOCOL,
-                    devices: 1, card: 0, process: 0,
-                }
-            })
+            workers.push_linear(relay_worker(move fd,addr,.Links))
             remote.push_linear(std.sys.Net.accept(listener)?)
         }
         let mine: Vec<Vec<h3wire.PeerLink>> = [[test_link(2,7)],[],[test_link(0,9),test_link(1,13)]]
@@ -394,6 +398,53 @@ test "loopback listeners are named from each recipient's network" {
     assert first.len() == 1 && first[0].address == "192.0.2.20:2000"
     let second = peer_listens(workers,1,std.sys.SocketAddr.parse("192.0.2.12:100")?)
     assert second.len() == 2 && second[0].address == "192.0.2.12:1000"
-    let v6 = peer_listens([std.sys.SocketAddr.localhost_v6(12),local(0)],1,std.sys.SocketAddr.parse("[2001:db8::7]:100")?)
+    let v6 = peer_listens([std.sys.SocketAddr.localhost_v6(12),std.sys.SocketAddr.parse("[2001:db8::8]:0")?],1,std.sys.SocketAddr.parse("[2001:db8::7]:100")?)
     assert v6.len() == 1 && v6[0].address == "[2001:db8::7]:12"
+}
+
+test "another loopback rank dials the listener's own address" {
+    let peers = [std.sys.SocketAddr.parse("127.0.0.2:9090")?,std.sys.SocketAddr.localhost_v6(8080),local(0)]
+    let out = peer_listens(peers,2,local(123))
+    assert out.len() == 2
+    assert out[0].address == "127.0.0.2:9090"
+    assert out[1].address == "[::1]:8080"
+    assert canonical(std.sys.SocketAddr.parse("[::ffff:7f00:1]:12")?) == local(12)
+    assert !loopback(canonical(std.sys.SocketAddr.parse("[::ffff:c000:201]:12")?))
+}
+
+test "the remote rank only needs the address family of listeners it dials" {
+    let v4 = std.sys.SocketAddr.parse("192.0.2.5:987")?
+    let v6 = std.sys.SocketAddr.parse("[2001:db8::7]:123")?
+    let peers = [std.sys.SocketAddr.localhost_v6(100),v4,local(123)]
+    check_route(peers,1,v4)?
+    assert (try check_route(peers,1,v6)).is_err()
+    check_route(peers,2,v6)?
+}
+
+test "the leader refuses unrepresentable ports and regions belonging to another rank" {
+    provide { std.sys.Host, LocalRoute } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = local(std.sys.Net.local_port(listener)?)
+        for port in [65536u32,8123u32] {
+            let workers = Vec.new_linear<Worker>()
+            defer workers.drain_with({ move w => disconnect(move w) ?? () })
+            let fd = std.sys.Net.connect(addr,.None)?
+            workers.push_linear(relay_worker(move fd,addr,.Ready))
+            let remote = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move remote)
+            let info = fixture_offer()
+            info.listen_port = port
+            if port == 8123 { info.regions[0].owner = 1 }
+            send(remote,.SessionReady,0,h3wire.encode_session_ready(info)?,[],CONTROL_LIMIT)?
+            let rejected = try {
+                relay_regions(mut workers)?
+                false
+            } catch {
+                std.Malformed { .. } => true
+                _ => ?
+            }
+            assert rejected
+        }
+    }
 }

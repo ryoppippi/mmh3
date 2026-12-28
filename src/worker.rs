@@ -24,7 +24,7 @@ use std::error::Error;
 use std::io::{BufReader, BufWriter};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use std::net::TcpListener;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -104,10 +104,12 @@ const ROLES: &[(&str, &str)] = &[
 
 /// `host`, `host:port` or an address, with the worker port when none is given.
 pub fn address(text: &str) -> String {
+    if let Ok(ip) = text.parse::<std::net::IpAddr>() {
+        return SocketAddr::new(ip, DEFAULT_PORT).to_string();
+    }
     if text
-        .rsplit(':')
-        .next()
-        .is_some_and(|port| port.parse::<u16>().is_ok())
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.parse::<u16>().is_ok())
     {
         text.to_owned()
     } else {
@@ -1309,7 +1311,7 @@ pub fn serve(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     // `--transport socket` keeps this machine's port to itself, so that a leader with one
     // exchanges over the socket as it would with a machine that has none. It is how the socket
     // path is tried between two machines that both have ports.
-    let bare = match options.get("transport").copied().unwrap_or("auto") {
+    let socket_only = match options.get("transport").copied().unwrap_or("auto") {
         "auto" => false,
         "socket" => true,
         other => return Err(format!("--transport must be auto or socket, not {other}").into()),
@@ -1336,7 +1338,7 @@ pub fn serve(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 
     let listener = TcpListener::bind(&listen)?;
     println!("serving {} on {listen}", models.display());
-    serve_on(listener, models, token, bare, true, cards)
+    serve_on(listener, models, token, socket_only, true, cards)
 }
 
 /// The threads of this process that talk to workers, so that the process can wait for them before
@@ -1438,7 +1440,7 @@ fn serve_on(
     listener: TcpListener,
     models: PathBuf,
     token: String,
-    bare: bool,
+    socket_only: bool,
     announce: bool,
     cards: Vec<usize>,
 ) -> Result<(), Box<dyn Error>> {
@@ -1524,7 +1526,11 @@ fn serve_on(
             let peer = stream
                 .peer_addr()
                 .map_or_else(|_| "?".to_owned(), |address| address.to_string());
-            if let Err(error) = session(stream, &models, &checkpoints, &token, bare, &slots) {
+            let transport = WorkerTransport {
+                token: &token,
+                socket_only,
+            };
+            if let Err(error) = session(stream, &models, &checkpoints, transport, &slots) {
                 eprintln!("worker session with {peer} ended: {error}");
             }
             #[cfg(feature = "cuda")]
@@ -1545,12 +1551,25 @@ struct Slot {
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
+#[derive(Clone, Copy)]
+struct WorkerTransport<'a> {
+    token: &'a str,
+    socket_only: bool,
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+impl WorkerTransport<'_> {
+    fn rdma<T>(self, open: impl FnOnce() -> Option<T>) -> Option<T> {
+        if self.socket_only { None } else { open() }
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn session(
     stream: TcpStream,
     models: &Path,
     checkpoints: &[Offer],
-    token: &str,
-    bare: bool,
+    transport: WorkerTransport<'_>,
     slots: &[Slot],
 ) -> Result<(), Box<dyn Error>> {
     stream.set_nodelay(true)?;
@@ -1587,7 +1606,7 @@ fn session(
                 return Err("second handshake on a worker connection".into());
             }
             let hello = Hello::decode(&body)?;
-            if hello.token != token {
+            if hello.token != transport.token {
                 let message = b"the token does not match";
                 reply(&mut writer, Kind::Error, message, &[])?;
                 return Err("a leader offered the wrong token".into());
@@ -1619,11 +1638,7 @@ fn session(
             bound = Some(crate::resident::Table::new(slot.card));
             // A leader that offers a reliable connection gets this side's, and the bulk of
             // every later reply goes that way instead of down the socket.
-            let offered = hello
-                .rdma
-                .as_ref()
-                .filter(|_| !bare)
-                .and_then(|_| open_rdma());
+            let offered = hello.rdma.as_ref().and_then(|_| transport.rdma(open_rdma));
             let welcome = Welcome {
                 protocol: worker::PROTOCOL,
                 backend: BACKEND,
@@ -1760,7 +1775,7 @@ fn session(
                         &dit,
                         &open,
                         &body[payload..],
-                        token,
+                        transport,
                         &mut || table.let_go_of_one(),
                     );
                     table.borrow().return_dit(key, dit);
@@ -2585,6 +2600,18 @@ struct Queued {
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
+fn peer_listener(leader: &TcpStream) -> std::io::Result<TcpListener> {
+    let mut address = leader.local_addr()?;
+    // IPv4 also serves a local rank lent to remote workers. For IPv6 use
+    // the receiving interface, including the scope of a link-local address.
+    if address.ip().to_canonical().is_ipv4() {
+        return TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0));
+    }
+    address.set_port(0);
+    TcpListener::bind(address)
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
 impl<'a> Exchanger<'a> {
     /// Stands a run up: the ranks that cannot reach each other over TCP swap the addresses of their
     /// connections through the leader, then every rank registers its regions and the leader passes
@@ -2606,9 +2633,42 @@ impl<'a> Exchanger<'a> {
         run: (u64, &[u64]),
         room: &mut dyn FnMut() -> bool,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::open_with_transport(
+            shard,
+            tokens,
+            hidden,
+            gated,
+            leader_reader,
+            leader_writer,
+            WorkerTransport {
+                token,
+                socket_only: false,
+            },
+            run,
+            room,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_transport(
+        shard: &Shard,
+        tokens: usize,
+        hidden: usize,
+        gated: bool,
+        leader_reader: &'a mut BufReader<TcpStream>,
+        leader_writer: &'a mut BufWriter<TcpStream>,
+        transport: WorkerTransport<'_>,
+        run: (u64, &[u64]),
+        room: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, Box<dyn Error>> {
         let (rank, ranks) = (shard.rank, shard.ranks());
         #[cfg(not(feature = "cuda"))]
         let _ = run;
+        let listener = if ranks > 1 {
+            Some(peer_listener(leader_reader.get_ref())?)
+        } else {
+            None
+        };
         let mut exchanger = Exchanger {
             rank,
             ranks,
@@ -2622,13 +2682,9 @@ impl<'a> Exchanger<'a> {
             #[cfg(feature = "cuda")]
             links: HashMap::new(),
             regions: HashMap::new(),
-            listener: if ranks > 1 {
-                TcpListener::bind("0.0.0.0:0").ok()
-            } else {
-                None
-            },
+            listener,
             listens: Vec::new(),
-            token: token.to_owned(),
+            token: transport.token.to_owned(),
             pending: HashMap::new(),
             computed: Computed::default(),
             peers: HashMap::new(),
@@ -2641,7 +2697,7 @@ impl<'a> Exchanger<'a> {
         if !exchanger.local.peers.is_empty() {
             exchanger.copies = Some(mmh3_cuda::CopyStream::new()?);
         }
-        exchanger.link_peers()?;
+        exchanger.link_peers(transport)?;
         exchanger.register(shard, tokens, hidden, gated, room)?;
         #[cfg(feature = "cuda")]
         exchanger.meet_locally(run.0)?;
@@ -2671,8 +2727,11 @@ impl<'a> Exchanger<'a> {
     /// worker. A machine with no port offers none: its exchanges go down the socket, and a peer
     /// that has a port cannot use one it has nothing to pair with.
     #[cfg(feature = "cuda")]
-    fn open_links(&mut self) -> Result<Vec<(usize, Rdma)>, Box<dyn Error>> {
-        let Some(device) = rdma_device() else {
+    fn open_links(
+        &self,
+        transport: WorkerTransport<'_>,
+    ) -> Result<Vec<(usize, Rdma)>, Box<dyn Error>> {
+        let Some(device) = transport.rdma(rdma_device) else {
             return Ok(Vec::new());
         };
         let mut opened = Vec::new();
@@ -2699,9 +2758,11 @@ impl<'a> Exchanger<'a> {
     /// its answer, and a rank that stayed silent here because it has no port, or because its
     /// backend has no transport of its own, would leave the leader reading the next message of
     /// the session as this one.
-    fn link_peers(&mut self) -> Result<(), Box<dyn Error>> {
+    fn link_peers(&mut self, transport: WorkerTransport<'_>) -> Result<(), Box<dyn Error>> {
+        #[cfg(not(feature = "cuda"))]
+        let _ = transport;
         #[cfg(feature = "cuda")]
-        let opened = self.open_links()?;
+        let opened = self.open_links(transport)?;
         #[cfg(feature = "cuda")]
         let mine: Vec<worker::PeerLink> = opened
             .iter()
@@ -2765,13 +2826,14 @@ impl<'a> Exchanger<'a> {
     ) -> Result<(), Box<dyn Error>> {
         #[cfg(not(feature = "cuda"))]
         let _ = room;
-        // A machine with a port registers its memory, so a peer writes into it from its own
-        // machine. One without gets plain buffers and its peers write down the socket: the table
-        // carries no address for them, which is how a peer knows which way to send.
-        // A run whose ranks all share this process registers nothing, since nothing reaches its
-        // memory over a wire.
+        // Only a paired link can use registered memory. A TCP-only worker
+        // must not probe the device even if its peers have ports.
         #[cfg(feature = "cuda")]
-        let device = rdma_device().filter(|_| self.local.peers.len() + 1 < self.ranks);
+        let device = if self.links.is_empty() {
+            None
+        } else {
+            rdma_device()
+        };
         let mut table = Vec::new();
         let regions = if cfg!(feature = "metal") && self.ranks == 1 {
             Vec::new()
@@ -2819,7 +2881,8 @@ impl<'a> Exchanger<'a> {
         let listen_port = self
             .listener
             .as_ref()
-            .and_then(|listener| listener.local_addr().ok())
+            .map(TcpListener::local_addr)
+            .transpose()?
             .map_or(0, |address| address.port() as u32);
         self.send_leader(
             Kind::SessionReady,
@@ -3864,7 +3927,7 @@ fn serve_shard(
     dit: &Dit,
     open: &OpenSession,
     payload: &[u8],
-    token: &str,
+    transport: WorkerTransport<'_>,
     room: &mut dyn FnMut() -> bool,
 ) -> Result<(), Box<dyn Error>> {
     use mmh3_core::dit::layout::PackedLayout;
@@ -3958,14 +4021,14 @@ fn serve_shard(
     // A rank's only socket when a session opens is the one the leader opened. The leader is not a
     // rank, so it is a channel of its own here, and the sockets to the other ranks come out of the
     // rendezvous it relays.
-    let mut exchanger = Exchanger::open(
+    let mut exchanger = Exchanger::open_with_transport(
         &shard,
         tokens,
         dit.config().hidden,
         gated,
         reader,
         writer,
-        token,
+        transport,
         (open.run, &open.processes),
         // What this card holds besides the DiT goes first, and then the DiT reads more of its
         // blocks on the way.
@@ -4057,6 +4120,26 @@ pub struct Coordinator<'a> {
     peers: Vec<Peer<'a>>,
 }
 
+fn check_route(
+    rank: usize,
+    source: SocketAddr,
+    local: &[(usize, SocketAddr)],
+) -> std::io::Result<()> {
+    // Only the lower rank dials. A listener on a different address family
+    // cannot be reached by substituting the leader's address on this route.
+    let ipv4 = source.ip().to_canonical().is_ipv4();
+    if let Some((peer, _)) = local
+        .iter()
+        .find(|(peer, addr)| *peer > rank && addr.is_ipv4() != ipv4)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("rank {rank} needs a matching address family for local rank {peer}"),
+        ));
+    }
+    Ok(())
+}
+
 fn route_links(
     inbox: &mut [Vec<worker::PeerLink>],
     source: usize,
@@ -4137,11 +4220,11 @@ impl<'a> Coordinator<'a> {
     /// NOTE: an address is only an address from somewhere. The host here is the one this machine
     /// reached a rank at, which is the right answer for a rank on another machine and the wrong
     /// one for a rank on this one: "127.0.0.1" names the reader rather than the rank. So a rank
-    /// this machine reached over loopback is named to each recipient by the address this machine
-    /// wears on its own socket to that recipient, and the table goes out once per rank rather
-    /// than once for all of them.
+    /// this machine reached over loopback keeps its own address for neighbouring ranks. Only
+    /// a remote recipient needs the address on this machine's socket to that recipient.
     fn relay_regions(&mut self) -> Result<(), Box<dyn Error>> {
         let mut local = Vec::new();
+        let mut nearby = Vec::with_capacity(self.ranks());
         let mut listens = Vec::new();
         let mut regions = Vec::new();
         for rank in 0..self.ranks() {
@@ -4157,12 +4240,14 @@ impl<'a> Coordinator<'a> {
             }
             regions.extend(ready.regions);
             let port = u16::try_from(ready.listen_port)?;
+            let peer = &self.peers[rank];
+            let ip = peer.reader.get_ref().peer_addr()?.ip().to_canonical();
+            nearby.push(ip.is_loopback());
             if port == 0 {
                 continue;
             }
-            let peer = &self.peers[rank];
-            if peer.reader.get_ref().peer_addr()?.ip().is_loopback() {
-                local.push((rank, port));
+            if ip.is_loopback() {
+                local.push((rank, SocketAddr::new(ip, port)));
             } else {
                 listens.push(worker::PeerListen {
                     rank: rank as u32,
@@ -4174,19 +4259,29 @@ impl<'a> Coordinator<'a> {
         // table once also avoids cloning every rank's keys per recipient.
         let payload = worker::RemoteRegion::encode_all(&regions);
         drop(regions);
+        let routes = nearby
+            .into_iter()
+            .enumerate()
+            .map(|(rank, nearby)| {
+                if nearby || local.is_empty() {
+                    return Ok(None);
+                }
+                let source = self.peers[rank].reader.get_ref().local_addr()?;
+                check_route(rank, source, &local)?;
+                Ok(Some(source))
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
         let common = listens.len();
-        for rank in 0..self.ranks() {
+        for (rank, route) in routes.into_iter().enumerate() {
             listens.truncate(common);
-            if local.iter().any(|&(other, _)| other != rank) {
-                let mut address = self.peers[rank].reader.get_ref().local_addr()?;
-                for &(peer, port) in &local {
-                    if peer != rank {
-                        address.set_port(port);
-                        listens.push(worker::PeerListen {
-                            rank: peer as u32,
-                            address: address.to_string(),
-                        });
-                    }
+            for &(peer, listener) in &local {
+                if peer != rank {
+                    let mut address = route.unwrap_or(listener);
+                    address.set_port(listener.port());
+                    listens.push(worker::PeerListen {
+                        rank: peer as u32,
+                        address: address.to_string(),
+                    });
                 }
             }
             let prefix = worker::PeerListen::encode_all(&listens);
@@ -4471,7 +4566,7 @@ mod tests {
     }
 
     fn relay_table(
-        addr: &str,
+        addresses: &[&str],
         offers: &[mmh3_core::worker::SessionReady],
     ) -> Result<Vec<mmh3_core::worker::SessionTable>, Box<dyn std::error::Error>> {
         use super::{Coordinator, Peer};
@@ -4479,13 +4574,25 @@ mod tests {
         use std::io::{BufReader, BufWriter};
         use std::net::{TcpListener, TcpStream};
 
-        let listener = TcpListener::bind(addr)?;
+        assert_eq!(addresses.len(), offers.len());
         let mut ranks = Vec::new();
         let mut sockets = Vec::new();
-        for offer in offers {
+        for (source, (addr, offer)) in addresses.iter().zip(offers).enumerate() {
+            let listener = TcpListener::bind(addr)?;
             let mut rank = TcpStream::connect(listener.local_addr()?)?;
             let (socket, _) = listener.accept()?;
             sockets.push((BufReader::new(socket.try_clone()?), BufWriter::new(socket)));
+            let links: Vec<_> = (0..offers.len())
+                .filter(|peer| *peer != source)
+                .map(|peer| link(peer as u32, (source * 10 + peer) as u8))
+                .collect();
+            send(
+                &mut rank,
+                Kind::SessionLinks,
+                0,
+                &PeerLink::encode_all(&links),
+                &[],
+            )?;
             send(&mut rank, Kind::SessionReady, 0, &offer.encode(), &[])?;
             ranks.push(rank);
         }
@@ -4501,14 +4608,83 @@ mod tests {
             })
             .collect();
         let mut coordinator = Coordinator { peers };
+        coordinator.relay_links()?;
         coordinator.relay_regions()?;
         let mut tables = Vec::new();
-        for stream in &mut ranks {
+        for (rank, stream) in ranks.iter_mut().enumerate() {
+            let (head, body) = receive(stream, 4096)?;
+            assert_eq!(head.kind, Kind::SessionLinks);
+            let expected: Vec<_> = (0..offers.len())
+                .filter(|peer| *peer != rank)
+                .map(|peer| link(peer as u32, (peer * 10 + rank) as u8))
+                .collect();
+            assert_eq!(PeerLink::decode_all(&body)?, expected);
             let (head, body) = receive(stream, 4096)?;
             assert_eq!(head.kind, Kind::SessionReady);
             tables.push(SessionTable::decode(&body)?);
         }
         Ok(tables)
+    }
+
+    #[test]
+    fn relay_preserves_ipv6_literals_with_and_without_ports() {
+        for (input, expected) in [
+            ("::1", "[::1]:7833"),
+            ("[::1]:7777", "[::1]:7777"),
+            ("[::1]", "[::1]:7833"),
+            ("2001:db8::9", "[2001:db8::9]:7833"),
+            ("127.0.0.1", "127.0.0.1:7833"),
+            ("host:9000", "host:9000"),
+        ] {
+            assert_eq!(super::address(input), expected);
+        }
+    }
+
+    #[test]
+    fn relay_checks_only_the_routes_a_remote_rank_dials() {
+        let v4 = "192.0.2.5:987".parse().unwrap();
+        let v6 = "[2001:db8::7]:123".parse().unwrap();
+        let local = [
+            (0, "[::1]:987".parse().unwrap()),
+            (2, "127.0.0.1:123".parse().unwrap()),
+        ];
+        assert!(super::check_route(1, v4, &local).is_ok());
+        assert!(super::check_route(1, v6, &local).is_err());
+        assert!(super::check_route(3, v6, &local).is_ok());
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[test]
+    fn relay_opens_a_listener_in_the_workers_address_family() {
+        use std::net::{TcpListener, TcpStream};
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let worker = TcpListener::bind(address).unwrap();
+            let mut target = worker.local_addr().unwrap();
+            let _leader = TcpStream::connect(target).unwrap();
+            let (session, _) = worker.accept().unwrap();
+            let peer = super::peer_listener(&session).unwrap();
+            target.set_port(peer.local_addr().unwrap().port());
+            let _rank = TcpStream::connect(target).unwrap();
+            peer.accept().unwrap();
+        }
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[test]
+    fn relay_socket_mode_skips_rdma_even_when_a_device_exists() {
+        let auto = super::WorkerTransport {
+            token: "",
+            socket_only: false,
+        };
+        let socket = super::WorkerTransport {
+            socket_only: true,
+            ..auto
+        };
+        assert_eq!(auto.rdma(|| Some(3)), Some(3));
+        assert_eq!(
+            socket.rdma(|| panic!("socket worker probed RDMA")),
+            None::<i32>
+        );
     }
 
     #[test]
@@ -4533,8 +4709,13 @@ mod tests {
             .iter()
             .flat_map(|offer| offer.regions.clone())
             .collect();
-        for host in ["127.0.0.1", "[::1]"] {
-            let tables = relay_table(&format!("{host}:0"), &offers).unwrap();
+        for hosts in [
+            ["127.0.0.1"; 3],
+            ["[::1]"; 3],
+            ["127.0.0.1", "[::1]", "[::1]"],
+        ] {
+            let addresses = hosts.map(|ip| format!("{ip}:0"));
+            let tables = relay_table(&addresses.each_ref().map(String::as_str), &offers).unwrap();
             for (rank, table) in tables.iter().enumerate() {
                 let listens: Vec<_> = offers
                     .iter()
@@ -4542,7 +4723,7 @@ mod tests {
                     .filter(|(peer, offer)| *peer != rank && offer.listen_port != 0)
                     .map(|(peer, offer)| PeerListen {
                         rank: peer as u32,
-                        address: format!("{host}:{}", offer.listen_port),
+                        address: format!("{}:{}", hosts[peer], offer.listen_port),
                     })
                     .collect();
                 assert_eq!(table.regions, regions);
@@ -4567,7 +4748,7 @@ mod tests {
                 }],
             },
         ] {
-            assert!(relay_table("127.0.0.1:0", &[offer]).is_err());
+            assert!(relay_table(&["127.0.0.1:0"], &[offer]).is_err());
         }
     }
 
@@ -4616,7 +4797,11 @@ mod tests {
         let (server, _) = listener.accept().unwrap();
         send(&mut client, Kind::Ping, 8, &[], &[]).unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
-        assert!(super::session(server, std::path::Path::new("."), &[], "", true, &[]).is_err());
+        let transport = super::WorkerTransport {
+            token: "",
+            socket_only: true,
+        };
+        assert!(super::session(server, std::path::Path::new("."), &[], transport, &[]).is_err());
         let (header, reason) = receive(&mut client, super::HELLO_LIMIT).unwrap();
         assert_eq!(header.request, 8);
         assert_eq!(header.kind, Kind::Error);

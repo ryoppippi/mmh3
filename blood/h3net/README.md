@@ -45,7 +45,7 @@ For independent models, accept in the application and call `serve(fd, token, lim
 
 Call `open_session` for each worker in rank order. Call `relay_links` and then `relay_regions` once each with the whole group. TCP workers offer no RDMA addresses. The leader forwards offers between RDMA workers and sends every worker the same region table.
 
-Provide `h3net.Route` to resolve the local address of a connected socket. See [SocketRoute](../h3/src/coordinator.blood). When the leader connects to a worker through loopback, it advertises the leader's address on each other worker's connection. This leaves the listener binding unchanged. For a multi-host session, bind each worker to an interface reachable by its peers. Use `ready` and `send_table` directly if the application supplies its own routing.
+Provide `h3net.Route` to resolve the local address of a connected socket. See [SocketRoute](../h3/src/coordinator.blood). Workers reached over loopback keep each other's original addresses, including IPv6 and distinct IPv4 loopback aliases. A remote worker sees the leader's address on its own connection for each such listener. This leaves the listener binding unchanged. For a multi-host session, bind each worker to an interface reachable by its peers. Use `ready` and `send_table` directly if the application supplies its own routing.
 
 Send all `step_shard` requests before collecting any `velocity` responses. Assemble the returned rows and finish with `close_session` on each idle rank. Session frames use request zero.
 

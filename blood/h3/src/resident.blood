@@ -288,7 +288,7 @@ fn ResidentDevice.sample(mut r: ResidentDevice, o: h3cli.Options, shape: h3layou
 }
 
 fn ResidentDevice.generate(mut r: ResidentDevice, root: str, mut o: h3cli.Options, mut kept: Option<EncodedPrompt>)
-    needs { std.os.Libc, h3server.Status, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+    needs { h3net.Route, h3server.Status, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
     fails { h3cli.Error, h3media.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
     let start = std.perf.now_ns()
     configure(mut r.card,o)?
@@ -333,7 +333,7 @@ fn Resident.report(held: Resident) needs { h3server.Status, h3gpu.Gpu } {
 }
 
 fn Resident.generate(mut held: Resident, root: str, args: [str])
-    needs { std.os.Libc, h3server.Status, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+    needs { h3net.Route, h3server.Status, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
     fails { h3cli.Error, h3media.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
     let o = generation_options(args)?
     validate(o)?
@@ -353,7 +353,7 @@ fn Resident.healthy(held: Resident) -> bool needs { h3gpu.Gpu } {
 }
 
 fn Resident.render(mut held: Resident, root: str, args: [str]) -> Option<str>
-    needs { std.os.Libc, h3server.Status, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
+    needs { h3net.Route, h3server.Status, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
     let problem: Option<str> = try {
         held.generate(root,args)?
         Option<str>.None
@@ -371,7 +371,7 @@ fn Resident.render(mut held: Resident, root: str, args: [str]) -> Option<str>
 }
 
 layer InProcess(root: str): h3server.Generate
-    needs { std.os.Libc, h3server.Status, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
+    needs { h3net.Route, h3server.Status, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
     let state: std.sync.Shared<std.sync.Mutex<Resident>> = std.sync.Shared.new_mutex<Resident>(Resident {})
     defer release_resident(move state)
     fn render(args: [str]) -> Option<str> {
@@ -386,7 +386,7 @@ layer InProcess(root: str): h3server.Generate
 }
 
 fn serve_resident(root: str, args: [str])
-    needs { std.os.Libc, h3codec.Media, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, h3gpu.Reader, std.tasks.Tasks, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+    needs { h3net.Route, h3codec.Media, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, h3gpu.Reader, std.tasks.Tasks, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
     fails { h3server.Error, std.sys.IoError } {
     std.sys.Process.ignore_sigpipe()
     provide { h3server.Status.Live, InProcess(root) } { h3server.run_resident(args)? }

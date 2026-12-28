@@ -130,6 +130,7 @@ priv fn receive_links(mut w: Worker) -> Vec<h3wire.PeerLink> needs { std.sys.Net
 }
 
 priv fn send_links(mut w: Worker, links: Vec<h3wire.PeerLink>) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    check(w.phase == .Broken)?
     send(w.fd, .SessionLinks, 0, h3wire.encode_peer_links(links)?, [], CONTROL_LIMIT)?
     w.phase = .Ready
 }
@@ -185,10 +186,27 @@ priv fn send_table_parts(mut w: Worker, listens: [u8], regions: [u8]) needs { st
     w.phase = .Active
 }
 
+fn canonical(addr: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    let .V6(ip) = addr.ip() else { return addr }
+    let b = ip.octets()
+    if b != [0,0,0,0,0,0,0,0,0,0,255,255,b[12],b[13],b[14],b[15]] { return addr }
+    .V4 { ip: std.sys.Ipv4Addr.from_octets([b[12],b[13],b[14],b[15]]), port: addr.port() }
+}
+
 fn loopback(addr: std.sys.SocketAddr) -> bool {
     match addr.ip() {
         .V4(ip) => ip.octets()[0] == 127
         .V6(ip) => ip.octets() == [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1]
+    }
+}
+
+fn check_route(addresses: [std.sys.SocketAddr], rank: u64, source: std.sys.SocketAddr) fails { Remote } {
+    // Only the lower rank dials. A remote caller needs a matching interface.
+    for peer in rank+1..addresses.len() {
+        let addr = addresses[peer]
+        if addr.port() > 0 && loopback(addr) && source.is_v4() != addr.is_v4() {
+            fail Remote { message: "rank $rank needs a matching address family for local rank $peer" }
+        }
     }
 }
 
@@ -197,6 +215,7 @@ pub service Route {
 }
 
 fn peer_listens(addresses: [std.sys.SocketAddr], rank: u64, local: std.sys.SocketAddr) -> Vec<h3wire.PeerListen> {
+    let nearby = loopback(addresses[rank])
     let result = Vec.new<h3wire.PeerListen>()
     for i in 0..addresses.len() {
         let addr = addresses[i]
@@ -205,7 +224,7 @@ fn peer_listens(addresses: [std.sys.SocketAddr], rank: u64, local: std.sys.Socke
         // the leader uses on its connection to that rank.
         let host = if loopback(addr) {
             if i == rank { continue }
-            local.with_port(addr.port()).text()
+            if nearby { addr.text() } else { local.with_port(addr.port()).text() }
         } else { addr.text() }
         result.push(h3wire.PeerListen { rank: i.to_u32(), address: host })
     }
@@ -213,27 +232,35 @@ fn peer_listens(addresses: [std.sys.SocketAddr], rank: u64, local: std.sys.Socke
 }
 
 pub fn relay_regions(mut workers: [Worker]) needs { std.sys.Net, Route } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(workers.len() > 0 && workers.len() <= 4096)?
     let addresses = Vec.new<std.sys.SocketAddr>()
     let regions = Vec.new<h3wire.RemoteRegion>()
-    let here = 0u64
+    let here = false
     for i in 0..workers.len() {
         let info = ready(mut workers[i])?
         for entry in info.regions {
             check(entry.owner.to_u64() == i)?
             regions.push(entry.clone())
         }
-        let addr = workers[i].address.with_port(info.listen_port.to_u16())
-        if addr.port() > 0 && loopback(addr) { here += 1 }
+        let addr = canonical(workers[i].address.with_port(info.listen_port.to_u16()))
+        if addr.port() > 0 && loopback(addr) { here = true }
         addresses.push(addr)
     }
     // The region bytes are identical for every recipient. Only the listeners
     // can depend on which interface the leader uses to reach a rank.
     let payload = h3wire.encode_remote_regions(regions)?
+    let routes = Vec.new<std.sys.SocketAddr>()
     for i in 0..workers.len() {
         let mine = addresses[i]
-        let own = if mine.port() > 0 && loopback(mine) { 1u64 } else { 0u64 }
-        let local = if here > own { Route.local_address(workers[i].fd)? } else { mine }
-        let prefix = h3wire.encode_peer_listens(peer_listens(addresses,i,local))?
+        let local = if here && !loopback(mine) {
+            let source = canonical(Route.local_address(workers[i].fd)?)
+            check_route(addresses,i,source)?
+            source
+        } else { mine }
+        routes.push(local)
+    }
+    for i in 0..workers.len() {
+        let prefix = h3wire.encode_peer_listens(peer_listens(addresses,i,routes[i]))?
         send_table_parts(mut workers[i],prefix,payload)?
     }
 }
