@@ -1565,13 +1565,13 @@ fn half_attention(
     causal: bool,
 ) -> Result<Array> {
     let out = Array::empty(device, queries * windows, heads * dim)?;
-    let kernel = if dim == 128 && !causal {
-        "mpp_attention_unmasked_128"
+    let kernel = if !causal && (dim == 128 || dim == 64) {
+        format!("mpp_attention_unmasked_{dim}")
     } else {
-        &format!("mpp_attention_{dim}")
+        format!("mpp_attention_{dim}")
     };
     device.run(
-        kernel,
+        &kernel,
         &[q, k, v, &out.buffer],
         &[
             keys as u32,
