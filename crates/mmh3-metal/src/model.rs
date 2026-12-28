@@ -1,6 +1,6 @@
 use crate::{
     AttentionPrecision, Buffer, Device, Error, LinearPrecision, Region, Result,
-    ops::{Array, Finish, Lora, PackedRows, Packing, SwiGlu, convert, dtype_code},
+    ops::{Array, Finish, Lora, PackedRows, Packing, QkvLayout, SwiGlu, convert, dtype_code},
 };
 use mmh3_core::{
     numeric::f32_to_f16,
@@ -785,28 +785,28 @@ impl Weights {
         self.project_prepacked(packed, normed, name, None)
     }
 
-    /// Fused `qkv_proj` + Q/K RMSNorm + RoPE + FP16 packing when `packed` and the layer's weights
-    /// satisfy `mpp_int8_qkv_inside`'s preconditions; returns `Ok(None)` when the caller should
-    /// fall back to separate projection + `attention_inputs`.
+    /// Returns None when the input or weights need a separate projection and attention pass.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn qkv_prepacked(
         &self,
         packed: &PackedRows,
         normed: Option<&Array>,
         name: &str,
-        heads: usize,
+        layout: QkvLayout,
         norms: (&Array, &Array),
         epsilon: f32,
         angles: Option<&Array>,
     ) -> Result<Option<crate::ops::AttentionInputs>> {
+        let Some(inner) = packed.fused_qkv_width(layout) else {
+            return Ok(None);
+        };
         if self.linear_precision != LinearPrecision::Int8
-            || !packed.can_fuse_qkv(heads)
             || matches!(self.adapters.get(name), Some(Adapter::Fp32 { .. }))
         {
             return Ok(None);
         }
         let w = self.weight(&format!("{name}.weight"))?;
-        if w.dtype != DType::I8 || w.shape != [3 * heads * 128, packed.cols()] {
+        if w.dtype != DType::I8 || w.shape != [3 * inner, packed.cols()] {
             return Ok(None);
         }
         let bias = format!("{name}.bias");
@@ -851,7 +851,7 @@ impl Weights {
         packed
             .qkv_attention_inputs(
                 &w.buffer,
-                heads,
+                layout,
                 norms,
                 epsilon,
                 angles,
