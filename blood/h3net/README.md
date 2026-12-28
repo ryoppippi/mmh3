@@ -33,6 +33,8 @@ provide { MyModel } {
 
 For a single resident model, provide `std.tasks.PoolTasks` and call `serve_many(listener, token, limit)?`. Six socket handlers share one dispatcher. Every model callback runs on the calling thread. Each handler waits for its own reply before reading another request. Budget for up to six simultaneous bodies and owned copies of model inputs. Extra clients wait for a free handler. The caller retains the listener. Cancelling the scope or an accept failure stops the server. Individual protocol and socket errors close only the affected connection.
 
+To expire cached state between requests, call `serve_resident(listener, token, limit, idle_ns, unload)?` with `std.sys.Clock`. The callback runs once on the dispatcher thread after the configured quiet period. A zero interval disables expiry. Successful model calls reset the interval. Handshakes, pings and bandwidth probes leave it unchanged. While a shard session is open, expiry is suspended until the owning connection closes the session or disconnects.
+
 Use a model whose selection remains valid across clients. Calls from different connections can interleave between shard steps. Only one connection can own a shard session. A second open fails until the owner closes or disconnects.
 
 For independent models, accept in the application and call `serve(fd, token, limit)?` in each handler with its own model layer. The handler owns and closes the accepted descriptor. Handle per-connection failures at that boundary. `serve_one` accepts and closes one connection itself.

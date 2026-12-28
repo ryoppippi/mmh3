@@ -2,9 +2,40 @@ namespace h3
 
 fn invalid_work(message: str) -> h3net.Remote { h3net.Remote { message: message.clone() } }
 
+struct WorkerPrompt {
+    source: Offer
+    ids: Vec<u32>
+    output: h3net.Output<h3wire.TextStates>
+}
+
+fn worker_text(mut saved: Option<WorkerPrompt>, offers: [Offer], request: h3wire.EncodeText,
+    encode: (str, [u32]) -> Option<Vec<f32>> from { encode })
+    -> h3net.Output<h3wire.TextStates> needs { std.sys.Fs } fails { h3net.Remote } {
+    let offer = offered(offers,request.checkpoint,h3wire.CAPABILITY_ENCODE_TEXT)?
+    let n = request.ids.len()
+    if n == 0 || n > 32768 { fail invalid_work("invalid prompt length") }
+    if saved is .Some(p) {
+        if p.source.path == offer.path && same_version(p.source.version,offer.version) && p.ids == request.ids {
+            return p.output.clone()
+        }
+    }
+    let states = encode(offer.path,request.ids) ?? fail invalid_work("prompt encoding failed")
+    let _ = offered(offers,request.checkpoint,h3wire.CAPABILITY_ENCODE_TEXT)?
+    if states.is_empty() || states.len()%n != 0 { fail invalid_work("invalid prompt states") }
+    let value = h3wire.TextStates { tokens: n, hidden: states.len()/n }
+    let output = h3net.Output { value, payload: wire_floats(states) }
+    // Keep at most one 4096-token Qwen context, even for a model with wider states.
+    if n <= 4096 && output.payload.len() <= 4096 * 5120 * 4 {
+        saved = .Some(WorkerPrompt { source: move offer, ids: request.ids.clone(), output: output.clone() })
+    } else {
+        saved = .None
+    }
+    move output
+}
+
 fn worker_video(d: h3gpu.Device, offers: [Offer], r: h3wire.DecodeVideo, data: [u8], whole: bool) -> h3net.Output<h3wire.Frames>
     needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3net.Remote } {
-    let path = offered(offers,r.checkpoint,h3wire.CAPABILITY_DECODE_VIDEO)?
+    let path = offered(offers,r.checkpoint,h3wire.CAPABILITY_DECODE_VIDEO)?.path
     let frames = r.shape[1].to_u64()
     let h = r.shape[2].to_u64()
     let w = r.shape[3].to_u64()
@@ -42,10 +73,9 @@ fn worker_video(d: h3gpu.Device, offers: [Offer], r: h3wire.DecodeVideo, data: [
     h3net.Output { value, payload }
 }
 
-priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], steps: bool, speed: Option<h3wire.Speed>, process: u64, token: str, address: std.sys.SocketAddr): h3net.Model
+priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], steps: bool, speed: Option<h3wire.Speed>, process: u64, token: str, address: std.sys.SocketAddr,
+    state: std.sync.Shared<std.sync.Mutex<StepState>>): h3net.Model
     needs { std.sys.Net, std.sys.Dns, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader, h3numeric.HostMath } {
-    let state: std.sync.Shared<std.sync.Mutex<StepState>> = std.sync.Shared.new_mutex<StepState>(StepState {})
-    defer release_sessions(move state)
     fn select(device: u32, consistent: bool) -> h3wire.Welcome fails { h3net.Remote } {
         if device != 0 { fail invalid_work("no such device slot") }
         let capabilities = if steps { h3wire.CAPABILITY_DIT_SHARD | h3net.listener_flags(address) } else { 0u32 }
@@ -65,15 +95,13 @@ priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], steps: bo
     }
     fn prepare(checkpoint: h3wire.Checkpoint) {}
     fn encode_text(request: h3wire.EncodeText) -> h3net.Output<h3wire.TextStates> fails { h3net.Remote } {
-        let path = offered(offers,request.checkpoint,h3wire.CAPABILITY_ENCODE_TEXT)?
-        let n = request.ids.len()
-        if n == 0 || n > 32768 { fail invalid_work("invalid prompt length") }
-        let states = encode_ids(card,path,request.ids,true) ?? fail invalid_work("prompt encoding failed")
-        let value = h3wire.TextStates { tokens: n, hidden: states.len()/n }
-        h3net.Output { value, payload: wire_floats(states) }
+        let reply: Result<h3net.Output<h3wire.TextStates>, h3net.Remote> = std.sync.Shared.with_mutex(state, { mut held =>
+            try worker_text(mut held.prompt,offers,request,{ path, ids => try encode_ids(card,path,ids,true) })
+        })
+        reply?
     }
     fn decode_audio(request: h3wire.DecodeAudio, latent: [u8]) -> h3net.Output<h3wire.Samples> fails { h3net.Remote } {
-        let path = offered(offers,request.checkpoint,h3wire.CAPABILITY_DECODE_AUDIO)?
+        let path = offered(offers,request.checkpoint,h3wire.CAPABILITY_DECODE_AUDIO)?.path
         let n = request.shape[2].to_u64()
         if request.shape[0] != 32 || request.shape[1] != 2 || n == 0 || n > h3net.BODY_LIMIT/6400 {
             fail invalid_work("invalid audio latent shape")

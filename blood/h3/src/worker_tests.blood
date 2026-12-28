@@ -1,0 +1,66 @@
+namespace h3
+
+priv fn text_offer(path: str) -> Offer needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = model_file("text", path)?
+    let checkpoint = h3wire.Checkpoint { role: "text", digest: 77 }
+    Offer { checkpoint, path: path.clone(), version: file.version, unit: h3wire.CAPABILITY_ENCODE_TEXT }
+}
+
+test "a worker only reuses a verified text encoding for the same ordered tokens" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("encoder")?
+        put(path, "one")?
+        let offer = text_offer(path)?
+        let req = h3wire.EncodeText { checkpoint: offer.checkpoint.clone(), ids: [3, 2, 7] }
+        let saved: Option<WorkerPrompt> = .None
+        let first = worker_text(mut saved, [offer.clone()], req, { _, _ => .Some([1.0, 2.0, 3.0]) })?
+        assert first.value.tokens == 3 && first.value.hidden == 1
+        assert first.payload == wire_floats([1.0, 2.0, 3.0])
+        let again = worker_text(mut saved, [offer.clone()], req, { _, _ => .None })?
+        assert again.payload == first.payload
+        let wrong = req.clone()
+        wrong.ids = [7, 2, 3]
+        assert (try worker_text(mut saved, [offer.clone()], wrong, { _, _ => .None })).is_err()
+        wrong = req.clone()
+        wrong.checkpoint.digest = 78
+        assert (try worker_text(mut saved, [offer.clone()], wrong, { _, _ => .Some([1.0, 2.0, 3.0]) })).is_err()
+        wrong = req.clone()
+        wrong.checkpoint.role = "decoder"
+        assert (try worker_text(mut saved, [offer.clone()], wrong, { _, _ => .Some([1.0, 2.0, 3.0]) })).is_err()
+        let hit = worker_text(mut saved, [offer.clone()], req, { _, _ => .None })?
+        assert hit.payload == first.payload
+        put(path, "two")?
+        assert (try worker_text(mut saved, [offer], req, { _, _ => .None })).is_err()
+        let newer = text_offer(path)?
+        assert (try worker_text(mut saved, [newer.clone()], req, { _, _ => .None })).is_err()
+        let miss = try worker_text(mut saved, [newer], req, { name, _ =>
+            put(name, "changed") ?? return .None
+            .Some([4.0, 5.0, 6.0])
+        })
+        assert miss.is_err()
+    }
+}
+
+test "a worker caches one bounded successful result and serves longer requests once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("encoder")?
+        put(path, "test")?
+        let offers = [text_offer(path)?]
+        let request = h3wire.EncodeText { checkpoint: offers[0].checkpoint.clone(), ids: [1] }
+        let saved: Option<WorkerPrompt> = .None
+        let _ = worker_text(mut saved, offers, request, { _, _ => .Some([1.0]) })?
+        let other = request.clone()
+        other.ids = [1, 1]
+        assert (try worker_text(mut saved, offers, other, { _, _ => .Some([2.0]) })).is_err()
+        let _ = worker_text(mut saved, offers, other, { _, _ => .Some([2.0, 3.0]) })?
+        assert (try worker_text(mut saved, offers, request, { _, _ => .None })).is_err()
+        assert saved.is_some()
+        other.ids = Vec.filled<u32>(4097, 1)
+        let result = worker_text(mut saved, offers, other, { _, ids => .Some(Vec.filled<f32>(ids.len(), 1.0)) })?
+        assert result.value.tokens == 4097 && saved.is_none()
+    }
+}

@@ -64,7 +64,7 @@ fn worker_cli(root: str, args: [str])
     let listen = m.get("--listen") ?? "127.0.0.1:7833"
     let address = endpoint(listen)?
     let budget = std.num.parse_f32(m.get("--vram-budget") ?? "0") ?? fail h3graph.Problem { message: "invalid memory budget" }
-    let _ = std.num.parse_u64(m.get("--idle-unload") ?? "0") ?? fail h3graph.Problem { message: "invalid idle interval" }
+    let idle = h3server.idle_seconds(m.get("--idle-unload") ?? "0") ?? fail h3graph.Problem { message: "invalid idle interval" }
     let pid = std.sys.Random.bytes(8) ?? fail h3graph.Problem { message: "unable to identify worker" }
     let process = std.bytes.load_u64_le(pid,0)
     let card = device(root)?
@@ -79,8 +79,12 @@ fn worker_cli(root: str, args: [str])
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Stdio.eprintln("worker listening on ${address.ip().text()}:${std.sys.Net.local_port(listener)?}")
     let offers = catalogue(models,card.fast)?
-    provide { Inference(card,models,offers,steps,speed,process,token,address) } {
-        h3net.serve_many(listener,token,h3net.BODY_LIMIT)?
+    let state: std.sync.Shared<std.sync.Mutex<StepState>> = std.sync.Shared.new_mutex<StepState>(StepState {})
+    defer release_sessions(move state)
+    provide { Inference(card,models,offers,steps,speed,process,token,address,state) } {
+        h3net.serve_resident(listener,token,h3net.BODY_LIMIT,h3server.idle_timeout_ns(idle) ?? 0,{ =>
+            std.sync.Shared.with_mutex(state, { mut held => held.prompt = .None })
+        })?
     }
 }
 

@@ -14,7 +14,10 @@ linear struct ActiveStep {
     steps: u32
 }
 
-linear struct StepState { session: Option<ActiveStep> = .None }
+linear struct StepState {
+    session: Option<ActiveStep> = .None
+    prompt: Option<WorkerPrompt> = .None
+}
 
 fn dispose_session(move session: Option<ActiveStep>) needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Net } {
     if move session is .Some(s) {
@@ -26,7 +29,7 @@ fn dispose_session(move session: Option<ActiveStep>) needs { h3gpu.Gpu, h3gpu.Di
 
 fn release_sessions(move state: std.sync.Shared<std.sync.Mutex<StepState>>) needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Net } {
     std.sync.Shared.release_mutex_with(move state, { move s =>
-        let StepState { session } = move s
+        let StepState { session, .. } = move s
         dispose_session(move session)
     })
 }

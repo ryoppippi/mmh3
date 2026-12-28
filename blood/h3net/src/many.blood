@@ -145,29 +145,64 @@ fn handlers(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel
     }
 }
 
+fn serve_calls(queue: std.sync.Channel<Call>, cancel: std.tasks.CancelToken, idle_ns: u64,
+    now: () -> u64 from { now }, unload: () -> () from { unload }) needs { Model, std.tasks.Tasks } {
+    let owner = 0u64
+    let last: Option<u64> = .None
+    while !cancel.is_cancelled() {
+        let call = if owner == 0 && last.is_some() {
+            let elapsed = now() - (last ?? 0)
+            if elapsed >= idle_ns {
+                unload()
+                last = .None
+                continue
+            }
+            match move queue.recv_timeout(idle_ns - elapsed) {
+                .Ok(next) => move next,
+                .Err(.Timeout) => continue,
+                .Err(.Closed) => break
+            }
+        } else {
+            queue.recv() ?? break
+        }
+        if cancel.is_cancelled() {
+            abandon(move call)
+            break
+        }
+        let Call { slot, op, reply } = move call
+        defer std.sync.Sink.release(move reply)
+        let result = try { execute(slot, op, mut owner)? } catch { Remote { message } => Answer.Error(Remote { message }) }
+        if idle_ns > 0 && !(result is .Welcome(_)) && !(result is .Error(_)) {
+            last = .Some(now())
+        }
+        let _ = reply.send(move result)
+    }
+    std.sync.Channel.close(queue)
+    // A deferred shard close waits even under cancellation. Release its reply before joining.
+    while queue.try_recv() is .Ok(call) { abandon(move call) }
+    if owner != 0 { Model.close() }
+}
+
 pub fn serve_many(listener: std.os.Fd, token: str, limit: u64) needs { std.sys.Net, std.tasks.Tasks, Model } fails { std.sys.IoError, std.Malformed } {
+    serve_queued(listener, token, limit, 0, { => 0u64 }, { => () })?
+}
+
+/// Unloads on the dispatch thread once per idle period. Zero disables expiry.
+pub fn serve_resident(listener: std.os.Fd, token: str, limit: u64, idle_ns: u64, unload: () -> () from { unload })
+    needs { std.sys.Net, std.tasks.Tasks, Model, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    serve_queued(listener, token, limit, idle_ns, { => std.sys.Clock.now() }, unload)?
+}
+
+fn serve_queued(listener: std.os.Fd, token: str, limit: u64, idle_ns: u64,
+    now: () -> u64 from { now }, unload: () -> () from { unload })
+    needs { std.sys.Net, std.tasks.Tasks, Model } fails { std.sys.IoError, std.Malformed } {
     check(limit > 0 && limit <= BODY_LIMIT)?
     let queue = std.sync.Channel.new<Call>(6)
     defer std.sync.Channel.close_drain(move queue) { move call => abandon(move call) }
     scope {
         let sockets = fork { handlers(listener, token, limit, queue)? }
         let cancel = std.tasks.scope_token()
-        let owner = 0u64
-        while !cancel.is_cancelled() {
-            let call = queue.recv() ?? break
-            if cancel.is_cancelled() {
-                abandon(move call)
-                break
-            }
-            let Call { slot, op, reply } = move call
-            defer std.sync.Sink.release(move reply)
-            let result = try { execute(slot, op, mut owner)? } catch { Remote { message } => Answer.Error(Remote { message }) }
-            let _ = reply.send(move result)
-        }
-        std.sync.Channel.close(queue)
-        // A deferred shard close waits even under cancellation. Release its reply before joining.
-        while queue.try_recv() is .Ok(call) { abandon(move call) }
-        if owner != 0 { Model.close() }
+        serve_calls(queue, cancel, idle_ns, now, unload)
         std.tasks.Task.join(move sockets)?
     }
 }

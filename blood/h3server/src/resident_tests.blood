@@ -11,9 +11,9 @@ test "idle timeout follows the Rust number syntax" {
         }
         assert (try config(["--idle-unload"])).is_err()
     }
-    assert limit(0).is_none()
-    assert limit(std.u64.MAX).is_none()
-    assert limit(2) == .Some(2000000000)
+    assert idle_timeout_ns(0).is_none()
+    assert idle_timeout_ns(std.u64.MAX).is_none()
+    assert idle_timeout_ns(2) == .Some(2000000000)
 }
 
 fn pause(seconds: i64) needs { std.tasks.Tasks } {

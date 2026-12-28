@@ -44,7 +44,7 @@ fn wait(ready: std.sync.Channel<bool>, limit: Option<u64>) -> Wake {
     if (try ready.recv()).is_ok() { .Ready } else { .Closed }
 }
 
-fn limit(idle: u64) -> Option<u64> {
+pub fn idle_timeout_ns(idle: u64) -> Option<u64> {
     if idle == 0 || idle > std.u64.MAX / 1000000000 { .None } else { .Some(idle * 1000000000) }
 }
 
@@ -91,7 +91,7 @@ fn worker(token: std.tasks.CancelToken, queue: Queue, idle: u64, resident: bool)
             let elapsed = (std.sys.Clock.now() - start).to_f64() / 1000000000.0
             queue.board.with { mut b => finish(mut b.jobs, w.id, elapsed, error) }
         }
-        match wait(queue.ready, if held { limit(idle) } else { .None }) {
+        match wait(queue.ready, if held { idle_timeout_ns(idle) } else { .None }) {
             .Ready => (),
             .Idle => {
                 unload(queue)

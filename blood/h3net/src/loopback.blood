@@ -378,6 +378,56 @@ test "TCP multiplexes idle clients and closes only the owning session" {
     }
 }
 
+priv fn advance(seconds: i64) needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.Duration { ns: seconds * 1000000000 }) ?? return
+}
+
+priv fn timed_requests() needs { Model, std.tasks.Tasks } fails { Remote } {
+    let prompt = h3wire.EncodeText { checkpoint: fixture_checkpoint(), ids: [42] }
+    advance(100)
+    let _ = Model.encode_text(prompt)?
+    advance(40)
+    let _ = Model.select(0, true)?
+    advance(30)
+    let _ = Model.encode_text(prompt)?
+    advance(5)
+    let _ = Model.open(fixture_session(), [0, 0, 128, 63, 1])?
+    advance(120)
+    Model.close()
+    advance(40)
+    let _ = Model.encode_text(prompt)?
+    advance(200)
+}
+
+test "idle expiry ignores probes and waits for shard ownership to end" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        for timeout in [0u64, 60] {
+            let calls = std.sync.Channel.new<Call>(6)
+            defer std.sync.Channel.close_drain(move calls) { move call => abandon(move call) }
+            let closes = std.sync.Channel.new<bool>(2)
+            defer std.sync.Channel.release(move closes)
+            let events = Vec.new<u64>()
+            scope {
+                let cancel = std.tasks.scope_token()
+                let client = fork {
+                    defer std.sync.Channel.close(calls)
+                    provide { Proxy(calls, 1) } { (try timed_requests()).is_ok() }
+                }
+                let start = std.sys.Clock.now()
+                provide { Fixture(closes) } {
+                    serve_calls(calls, cancel, timeout * 1000000000, { => std.sys.Clock.now() }, { =>
+                        events.push((std.sys.Clock.now() - start) / 1000000000)
+                    })
+                }
+                assert std.tasks.Task.join_ok(move client)
+            }
+            assert closes.try_recv().is_ok() && closes.try_recv().is_err()
+            if timeout == 0 { assert events.is_empty() }
+            else { assert events == [160u64, 395] }
+        }
+    }
+}
+
 priv fn test_link(peer: u32, mark: u8) -> h3wire.PeerLink {
     h3wire.PeerLink { peer, addresses: [[mark;26],[mark+1;26]] }
 }
