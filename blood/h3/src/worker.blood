@@ -55,8 +55,7 @@ priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], steps: bo
             checkpoints.push(model.checkpoint.clone())
         }
         let cuda = h3gpu.Gpu.backend() == 2
-        let memory: [u64;2] = [0,0]
-        let _ = h3gpu.Gpu.memory(mut memory)
+        let memory = h3gpu.memory_info() ?? fail invalid_work("cannot query GPU memory")
         h3wire.Welcome {
             backend: if cuda { h3wire.BACKEND_CUDA } else { h3wire.BACKEND_METAL },
             device: if cuda { "Blood CUDA" } else { "Blood Metal" },

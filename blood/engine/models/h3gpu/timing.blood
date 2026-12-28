@@ -1,8 +1,7 @@
 namespace h3gpu
 
-pub fn Device.available(d: Device) -> u64 needs { Gpu } {
-    let data: [u64; 2] = [0,0]
-    if Gpu.memory(mut data) != 0 { return 0 }
+pub fn Device.available(d: Device) -> u64 needs { Gpu } fails { h3graph.Problem } {
+    let data = memory_info()?
     h3graph.working_set(data[0], data[1], 0, d.budget)
 }
 
@@ -11,7 +10,7 @@ pub fn Device.available(d: Device) -> u64 needs { Gpu } {
 pub fn Device.median_ns(d: Device, g: h3graph.Graph, trials: u64, workspace: u64) -> u64 needs { Gpu } fails { h3graph.Problem } {
     if trials < 2 || trials > 1000 { fail h3graph.Problem { message: "expected 2 to 1000 trials" } }
     let _ = g.schedule([])?
-    let available = d.available()
+    let available = d.available()?
     if !trial_fits(g, available, workspace) {
         fail h3graph.Problem { message: "timing buffers exceed the device working set" }
     }
@@ -60,4 +59,10 @@ test "a timed graph holds every binding plus temporary kernel storage" {
     assert !trial_fits(g, 256, 1)
     assert trial_fits(g, 300, 44)
     assert !trial_fits(g, 300, std.u64.MAX)
+}
+
+test "a failed memory query differs from a full device" {
+    assert (try checked_memory(-1, [0,0])).is_err()
+    let data = checked_memory(0, [1073741824,1073741824])?
+    assert h3graph.working_set(data[0], data[1], 0, 0) == 0
 }

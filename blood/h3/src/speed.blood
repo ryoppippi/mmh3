@@ -76,13 +76,14 @@ fn measure_attention(d: h3gpu.Device) -> f32 needs { h3gpu.Gpu } fails { h3graph
 }
 
 fn worker_speed(d: h3gpu.Device) -> Option<h3wire.Speed> needs { std.sys.Env, std.sys.Fs, h3gpu.Gpu } fails { h3graph.Problem } {
+    let available = d.available()?
     // Both hosts dispatch the same Metal kernels. Sharing a measurement also keeps
     // the split stable when two processes take turns on one GPU.
     if h3gpu.Gpu.backend() != 2 {
         if stored_speed() is .Some(s) { return .Some(s) }
     }
     // Two 256 MiB buffers must fit at the same time for the copy measurement.
-    if d.available() < 536870912 { return .None }
+    if available < 536870912 { return .None }
     let gemm = measure_product(d)?
     let copy = measure_copy(d)?
     let attention = measure_attention(d)?
