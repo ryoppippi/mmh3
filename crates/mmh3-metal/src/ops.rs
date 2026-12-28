@@ -47,6 +47,19 @@ fn size(rows: usize, cols: usize) -> Result<usize> {
         .ok_or_else(|| Error::new("Metal allocation size overflow".into()))
 }
 
+// TensorOps uses signed offsets. Bound the INT32 accumulation too: activations
+// are in [-127, 127] and the weights can include -128.
+fn product_fits(rows: usize, outputs: usize, cols: usize, precision: LinearPrecision) -> bool {
+    let fits = |a: usize, b: usize| {
+        a.checked_mul(b)
+            .is_some_and(|n| n > 0 && n <= i32::MAX as usize)
+    };
+    fits(rows, cols)
+        && fits(outputs, cols)
+        && fits(rows, outputs)
+        && (precision != LinearPrecision::Int8 || cols <= i32::MAX as usize / (127 * 128))
+}
+
 /// Queries one threadgroup of `flash_attention` answers.
 const TENSOR_ATTENTION_QUERIES: usize = 64;
 
@@ -90,10 +103,11 @@ impl Finish<'_> {
                 .addend
                 .as_ref()
                 .is_some_and(|a| a.shape() != [rows, outputs])
-            || self
-                .lora
-                .as_ref()
-                .is_some_and(|l| l.mid.rows != rows || l.up.0.bytes != outputs * l.mid.cols * 2)
+            || self.lora.as_ref().is_some_and(|l| {
+                l.mid.rows != rows
+                    || !product_fits(rows, outputs, l.mid.cols, LinearPrecision::Fp16)
+                    || l.up.0.bytes != outputs * l.mid.cols * 2
+            })
             || (self.swiglu
                 && (self.addend.is_some()
                     || self.lora.is_some()
@@ -396,16 +410,9 @@ impl Array {
         }
 
         size(outputs, cols)?;
-        // TensorOps uses signed extents/indices. Bound the INT32 worst-case sum too:
-        // quantized input is [-127,127], checkpoint weights can contain -128.
         if precision == LinearPrecision::Fp32
             || self.len() > i32::MAX as usize
-            || outputs * cols > i32::MAX as usize
-            || self
-                .rows
-                .checked_mul(outputs)
-                .is_none_or(|n| n > i32::MAX as usize)
-            || (precision == LinearPrecision::Int8 && cols > i32::MAX as usize / (127 * 128))
+            || !product_fits(self.rows, outputs, cols, precision)
         {
             let input = match packing {
                 Packing::Plain => self.clone(),
@@ -520,6 +527,9 @@ impl Array {
         precision: LinearPrecision,
         finish: Finish,
     ) -> Result<Self> {
+        if !product_fits(rows, outputs, cols, precision) {
+            return Err(Error::new("packed product too large".into()));
+        }
         finish.check(rows, outputs)?;
         if finish.swiglu && precision != LinearPrecision::Int8 {
             return Err(Error::new("SwiGLU is the INT8 product's own".into()));
@@ -584,17 +594,26 @@ impl Array {
             None if finish.swiglu => Self::empty(device, rows, outputs / 2)?,
             None => Self::empty(device, rows, outputs)?,
         };
-        device.run(
-            if precision != LinearPrecision::Int8 {
-                "mpp_fp16"
-            } else if rows >= INT8_GROUP.0
-                && outputs >= INT8_GROUP.1
-                && cols.is_multiple_of(INT8_PRODUCT_DEPTH)
-            {
-                "mpp_int8_inside"
+        let (kernel, groups) = if precision != LinearPrecision::Int8 {
+            (
+                "mpp_fp16",
+                rows.div_ceil(PRODUCT_TILE.0) * outputs.div_ceil(PRODUCT_TILE.1),
+            )
+        } else {
+            let whole = outputs >= INT8_GROUP.1 && cols.is_multiple_of(INT8_PRODUCT_DEPTH);
+            // Once a full height fits, the inside kernel can use unchecked loads on both sides.
+            if whole && rows < INT8_GROUP.0 {
+                ("mpp_int8_short", outputs.div_ceil(INT8_SHORT_COLUMNS))
             } else {
-                "mpp_int8"
-            },
+                let name = if whole { "mpp_int8_inside" } else { "mpp_int8" };
+                (
+                    name,
+                    rows.div_ceil(INT8_PRODUCT_TILE) * outputs.div_ceil(INT8_PRODUCT_TILE),
+                )
+            }
+        };
+        device.run(
+            kernel,
             &[
                 packed,
                 weight,
@@ -617,11 +636,7 @@ impl Array {
                     product_band(rows, outputs, cols)
                 },
             ],
-            if precision == LinearPrecision::Int8 {
-                rows.div_ceil(INT8_PRODUCT_TILE) * outputs.div_ceil(INT8_PRODUCT_TILE)
-            } else {
-                rows.div_ceil(PRODUCT_TILE.0) * outputs.div_ceil(PRODUCT_TILE.1)
-            },
+            groups,
             true,
         )?;
         Ok(out)
@@ -635,11 +650,7 @@ impl Array {
         {
             return Err(Error::new("FP16 weight shape or device mismatch".into()));
         }
-        // TensorOps uses signed extents and indices.
-        if [self.len(), outputs * self.cols, self.rows * outputs]
-            .iter()
-            .any(|&n| n > i32::MAX as usize)
-        {
+        if !product_fits(self.rows, outputs, self.cols, LinearPrecision::Fp16) {
             return Err(Error::new("FP16 weight product too large".into()));
         }
 
@@ -1377,6 +1388,8 @@ const INT8_PRODUCT_TILE: usize = 128;
 /// least one group's outputs and whole depths runs `mpp_int8_inside`, which needs no checked loads.
 const INT8_GROUP: (usize, usize) = (64, 32);
 const INT8_PRODUCT_DEPTH: usize = 256;
+/// A short product uses all eight SIMD groups for columns.
+const INT8_SHORT_COLUMNS: usize = 8 * INT8_GROUP.1;
 /// The row tiles the threadgroups of the INT8 product go down before taking the next column tile.
 /// Bands of 4 were the fastest for every product of a MiniMax H3 block.
 const INT8_PRODUCT_BAND: u32 = 4;
@@ -1426,15 +1439,7 @@ impl PackedRows {
 
     /// The product of these rows with a ConvRot layer's INT8 `weight` of `outputs` rows.
     pub(crate) fn product(&self, weight: &Buffer, outputs: usize, finish: Finish) -> Result<Array> {
-        if outputs.checked_mul(self.cols) != Some(weight.0.bytes)
-            || [
-                self.rows * self.cols,
-                outputs * self.cols,
-                self.rows * outputs,
-            ]
-            .iter()
-            .any(|&n| n > i32::MAX as usize)
-        {
+        if outputs.checked_mul(self.cols) != Some(weight.0.bytes) {
             return Err(Error::new("packed matrix shape mismatch".into()));
         }
         Array::product_of_packed(
@@ -1461,13 +1466,7 @@ impl PackedRows {
         if self.precision != LinearPrecision::Fp16
             || outputs.checked_mul(self.cols * 2) != Some(weight.0.bytes)
             || bias.is_some_and(|bias| bias.shape() != [1, outputs])
-            || [
-                self.rows * self.cols,
-                outputs * self.cols,
-                self.rows * outputs,
-            ]
-            .iter()
-            .any(|&n| n > i32::MAX as usize)
+            || !product_fits(self.rows, outputs, self.cols, self.precision)
         {
             return Err(Error::new("FP16 product shape mismatch".into()));
         }
@@ -2507,6 +2506,20 @@ mod tests {
         eprintln!("quantization costs {worst:.6} of {largest:.6}");
     }
 
+    #[test]
+    fn packed_products_fit_signed_offsets_and_their_accumulators() {
+        let fits = |m, n, k| product_fits(m, n, k, LinearPrecision::Int8);
+        assert!(fits(63, 32_767, 65_536));
+        assert!(!fits(63, 32_768, 65_536));
+        assert!(!fits(32_768, 63, 65_536));
+        assert!(!fits(32_768, 65_536, 256));
+        assert!(!fits(usize::MAX, 2, 2));
+        let max_depth = i32::MAX as usize / (127 * 128);
+        assert!(fits(1, 32, max_depth));
+        assert!(!fits(1, 32, max_depth + 1));
+        assert!(product_fits(1, 32, max_depth + 1, LinearPrecision::Fp16));
+    }
+
     /// The exchange carries a block's input already rotated and quantized, so a rank projecting a
     /// peer's rows works from INT8 values it did not produce. Every road has to agree about what
     /// those values mean, or two ranks would see two different sequences.
@@ -2604,11 +2617,20 @@ mod tests {
             return;
         }
 
-        for (rows, outputs, cols) in [(3, 5, 37), (65, 73, 257), (3, 7, 5376)] {
+        for (rows, outputs, cols) in [
+            (3, 5, 37),
+            (65, 73, 257),
+            (3, 7, 5376),
+            (1, 32, 256),
+            (19, 259, 512),
+            (63, 257, 256),
+            (64, 257, 256),
+            (65, 257, 256),
+        ] {
             let input: Vec<f32> = (0..rows * cols)
                 .map(|i| {
                     let r = i / cols;
-                    if r == 0 {
+                    if r == 0 && rows > 1 {
                         0.0
                     } else {
                         let range = if r == 1 { 1e8 } else { 1e-8 };
@@ -2699,13 +2721,20 @@ mod tests {
         if !device.supports_tensor_ops() {
             return;
         }
-        let (rows, outputs, cols, rank) = (150usize, 200usize, 272usize, 20usize);
+        for (rows, outputs, cols, rank) in
+            [(150, 200, 272, 20), (31, 267, 256, 20), (64, 259, 256, 16)]
+        {
+            check_finish(&device, rows, outputs, cols, rank);
+        }
+    }
+
+    fn check_finish(device: &Device, rows: usize, outputs: usize, cols: usize, rank: usize) {
         let fill = |n: usize, seed: usize| -> Vec<f32> {
             (0..n)
                 .map(|i| ((i * seed + 7) % 89) as f32 / 44.0 - 1.0)
                 .collect()
         };
-        let x = Array::from_f32(&device, rows, cols, &fill(rows * cols, 31)).unwrap();
+        let x = Array::from_f32(device, rows, cols, &fill(rows * cols, 31)).unwrap();
         let bytes: Vec<u8> = (0..outputs * cols).map(|i| (i * 37 % 251) as u8).collect();
         let weight = device.alloc(bytes.len(), Some(&bytes)).unwrap();
         let plain = x
@@ -2721,7 +2750,7 @@ mod tests {
             fill(outputs * rank, 23),
         );
         let upload =
-            |values: &[f32], r: usize, c: usize| Array::from_f32(&device, r, c, values).unwrap();
+            |values: &[f32], r: usize, c: usize| Array::from_f32(device, r, c, values).unwrap();
         let up_bytes: Vec<u8> = up
             .iter()
             .flat_map(|&v| f32_to_f16(v).to_le_bytes())
