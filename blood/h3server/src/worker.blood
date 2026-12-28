@@ -9,7 +9,17 @@ pub service Generate {
     fn unload()
 }
 
-struct Board { jobs: Vec<Job>, held: bool = false }
+struct Board {
+    jobs: Vec<Job>
+    held: bool = false
+    last_id: u64 = 0
+    streams: u64 = 0
+}
+
+fn Board.next_id(mut b: Board, time: i64) -> str {
+    b.last_id = std.num.max(std.num.max(0i64,time).to_u64(),b.last_id + 1)
+    "${b.last_id}"
+}
 
 @derive(Copy)
 struct Queue { board: view std.sync.Mutex<Board>, ready: view std.sync.Channel<bool> }

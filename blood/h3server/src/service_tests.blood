@@ -37,7 +37,8 @@ fn Cache.render(mut cache: Cache, args: [str]) -> str needs { std.sys.Fs } fails
     }
     if prompt == "refuse" { fail bad("the \"scene\" was refused") }
     if prompt == "empty" { return prompt }
-    std.sys.Fs.write(out, std.bytes.of_str("$prompt from model $serial"))?
+    let prefix = if prompt == "last" { std.text.repeat("frame",27000) } else { "" }
+    std.sys.Fs.write(out, std.bytes.of_str("$prefix$prompt from model $serial"))?
     prompt
 }
 
@@ -139,8 +140,13 @@ fn exercise(port: u16, events: std.sync.Channel<str>, gate: std.sync.Channel<boo
     assert ask(port, "GET", "/v1/generations/$dropped")?.starts_with("HTTP/1.1 404 ")
     assert settle(port, refused)?.contains("\"error\":\"the \\\"scene\\\" was refused\"")
     assert settle(port, empty)?.contains("\"error\":\"missing output\"")
+    let head = ask(port,"HEAD","/v1/generations/$first/image")?
+    assert head.contains("\r\nContent-Length: 18\r\n") && head.ends_with("\r\n\r\n")
     assert ask(port, "GET", "/v1/generations/$first/image")?.ends_with("\r\n\r\nfirst from model 1")
-    assert ask(port, "GET", "/v1/generations/$last/image")?.ends_with("\r\n\r\nlast from model 1")
+    let media = ask(port, "GET", "/v1/generations/$last/image")?
+    let frames = std.text.repeat("frame",27000)
+    assert media.contains("\r\nContent-Length: 135017\r\n")
+    assert media.ends_with("\r\n\r\n${frames}last from model 1")
     let video = ask(port, "GET", "/v1/generations/$first/video")?
     assert video.starts_with("HTTP/1.1 404 ") && video.ends_with("{\"error\":\"that generation writes a picture\"}")
     assert ask(port, "GET", "/v1/generations/$refused/image")?.ends_with("{\"error\":\"that generation failed\"}")
@@ -161,13 +167,24 @@ fn interrupt(port: u16, events: std.sync.Channel<str>) needs { std.sys.Net } fai
     let _ = generate(port, "running")?
     expect(events, "render")?
     let id = generate(port, "waiting")?
+    let one = subscribe(port,id)?
+    defer std.sys.Net.close_quiet(move one)
+    let two = subscribe(port,id)?
+    defer std.sys.Net.close_quiet(move two)
+    assert ask(port,"GET","/v1/generations/$id/events")?.starts_with("HTTP/1.1 503 ")
+    assert ask(port,"GET","/v1/status")?.starts_with("HTTP/1.1 200 ")
+    assert ask(port,"HEAD","/v1/generations/$id/events")?.starts_with("HTTP/1.1 200 ")
+}
+
+fn subscribe(port: u16, id: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Error } {
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
-    defer std.sys.Net.close_quiet(move fd)
+    errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.send(fd, "GET /v1/generations/$id/events HTTP/1.1\r\nHost: localhost:$port\r\nAuthorization: Bearer secret\r\n\r\n")?
     let answer = std.bytes.Bytes.new()
     while !answer.to_str()?.contains("\"state\":\"queued\"") {
         if std.sys.Net.recv_upto(fd, mut answer, 65536)? == 0 { fail bad("the stream closed") }
     }
+    move fd
 }
 
 fn routes(port: u16) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {

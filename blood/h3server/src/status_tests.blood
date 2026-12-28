@@ -35,3 +35,13 @@ test "generation code can report without a server" {
         assert report.progress.is_none() && report.models.is_none() && report.memory.is_none()
     }
 }
+
+test "requests keep unique directories across repeated or reversed clock ticks" {
+    let board = Board { jobs: [] }
+    assert board.next_id(300) == "300"
+    assert board.next_id(300) == "301"
+    assert board.next_id(220) == "302"
+    assert board.next_id(400) == "400"
+    let latest = board.next_id(std.i64.MAX)
+    assert latest != board.next_id(std.i64.MAX)
+}
