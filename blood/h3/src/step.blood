@@ -104,8 +104,8 @@ pub fn step(mut g: h3graph.Graph, model: Model, layout: h3layout.PackedLayout, c
     }
     let parts = Vec.new<h3graph.Buffer>()
     if cfg.windows == 0 || cfg.windows > 4294967295 / layout.len() ||
-        (cfg.windows > 1 && (layout.has_conditions() || cfg.sparse.is_some())) {
-        fail h3graph.Problem { message: "expected independent dense windows" }
+        (cfg.windows > 1 && (layout.has_conditions() || cfg.sparse is .Some(.Veda { .. }))) {
+        fail h3graph.Problem { message: "expected independent attention windows" }
     }
     for window in 0..cfg.windows {
         for i in 0..layout.segments.len() {
@@ -147,13 +147,13 @@ pub fn step(mut g: h3graph.Graph, model: Model, layout: h3layout.PackedLayout, c
         match method {
             .Sol { tau } => {
                 let sinks = h3layout.SparseSinks.for_layout(layout)
-                mode.sparse = .Some(h3attn.sol(mut g, layout.len(), model.heads, tau, sinks.key_blocks, sinks.query_blocks)?)
+                mode.sparse = .Some(h3attn.sol_windows(mut g, layout.len(), model.heads, tau, sinks.key_blocks, sinks.query_blocks, cfg.windows)?)
             }
             .Vsa { sparsity } => {
                 if cfg.dwd { fail h3graph.Problem { message: "DWD requires canvas order" } }
                 let p = h3layout.VsaPlan.for_layout(layout)
                 mode.vsa = true
-                mode.sparse = .Some(h3attn.vsa(mut g, model.heads, p.tile_starts, p.tile_lengths, p.prefix_tiles, p.kept_video_tiles(sparsity))?)
+                mode.sparse = .Some(h3attn.vsa_windows(mut g, model.heads, p.tile_starts, p.tile_lengths, p.prefix_tiles, p.kept_video_tiles(sparsity), cfg.windows)?)
                 plan = .Some(move p)
             }
             .Veda { sparsity, reference_sparsity } => {

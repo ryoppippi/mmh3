@@ -247,6 +247,44 @@ fn Denoiser.forward(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, 
     }
 }
 
+// The residual, QKV and MLP arrays are live together. Use the same working
+// estimate as MetalDit, with the full first MLP projection rather than half.
+fn sparse_capacity(tokens: u64, width: u64, inner: u64, expanded: u64, available: u64) -> u64 {
+    if tokens == 0 || width == 0 || inner == 0 || expanded == 0 { return 1 }
+    let widest = std.num.max(width, std.num.max(3 * inner, expanded))
+    let bytes = 32 * width + 30 * inner + 8 * expanded
+    std.num.max(1u64, std.num.min(available / bytes, 2147483647 / widest) / tokens)
+}
+
+fn Denoiser.window_count(dit: Denoiser, d: h3gpu.Device, layout: h3layout.PackedLayout, cfg: Step, count: u64) -> u64
+    needs { h3gpu.Gpu } fails { h3graph.Problem } {
+    if count < 2 || layout.has_conditions() || !cfg.half { return 1 }
+    let .Some(method) = cfg.sparse else { return count }
+    if method is .Veda { .. } { return 1 }
+    let channels: u64 = 0
+    for i in 0..dit.model.layers {
+        let prefix = "blocks.$i"
+        for part in ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"] {
+            if dit.base.kind("${prefix}.${part}.weight")? != "I8" { return 1 }
+        }
+        if method is .Vsa { .. } {
+            let gate = "${prefix}.attn.to_gate_compress.weight"
+            if dit.base.has(gate) && dit.base.kind(gate)? != "I8" { return 1 }
+        }
+        channels = std.num.max(channels, matrix_shape(dit.base, "${prefix}.mlp.fc1.weight")?.0)
+    }
+    let capacity = sparse_capacity(layout.len(), dit.model.width, dit.model.heads * dit.model.head_dim, channels, d.available()?)
+    std.num.min(count, capacity)
+}
+
+test "sparse batches fit the memory budget and signed projection offsets" {
+    let n: u64 = 5376 * 32 + 7168 * 30 + 28672 * 8
+    assert sparse_capacity(4162, 5376, 7168, 28672, 0) == 1
+    assert sparse_capacity(4162, 5376, 7168, 28672, n * 4162 * 2 - 1) == 1
+    assert sparse_capacity(4162, 5376, 7168, 28672, n * 4162 * 2) == 2
+    assert sparse_capacity(37757, 5376, 7168, 28672, 128 * 1024 * 1024 * 1024) == 1
+}
+
 fn Denoiser.sample(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options,
     shape: h3layout.GenerationShape, seeds: [u64]) -> Vec<Trajectory>
     needs { h3numeric.HostMath, h3server.Status, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
@@ -257,10 +295,11 @@ fn Denoiser.sample(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, o
         let current = phase(shape, i < o.draft_steps)
         let layout = dit.conditions.layout(current,dit.tokens)?
         let cfg = setting(o, dit.grid, i, layout.len(), dit.gated)?
-        let count = if layout.has_conditions() || cfg.sparse.is_some() || !cfg.half { 1 } else { paths.len() }
-        cfg.windows = count
+        let capacity = dit.window_count(d, layout, cfg, paths.len())?
         let j: u64 = 0
         while j < paths.len() {
+            let count = std.num.min(capacity, paths.len() - j)
+            cfg.windows = count
             dit.forward(d, mut weights, o, current, layout, cfg, i, mut paths[j..j+count])?
             j += count
         }

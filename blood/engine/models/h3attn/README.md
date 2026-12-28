@@ -53,3 +53,9 @@ let result = h3attn.sparse(mut g, pass, x, gate)?
 Both methods take up to 4096 tiles and heads of width 128. The result
 and any VSA gate have shape [tokens, heads × 128]. The graph records
 the SOL routing counter for the kernel. It does not read it back.
+
+`sol_windows` and `vsa_windows` take a final window count. Pass the tile
+layout of **one** seed. Each window offsets the tile starts into the full QKV
+and output buffers. The routing workspace is shared across windows and each
+seed has its own SOL counter. When using INT8 scores, the key scales follow
+the query scales of the entire batch.
