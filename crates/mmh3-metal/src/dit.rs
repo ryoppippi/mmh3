@@ -27,6 +27,7 @@ use mmh3_core::{
     tensor::Tensor,
 };
 use std::cell::RefCell;
+use std::ops::Range;
 use std::time::Instant;
 
 /// A transport's failure in this backend's terms, since a block reports one error type.
@@ -544,6 +545,33 @@ impl MetalDit {
             .linear(&attended, &format!("{prefix}.attn.out_proj"))
     }
 
+    fn projection_rows(&self, heads: Range<usize>) -> Result<[Range<usize>; 3]> {
+        let c = &self.config;
+        if heads.is_empty() || heads.end > c.heads {
+            return Err(Error::new("invalid attention head range".into()));
+        }
+        // Q, K and V are stacked, so each rank needs the same span in three runs.
+        Ok(std::array::from_fn(|tensor| {
+            let offset = tensor * c.inner();
+            offset + heads.start * c.head_dim..offset + heads.end * c.head_dim
+        }))
+    }
+
+    fn select_heads(&self, stream: &mut Stream, heads: Range<usize>) -> Result<()> {
+        let c = &self.config;
+        let rows = if heads == (0..c.heads) {
+            None
+        } else {
+            Some(self.projection_rows(heads)?)
+        };
+        stream.select_rows(&self.weights, c.refiner_layers, rows, |t| {
+            (t.name.ends_with(".attn.qkv_proj.weight")
+                || t.name.ends_with(".attn.qkv_proj.weight_scale")
+                || t.name.ends_with(".attn.qkv_proj.bias"))
+                && t.shape.first() == Some(&(3 * c.inner()))
+        })
+    }
+
     /// This rank's heads of a block's attention inputs, projected from the rotated INT8 rows the
     /// exchange delivered rather than from the FP32 a whole block would have had. The rows are
     /// every token's: a rank attends its own heads over the whole sequence, which is what the
@@ -554,19 +582,9 @@ impl MetalDit {
         input: &crate::shard::Memory,
         scales: &Array,
         tokens: usize,
-        own_heads: std::ops::Range<usize>,
+        own_heads: Range<usize>,
     ) -> Result<Array> {
-        let c = &self.config;
-        // The three tensors sit side by side in the projection's outputs, so this rank's heads are
-        // three runs of rows rather than one. Taking them here is what `pack` used to do after the
-        // whole product had been computed and all but these thrown away.
-        let whole = c.heads * c.head_dim;
-        let keep: Vec<_> = (0..3)
-            .map(|tensor| {
-                tensor * whole + own_heads.start * c.head_dim
-                    ..tensor * whole + own_heads.end * c.head_dim
-            })
-            .collect();
+        let keep = self.projection_rows(own_heads)?;
         self.weights.linear_quantized(
             input.buffer(),
             scales,
@@ -850,10 +868,21 @@ impl MetalDit {
     /// Plans the patched model with the session's working memory and reads it
     /// before accepting the first step when all blocks fit.
     pub fn prepare_worker(&self, tokens: usize, release: &mut dyn FnMut() -> bool) -> Result<()> {
+        self.prepare_rank(tokens, 0..self.config.heads, release)
+    }
+
+    /// Prepares a worker for its assigned attention heads. A later session may
+    /// assign a different range without changing the checkpoint or adapters.
+    pub fn prepare_rank(
+        &self,
+        tokens: usize,
+        heads: Range<usize>,
+        release: &mut dyn FnMut() -> bool,
+    ) -> Result<()> {
         if let Some(stream) = &self.stream {
-            stream
-                .borrow_mut()
-                .prepare_worker(&self.weights, self.work_bytes(tokens), release)?;
+            let mut stream = stream.borrow_mut();
+            self.select_heads(&mut stream, heads)?;
+            stream.prepare_worker(&self.weights, self.work_bytes(tokens), release)?;
         }
         Ok(())
     }
@@ -1114,7 +1143,9 @@ impl MetalDit {
             Some(context) => {
                 let shard = &context.shard;
                 let tokens = layout.len();
-                if shard.tokens.iter().map(|rows| rows.len()).sum::<usize>() != tokens
+                if shard.rank >= shard.ranks()
+                    || shard.heads.len() != shard.ranks()
+                    || shard.tokens.iter().map(|rows| rows.len()).sum::<usize>() != tokens
                     || shard.heads.iter().map(|heads| heads.len()).sum::<usize>() != c.heads
                 {
                     return Err(Error::new("a shard that does not cover the step".into()));
@@ -1236,6 +1267,10 @@ impl MetalDit {
 
         let mut stream = self.stream.as_ref().map(RefCell::borrow_mut);
         if let Some(stream) = &mut stream {
+            let heads = shard
+                .as_ref()
+                .map_or(0..c.heads, |ctx| ctx.shard.own_heads());
+            self.select_heads(stream, heads)?;
             stream.settle(w, self.work_bytes(layout.len() * count))?;
         }
         let refiner = c.refiner_layers;

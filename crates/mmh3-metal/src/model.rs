@@ -10,6 +10,7 @@ use mmh3_core::{
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 
 #[derive(Clone)]
 pub(crate) struct Weight {
@@ -290,13 +291,18 @@ impl Concatenated {
     }
 }
 
+pub(crate) struct Loaded {
+    pub(crate) weight: Weight,
+    pub(crate) rows: Option<[Range<usize>; 3]>,
+}
+
 pub(crate) struct Weights {
     pub device: Device,
     pub linear_precision: LinearPrecision,
     pub attention_precision: AttentionPrecision,
     tensors: HashMap<String, Weight>,
     /// Tensors of the units read on the way, while their units are on the device.
-    loaded: RefCell<HashMap<String, Weight>>,
+    loaded: RefCell<HashMap<String, Loaded>>,
     /// The type and shape of every tensor left on the disk, which a caller may ask about while its
     /// unit is not on the device.
     absent: HashMap<String, (DType, Vec<usize>)>,
@@ -484,11 +490,21 @@ impl Weights {
 
     /// A tensor on the device, whether it stays there or its unit was brought for this call.
     fn weight(&self, name: &str) -> Result<Weight> {
+        self.weight_rows(name, &[]).map(|(weight, _)| weight)
+    }
+
+    fn weight_rows(&self, name: &str, keep: &[Range<usize>]) -> Result<(Weight, bool)> {
         if let Some(weight) = self.tensors.get(name) {
-            return Ok(weight.clone());
+            return Ok((weight.clone(), false));
         }
-        if let Some(weight) = self.loaded.borrow().get(name) {
-            return Ok(weight.clone());
+        if let Some(loaded) = self.loaded.borrow().get(name) {
+            let selected = loaded.rows.is_some();
+            if loaded.rows.as_ref().is_some_and(|rows| rows != keep) {
+                return Err(Error::new(format!(
+                    "{name}: the loaded rows belong to a different shard"
+                )));
+            }
+            return Ok((loaded.weight.clone(), selected));
         }
         Err(Error::new(match self.absent.contains_key(name) {
             true => format!("{name} is on the disk, and its unit is not on the device"),
@@ -505,7 +521,7 @@ impl Weights {
     }
 
     /// Brings tensors of a unit read on the way to the device, until `unload_unit` takes them.
-    pub(crate) fn load_unit(&self, tensors: Vec<(String, Weight)>) {
+    pub(crate) fn load_unit(&self, tensors: Vec<(String, Loaded)>) {
         self.loaded.borrow_mut().extend(tensors);
     }
 
@@ -1056,10 +1072,10 @@ impl Weights {
         scales: &Array,
         rows: usize,
         name: &str,
-        keep: &[std::ops::Range<usize>],
+        keep: &[Range<usize>],
     ) -> Result<Array> {
         let key = format!("{name}.weight");
-        let w = self.weight(&key)?;
+        let (w, selected) = self.weight_rows(&key, keep)?;
         if w.dtype != DType::I8 {
             return Err(Error::new(format!(
                 "{name}: an exchanged input reaches INT8 layers only"
@@ -1068,11 +1084,15 @@ impl Weights {
         let cols = w.shape[1..].iter().product::<usize>();
         let outputs = w.shape[0];
         let kept: usize = keep.iter().map(|range| range.len()).sum();
-        if keep.iter().any(|range| range.end > outputs) {
+        if !selected
+            && keep
+                .iter()
+                .any(|range| range.start > range.end || range.end > outputs)
+        {
             return Err(Error::new(format!("{name}: outputs outside the weight")));
         }
 
-        let taken = if keep.is_empty() {
+        let taken = if selected || keep.is_empty() {
             None
         } else {
             Some(gather_rows(&self.device, &w.buffer, cols, keep)?)
@@ -1141,9 +1161,11 @@ impl Weights {
 
     /// `vector`, cut to `keep` the way the weight beside it was. An empty `keep` is the whole of
     /// it, which is the answer `vector` gives.
-    fn kept_vector(&self, name: &str, keep: &[std::ops::Range<usize>]) -> Result<Array> {
-        let whole = self.vector(name)?;
-        if keep.is_empty() {
+    fn kept_vector(&self, name: &str, keep: &[Range<usize>]) -> Result<Array> {
+        let (weight, selected) = self.weight_rows(name, keep)?;
+        let array = weight.array(&self.device)?;
+        let whole = array.reshape(1, array.len())?;
+        if selected || keep.is_empty() {
             return Ok(whole);
         }
         let kept: usize = keep.iter().map(|range| range.len()).sum();
@@ -1159,7 +1181,7 @@ impl Weights {
 
     /// An adapter's up projection cut to `keep`. It answers one row per output, the same way the
     /// weight does, so the same contiguous gather serves.
-    fn kept_up(&self, up: &Array, keep: &[std::ops::Range<usize>]) -> Result<Array> {
+    fn kept_up(&self, up: &Array, keep: &[Range<usize>]) -> Result<Array> {
         if keep.is_empty() {
             return Ok(up.clone());
         }
@@ -1342,7 +1364,7 @@ fn gather_rows(
     device: &crate::Device,
     source: &crate::Buffer,
     row_bytes: usize,
-    keep: &[std::ops::Range<usize>],
+    keep: &[Range<usize>],
 ) -> Result<crate::Buffer> {
     let kept: usize = keep.iter().map(|range| range.len()).sum();
     let out = device.alloc(kept * row_bytes, None)?;

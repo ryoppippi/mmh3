@@ -31,6 +31,12 @@ session's working memory, the worker reads them before accepting the first step.
 Otherwise it reads blocks as it runs. Keep the checkpoint and its patches
 available while the worker is running.
 
+When several ranks share a step, a worker can read just its range of rows from
+each of the three stacked attention projections. Those weights live separately
+from the rest of the block, so assigning a different range on the next request
+only replaces the projection. If a previous request already loaded complete
+blocks, the worker can gather any range from those weights on the device.
+
 A worker or [server](server.md) can keep several models for subsequent runs. It lets go of
 the model used least recently when the device needs more memory. `--vram-budget GB` holds it to
 less than the device would give, and `--idle-unload SECONDS` gives the memory back when nothing

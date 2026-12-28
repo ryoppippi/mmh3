@@ -4017,6 +4017,9 @@ fn serve_shard(
     }
     // The cuts the leader worked out, since it is the only rank that knows what every machine can
     // do. An empty table is an even share, which is what a leader that measured nothing sends.
+    if open.rank >= open.ranks || open.ranks as usize > dit.config().heads {
+        return Err(format!("invalid worker rank {} of {}", open.rank, open.ranks).into());
+    }
     let shard = if open.shard.is_empty() {
         Shard::even(
             open.rank as usize,
@@ -4050,7 +4053,7 @@ fn serve_shard(
     // Once the worker sends SessionReady the leader depends on it for every step.
     #[cfg(feature = "metal")]
     let prepared = {
-        dit.prepare_worker(tokens, room)?;
+        dit.prepare_rank(tokens, shard.own_heads(), room)?;
         dit.prepare_text(&inputs.context)?
     };
     // A rank's only socket when a session opens is the one the leader opened. The leader is not a
