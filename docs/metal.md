@@ -30,6 +30,14 @@ the model used least recently when the device needs more memory. `--vram-budget 
 less than the device would give, and `--idle-unload SECONDS` gives the memory back when nothing
 is asking.
 
+When several Metal processes share one Mac, each sees its own working-set allowance.
+Together the text encoders and DiTs can force macOS to compress or swap memory.
+Start a Rust worker or server with `MMH3_STREAM_TEXT_ENCODER=1` to release each
+encoder layer after use. The last encoded prompt remains cached. Changing only the
+seed reuses it, while changing the prompt reads the layers again. Leave this unset
+when the models fit together and prompts change frequently. One-off `image` and
+`generate` commands already stream the encoder.
+
 MP4 output needs nothing further, since VideoToolbox is part of the system. ffmpeg is optional and
 only for the explicit `--ffmpeg` path. A machine that only hands work out to others needs none of
 this. See [Distributed generation](distributed.md).

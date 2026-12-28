@@ -178,6 +178,17 @@ impl ContextKey {
 
 type Prompt = (Tensor, Vec<Modality>);
 
+#[cfg(feature = "metal")]
+fn single_use_encoder(
+    file: &SafeTensors,
+    attention: mmh3_metal::AttentionPrecision,
+) -> Result<TextEncoder, Box<dyn Error>> {
+    let mut encoder = TextEncoder::load_fitting(file)?;
+    encoder.set_precision(crate::metal::default_linear_precision(), attention)?;
+    encoder.read_once();
+    Ok(encoder)
+}
+
 pub(crate) fn encode_prompt<T>(
     file: &SafeTensors,
     key: Option<ContextKey>,
@@ -195,21 +206,15 @@ pub(crate) fn encode_prompt<T>(
                     Some(inputs) => inputs,
                     None => prepared.insert(prepare()?),
                 };
-                encode(models.text_encoder(file.path(), &key)?, inputs)
+                models.with_text_encoder(file.path(), &key, |encoder| encode(encoder, inputs))
             })
         });
     }
     let inputs = prepare()?;
-    #[allow(unused_mut)]
-    let mut encoder = TextEncoder::load_fitting(file)?;
+    #[cfg(feature = "cuda")]
+    let encoder = TextEncoder::load_fitting(file)?;
     #[cfg(feature = "metal")]
-    {
-        encoder.set_precision(
-            crate::metal::default_linear_precision(),
-            crate::metal::attention_precision(options)?,
-        )?;
-        encoder.read_once();
-    }
+    let encoder = single_use_encoder(file, crate::metal::attention_precision(options)?)?;
     encode(&encoder, &inputs)
 }
 
@@ -338,6 +343,8 @@ type DwdKey = (
 pub struct Models {
     /// Which device they were read onto, for the lines that say what became of them.
     device: usize,
+    #[cfg(feature = "metal")]
+    stream_text: bool,
     text_encoder: Slot<u64, TextEncoder>,
     video_decoder: Slot<VideoDecoderKey, VideoDecoder>,
     /// The picture VAE of MiniMax H3 Image, apart from the video VAE so that a picture after a
@@ -362,6 +369,8 @@ impl Models {
     pub const fn new(device: usize) -> Self {
         Self {
             device,
+            #[cfg(feature = "metal")]
+            stream_text: false,
             text_encoder: Slot::new(),
             video_decoder: Slot::new(),
             picture_decoder: Slot::new(),
@@ -381,8 +390,9 @@ impl Models {
     /// The server and a local worker can use the same plain-text prompt.
     pub fn encode_text(&mut self, path: &Path, key: &ContextKey) -> Result<Tensor, Box<dyn Error>> {
         self.encode_cached(key, |models| {
-            let encoder = models.text_encoder(path, key)?;
-            Ok((encoder.encode(&key.ids, &[])?.context, Vec::new()))
+            models.with_text_encoder(path, key, |encoder| {
+                Ok((encoder.encode(&key.ids, &[])?.context, Vec::new()))
+            })
         })
         .map(|(context, _)| context)
     }
@@ -399,6 +409,23 @@ impl Models {
         let prompt = encode(self)?;
         self.keep_context(key.clone(), prompt.0.clone(), prompt.1.clone());
         Ok(prompt)
+    }
+
+    fn with_text_encoder(
+        &mut self,
+        path: &Path,
+        key: &ContextKey,
+        encode: impl FnOnce(&TextEncoder) -> Result<Prompt, Box<dyn Error>>,
+    ) -> Result<Prompt, Box<dyn Error>> {
+        // Metal budgets each process separately. Several workers on one Mac may each
+        // have room for the encoder and the DiT but exhaust shared memory together.
+        #[cfg(feature = "metal")]
+        if self.stream_text {
+            let file = SafeTensors::open(path)?;
+            let encoder = single_use_encoder(&file, key.attention)?;
+            return encode(&encoder);
+        }
+        encode(self.text_encoder(path, key)?)
     }
 
     /// The same encoder may be used at different precisions by consecutive requests.
@@ -1052,7 +1079,15 @@ const RETURN_TIMEOUT: Duration = Duration::from_secs(60);
 static MODELS: [OnceLock<Mutex<Models>>; DEVICES] = [const { OnceLock::new() }; DEVICES];
 
 fn shared(device: usize) -> &'static Mutex<Models> {
-    MODELS[device].get_or_init(|| Mutex::new(Models::new(device)))
+    MODELS[device].get_or_init(|| {
+        let models = Models::new(device);
+        #[cfg(feature = "metal")]
+        let models = Models {
+            stream_text: std::env::var_os("MMH3_STREAM_TEXT_ENCODER").is_some_and(|v| v == "1"),
+            ..models
+        };
+        Mutex::new(models)
+    })
 }
 
 fn locked(device: usize) -> std::sync::MutexGuard<'static, Models> {
@@ -1340,6 +1375,39 @@ mod tests {
         assert!(models.context(&key).is_none());
         assert!(models.pictures.is_none());
         assert!(models.idle_for().is_none());
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "reads the text encoder twice, run with --ignored when the checkpoint is installed"]
+    fn streaming_keeps_the_same_prompt_but_releases_the_encoder() {
+        use super::{ContextKey, Models};
+        use std::path::Path;
+
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+        let path = models.join(crate::models::TEXT_ENCODER_FILE);
+        if !path.exists() {
+            eprintln!("no checkpoint at {}, skipping", path.display());
+            return;
+        }
+        let key = ContextKey::text(17, vec![4, 2, 7, 1]);
+        let expected = Models::new(0).encode_text(&path, &key).unwrap();
+        let mut streamed = Models {
+            stream_text: true,
+            ..Models::new(0)
+        };
+        let actual = streamed.encode_text(&path, &key).unwrap();
+        assert!(actual == expected);
+        assert!(streamed.kept().is_empty());
+
+        let missing = Path::new("");
+        assert!(streamed.encode_text(missing, &key).unwrap() == expected);
+        let mut other = key.clone();
+        other.ids.reverse();
+        assert!(streamed.encode_text(missing, &other).is_err());
+        assert!(streamed.encode_text(missing, &key).unwrap() == expected);
+        streamed.release_if_idle(std::time::Duration::ZERO);
+        assert!(streamed.encode_text(missing, &key).is_err());
     }
 
     #[test]
