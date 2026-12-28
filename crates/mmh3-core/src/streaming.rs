@@ -381,21 +381,20 @@ impl UnitReader {
         }
 
         let reads = std::sync::Mutex::new(reads);
+        let cancel = |_: &io::Error| reads.lock().unwrap().clear();
         let drain = || -> io::Result<()> {
             loop {
                 let Some(part) = reads.lock().unwrap().pop() else {
                     return Ok(());
                 };
-                if let Err(error) = read(part) {
-                    reads.lock().unwrap().clear();
-                    return Err(error);
-                }
+                read(part).inspect_err(cancel)?;
             }
         };
         std::thread::scope(|scope| {
             let workers = (1..threads)
                 .map(|_| std::thread::Builder::new().spawn_scoped(scope, drain))
-                .collect::<io::Result<Vec<_>>>()?;
+                .collect::<io::Result<Vec<_>>>()
+                .inspect_err(cancel)?;
             drain()?;
             workers
                 .into_iter()
