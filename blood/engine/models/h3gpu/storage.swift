@@ -1,0 +1,109 @@
+import Foundation
+import Metal
+
+@_cdecl("mmh3_gpu_backend")
+public func gpuBackend() -> UInt32 { 1 }
+
+@_cdecl("mmh3_gpu_create")
+public func gpuCreate(_ source: UnsafePointer<CChar>, _ tensorSource: UnsafePointer<CChar>)
+    -> UnsafeMutableRawPointer?
+{
+    metalCreate(source, tensorSource)
+}
+
+@_cdecl("mmh3_gpu_destroy")
+public func gpuDestroy(_ ctx: UnsafeMutableRawPointer) { metalDestroy(ctx) }
+
+@_cdecl("mmh3_gpu_supports_tensor_ops")
+public func gpuFast(_ ctx: UnsafeMutableRawPointer) -> Bool { metalSupportsTensorOps(ctx) }
+
+@_cdecl("mmh3_gpu_synchronize")
+public func gpuSync(_ ctx: UnsafeMutableRawPointer) -> Int32 { metalSynchronize(ctx) }
+
+@_cdecl("mmh3_gpu_memory_info")
+public func gpuMemory(_ data: UnsafeMutablePointer<UInt64>) -> Int32 { metalMemoryInfo(data) }
+
+@_cdecl("mmh3_gpu_stats")
+public func gpuStats(_ ctx: UnsafeMutableRawPointer, _ counts: UnsafeMutablePointer<UInt64>) {
+    metalStats(ctx, counts)
+}
+
+@_cdecl("mmh3_gpu_alloc")
+public func gpuAlloc(_ ctx: UnsafeMutableRawPointer, _ count: Int, _ data: UnsafeRawPointer?)
+    -> UnsafeMutableRawPointer?
+{
+    metalAlloc(ctx, count, data)
+}
+
+// A new shared buffer is exclusively writable until its first dispatch.
+@_cdecl("mmh3_gpu_storage")
+public func gpuStorage(_ pointer: UnsafeMutableRawPointer, _ length: Int) -> UnsafeMutableRawPointer? {
+    // The bridge to MTLBuffer can retain the allocation until an outer worker pool drains.
+    autoreleasepool {
+        let object = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
+        guard let buffer = object as? MTLBuffer, buffer.storageMode == .shared, length == buffer.length else {
+            return nil
+        }
+        return buffer.contents()
+    }
+}
+
+// Mark checkpoint weight allocations so runtime.swift returns them to Metal instead of
+// crowding the activation buffer pool.
+@_cdecl("mmh3_gpu_mark_weight")
+public func gpuMarkWeight(_ pointer: UnsafeMutableRawPointer) {
+    autoreleasepool {
+        let object = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
+        if let buffer = object as? MTLBuffer {
+            buffer.label = "weights"
+        }
+    }
+}
+
+@_cdecl("mmh3_gpu_free")
+public func gpuFree(_ ctx: UnsafeMutableRawPointer, _ buf: UnsafeMutableRawPointer) { metalFree(ctx, buf) }
+
+@_cdecl("mmh3_gpu_write")
+public func gpuWrite(_ buffer: UnsafeMutableRawPointer, _ data: UnsafeRawPointer, _ count: Int) -> Int32 {
+    guard let dest = gpuStorage(buffer, count) else {
+        return -1
+    }
+    dest.copyMemory(from: data, byteCount: count)
+    return 0
+}
+
+@_cdecl("mmh3_gpu_read")
+public func gpuRead(_ buf: UnsafeMutableRawPointer, _ dest: UnsafeMutableRawPointer, _ count: Int) -> Int32 {
+    metalRead(buf, dest, count)
+    return 0
+}
+
+@_cdecl("mmh3_gpu_dispatch")
+public func gpuDispatch(
+    _ ctx: UnsafeMutableRawPointer, _ name: UnsafePointer<CChar>,
+    _ buffers: UnsafePointer<UnsafeMutableRawPointer>, _ count: Int,
+    _ parameters: UnsafeRawPointer, _ bytes: Int, _ threads: Int, _ groupSize: Int, _ groups: Bool
+) -> Int32 {
+    metalDispatch(ctx, name, buffers, count, parameters, bytes, threads, groupSize, groups)
+}
+
+// Opt-in: cached checkpoint pages occupy unified memory next to their copy on the GPU.
+@_cdecl("mmh3_gpu_set_nocache")
+public func gpuSetNoCache(_ fd: Int32) {
+    guard let raw = getenv("MMH3_NOCACHE") else {
+        return
+    }
+    let value = String(cString: raw)
+    guard !value.isEmpty, value != "0" else {
+        return
+    }
+    _ = fcntl(fd, F_NOCACHE, 1)
+}
+
+@_cdecl("mmh3_gpu_matmul")
+public func gpuProduct(
+    _ ctx: UnsafeMutableRawPointer, _ a: UnsafeMutableRawPointer, _ b: UnsafeMutableRawPointer,
+    _ c: UnsafeMutableRawPointer, _ m: Int, _ n: Int, _ k: Int, _ stride: Int, _ offset: Int, _ halfInputs: Bool
+) -> Int32 {
+    metalMatmul(ctx, a, b, c, m, n, k, stride, offset, halfInputs)
+}

@@ -1,0 +1,78 @@
+namespace h3gpu
+
+pub extern service Gpu {
+    fn backend() -> u32 = "mmh3_gpu_backend"
+    fn create(@ptr ops: [u8], @ptr matmul: [u8]) -> u64 = "mmh3_gpu_create"
+    fn destroy(ctx: u64) = "mmh3_gpu_destroy"
+    fn supports(ctx: u64) -> bool = "mmh3_gpu_supports_tensor_ops"
+    fn storage(buf: u64, size: u64) -> u64 = "mmh3_gpu_storage"
+    fn mark_weight(buf: u64) = "mmh3_gpu_mark_weight"
+    fn sync(ctx: u64) -> i32 = "mmh3_gpu_synchronize"
+    fn memory(@ptr mut counts: [u64]) -> i32 = "mmh3_gpu_memory_info"
+    fn stats(ctx: u64, @ptr mut counts: [u64]) = "mmh3_gpu_stats"
+    fn alloc(ctx: u64, size: u64, @ptr data: Option<[u8]>) -> u64 = "mmh3_gpu_alloc"
+    fn upload_f32(ctx: u64, size: u64, @ptr data: [f32]) -> u64 = "mmh3_gpu_alloc"
+    fn upload_u32(ctx: u64, size: u64, @ptr data: [u32]) -> u64 = "mmh3_gpu_alloc"
+    fn release(ctx: u64, buf: u64) = "mmh3_gpu_free"
+    fn read_bytes(buf: u64, @ptr mut data: [u8], size: u64) -> i32 = "mmh3_gpu_read"
+    fn write(buf: u64, @ptr data: [u8], size: u64) -> i32 = "mmh3_gpu_write"
+    fn read(buf: u64, @ptr mut data: [f32], size: u64) -> i32 = "mmh3_gpu_read"
+    fn run(ctx: u64, @ptr name: [u8], handles: [u64], @ptr params: [u32], size: u64, count: u64, group: u64, grouped: bool) -> i32 = "mmh3_gpu_dispatch"
+    fn product(ctx: u64, a: u64, b: u64, c: u64, m: u64, n: u64, k: u64, stride: u64, offset: u64, half: bool) -> i32 = "mmh3_gpu_matmul"
+}
+
+pub linear struct Device { priv ctx: u64, fast: bool, fused_qkv: bool = false, budget: u64 = 0 }
+
+priv fn terminated(data: [u8]) -> Vec<u8> fails { h3graph.Problem } {
+    let bytes = Vec.with_capacity<u8>(data.len() + 1)
+    for c in data {
+        if c == 0 { fail h3graph.Problem { message: "embedded NUL" } }
+        bytes.push(c)
+    }
+    bytes.push(0)
+    bytes
+}
+
+pub fn Device.open(ops: [u8], matmul: [u8]) -> Device needs { Gpu } fails { h3graph.Problem } {
+    let ctx = Gpu.create(terminated(ops)?, terminated(matmul)?)
+    if ctx == 0 { fail h3graph.Problem { message: "could not initialise GPU" } }
+    Device { ctx, fast: Gpu.supports(ctx) }
+}
+
+pub fn Device.close(move d: Device) needs { Gpu } { let Device { ctx, .. } = move d
+    Gpu.destroy(ctx) }
+
+pub fn Device.stats(d: Device) -> [u64; 4] needs { Gpu } {
+    let data: [u64; 4] = [0,0,0,0]
+    Gpu.stats(d.ctx, mut data)
+    data
+}
+
+pub fn Device.sync(d: Device) needs { Gpu } fails { h3graph.Problem } {
+    if Gpu.sync(d.ctx) != 0 { fail h3graph.Problem { message: "asynchronous GPU execution failed" } }
+}
+
+pub fn Device.limit(mut d: Device, gib: f32) fails { h3graph.Problem } {
+    if !(gib >= 0.0 && gib < 17179869184.0) {
+        fail h3graph.Problem { message: "invalid memory limit" }
+    }
+    d.budget = (gib.to_f64() * 1073741824.0).to_u64()
+}
+
+priv fn room(d: Device, plan: h3graph.Schedule, cached: u64) -> u64 needs { Gpu } fails { h3graph.Problem } {
+    let peak = plan.peak
+    if d.budget != 0 && peak > d.budget {
+        fail h3graph.Problem { message: "graph needs $peak live bytes, above budget ${d.budget}" }
+    }
+    let data: [u64; 2] = [0,0]
+    if Gpu.memory(mut data) != 0 { return 0 }
+    plan.cache_limit(data[0],data[1],cached,d.budget)
+}
+
+priv fn group_size(name: str) -> u64 {
+    match name {
+        "mpp_lora" | "mpp_attention_64" | "mpp_attention_unmasked_64" | "mpp_attention_96" | "mpp_attention_128" | "mpp_attention_unmasked_128" |
+        "mpp_attention_int8_128" | "mpp_sparse_attention_128" | "mpp_sparse_attention_int8_128" => 128
+        _ => 256
+    }
+}

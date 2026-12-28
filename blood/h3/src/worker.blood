@@ -1,0 +1,117 @@
+namespace h3
+
+fn invalid_work(message: str) -> h3net.Remote { h3net.Remote { message: message.clone() } }
+
+fn worker_video(d: h3gpu.Device, offers: [Offer], r: h3wire.DecodeVideo, data: [u8], whole: bool) -> h3net.Output<h3wire.Frames>
+    needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3net.Remote } {
+    let path = offered(offers,r.checkpoint,h3wire.CAPABILITY_DECODE_VIDEO)?
+    let frames = r.shape[1].to_u64()
+    let h = r.shape[2].to_u64()
+    let w = r.shape[3].to_u64()
+    if r.shape[0] != 24 || frames == 0 || h == 0 || w == 0 || (frames != 1 && frames%5 != 2) {
+        fail invalid_work("invalid latent video shape")
+    }
+    let count = if frames == 1 { 1u64 } else { (frames-2)/5*17+5 }
+    let reply = if whole { count*3/2+1 } else { 28u64*3*4 }
+    if h > h3net.BODY_LIMIT/256/w/reply { fail invalid_work("video reply too large") }
+    let size = if r.tile_size == 0 { 256u64 } else { r.tile_size.to_u64() }
+    let overlap = if r.tile_overlap == 0 { 32u64 } else { r.tile_overlap.to_u64() }
+    let files = h3gpu.Files.new()
+    defer h3gpu.Files.close(move files)
+    let g = h3graph.Graph.new()
+    let pixels = try {
+        index(mut g,checkpoint(path)?,files.add(path)?,"")?
+        let x = g.floats(24,frames*h*w,from_wire(data)?)?
+        let precision = h3vae.Precision { accelerated: d.fast,half_attention: d.fast }
+        let output = if whole {
+            h3vae.decode_using(mut g,x,frames,h,w,size,overlap,precision)?
+        } else {
+            h3vae.decode_chunk(mut g,x,frames,h,w,size,overlap,precision,r.chunk.to_u64())?
+        }
+        run_one(d,files,g,Map.new(),output)?
+    } catch {
+        h3graph.Problem { .. } => fail invalid_work("video decode failed"),
+        std.sys.IoError { .. } => fail invalid_work("video checkpoint unavailable"),
+        std.Malformed { .. } => fail invalid_work("invalid video checkpoint"),
+        _ => ?,
+    }
+    let value = h3wire.Frames { frames: count.to_u32(),height: (h*16).to_u32(),width: (w*16).to_u32() }
+    let payload = if whole {
+        h3media.yuv420(pixels,w*16,h*16,count) ?? fail invalid_work("video conversion failed")
+    } else { wire_floats(pixels) }
+    h3net.Output { value, payload }
+}
+
+priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], process: u64, token: str, address: std.sys.SocketAddr): h3net.Model
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader, h3numeric.HostMath } {
+    let state: std.sync.Shared<std.sync.Mutex<StepState>> = std.sync.Shared.new_mutex<StepState>(StepState {})
+    defer release_sessions(move state)
+    fn select(device: u32, consistent: bool) -> h3wire.Welcome fails { h3net.Remote } {
+        if device != 0 { fail invalid_work("no such device slot") }
+        let capabilities = if std.sys.Fs.exists(std.path.join(models,"diffusion_models")) ?? false {
+            h3wire.CAPABILITY_DIT_SHARD
+        } else { 0u32 }
+        let checkpoints = Vec.new<h3wire.Checkpoint>()
+        for model in offers {
+            capabilities = capabilities | model.unit
+            checkpoints.push(model.checkpoint.clone())
+        }
+        let cuda = h3gpu.Gpu.backend() == 2
+        let memory: [u64;2] = [0,0]
+        let _ = h3gpu.Gpu.memory(mut memory)
+        h3wire.Welcome {
+            backend: if cuda { h3wire.BACKEND_CUDA } else { h3wire.BACKEND_METAL },
+            device: if cuda { "Blood CUDA" } else { "Blood Metal" },
+            memory_bytes: memory[0],capabilities,transports: h3wire.TRANSPORT_TCP,
+            speed: .None,checkpoints,rdma: [],protocol: h3wire.PROTOCOL,devices: 1,card: 0,process
+        }
+    }
+    fn prepare(checkpoint: h3wire.Checkpoint) {}
+    fn encode_text(request: h3wire.EncodeText) -> h3net.Output<h3wire.TextStates> fails { h3net.Remote } {
+        let path = offered(offers,request.checkpoint,h3wire.CAPABILITY_ENCODE_TEXT)?
+        let n = request.ids.len()
+        if n == 0 || n > 32768 { fail invalid_work("invalid prompt length") }
+        let states = encode_ids(card,path,request.ids,true) ?? fail invalid_work("prompt encoding failed")
+        let value = h3wire.TextStates { tokens: n, hidden: states.len()/n }
+        h3net.Output { value, payload: wire_floats(states) }
+    }
+    fn decode_audio(request: h3wire.DecodeAudio, latent: [u8]) -> h3net.Output<h3wire.Samples> fails { h3net.Remote } {
+        let path = offered(offers,request.checkpoint,h3wire.CAPABILITY_DECODE_AUDIO)?
+        let n = request.shape[2].to_u64()
+        if request.shape[0] != 32 || request.shape[1] != 2 || n == 0 || n > h3net.BODY_LIMIT/6400 {
+            fail invalid_work("invalid audio latent shape")
+        }
+        let data = from_wire(latent)?
+        let pcm = h3.decode_audio(card,path,n,data) ?? fail invalid_work("audio decode failed")
+        let value = h3wire.Samples { shape: [2,(n*800).to_u32()] }
+        h3net.Output { value, payload: wire_floats(pcm) }
+    }
+    fn decode_video(request: h3wire.DecodeVideo, latent: [u8]) -> Vec<u8> fails { h3net.Remote } {
+        let output = worker_video(card,offers,request,latent,false)?
+        move output.payload
+    }
+    fn decode_whole(request: h3wire.DecodeVideo, latent: [u8]) -> h3net.Output<h3wire.Frames> fails { h3net.Remote } {
+        worker_video(card,offers,request,latent,true)?
+    }
+    fn open(request: h3wire.OpenSession, context: [u8]) -> h3wire.SessionReady fails { h3net.Remote } {
+        let answer: Result<h3wire.SessionReady,h3net.Remote> = std.sync.Shared.with_mutex(state, { mut held =>
+            try begin_session(mut held,card,models,token,address,request,context)
+        })
+        answer?
+    }
+    fn join(table: h3wire.SessionTable) fails { h3net.Remote } {
+        let answer: Result<(),h3net.Remote> = std.sync.Shared.with_mutex(state, { mut held =>
+            try join_session(mut held,table)
+        })
+        answer?
+    }
+    fn step(request: h3wire.StepShard, latents: [u8]) -> h3net.Output<h3wire.VelocityPart> fails { h3net.Remote } {
+        let answer: Result<h3net.Output<h3wire.VelocityPart>,h3net.Remote> = std.sync.Shared.with_mutex(state, { mut held =>
+            try current_step(mut held,card,request,latents)
+        })
+        answer?
+    }
+    fn close() {
+        std.sync.Shared.with_mutex(state, { mut held => dispose_session(std.mem.replace(mut held.session,.None)) })
+    }
+}

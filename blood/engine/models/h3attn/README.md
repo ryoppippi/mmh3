@@ -1,0 +1,55 @@
+# H3 attention graphs
+
+All calls append operations to one `h3graph.Graph` and can fail with
+`h3graph.Problem`. Inputs and outputs at the model boundary are FP32.
+The caller sets `half` only when the device supports matrix units.
+
+- `attention(mut g, q, k, v, heads, kv_heads, causal, half)?` accepts
+  [queries, heads × dim] and two [keys, kv_heads × dim] matrices.
+  Query heads must be a multiple of KV heads. Causal attention requires
+  equal row counts. FP16 pads to 64, 96 or 128 and restores the original
+  width. Wider heads up to 256 use FP32.
+- `fused(mut g, qkv, heads, q_norm, k_norm, epsilon, angles, half, per_head, int8, windows)?`
+  normalises and rotates Q and K, then attends within equal contiguous
+  windows. Each row is [3, heads, dim] or [heads, 3, dim] with `per_head`.
+  Norms each hold dim values. Optional angles have one row per token and
+  at most dim / 2 columns. FP16 requires dim 64, 96 or 128. INT8 scores
+  require FP16 and dim 128.
+- `inputs` takes the arguments of `fused` through `int8` and returns
+  reusable prepared inputs. For DWD, allocate one [tokens, heads × dim]
+  output and call `attend_windows(mut g, x, nq, queries, nk, keys, output)?`
+  per batch. The two u32 slices contain flattened row indices, nq and
+  nk per window. Queries across batches must cover each output row once.
+  Keys can repeat. Indexed windows require a 16-byte aligned row stride
+  and do not support INT8.
+- `attend_inputs(mut g, x, windows)?` runs the dense attention of `fused`
+  over prepared inputs. `Inputs.from_half(q, k, v, heads, dim)?` prepares
+  them from FP16 matrices that are already normalised and rotated.
+
+## Sparse DiT blocks
+
+Construct one pass per sequence and reuse it across blocks in this graph.
+SOL takes half-open sink ranges in units of 64-token blocks. Use the
+layout's sink ranges directly. The caller chooses whether to enable sparse
+attention for a given step and token count.
+
+```blood
+let pass = h3attn.sol(mut g, tokens, heads, tau, sinks.key_blocks, sinks.query_blocks)?
+let x = h3attn.inputs(mut g, qkv, heads, q_norm, k_norm, epsilon, angles, half, false, int8)?
+let result = h3attn.sparse(mut g, pass, x, .None)?
+```
+
+For VSA put QKV, angles and the optional gate in the plan's sequence
+order before preparing inputs. Restore the original order downstream.
+Tile starts and lengths must partition the sequence, with 1–64 rows per
+tile. Prefix tiles can include segments located after the video.
+
+```blood
+let kept = plan.kept_video_tiles(sparsity)
+let pass = h3attn.vsa(mut g, heads, plan.tile_starts, plan.tile_lengths, plan.prefix_tiles, kept)?
+let result = h3attn.sparse(mut g, pass, x, gate)?
+```
+
+Both methods take up to 4096 tiles and heads of width 128. The result
+and any VSA gate have shape [tokens, heads × 128]. The graph records
+the SOL routing counter for the kernel. It does not read it back.

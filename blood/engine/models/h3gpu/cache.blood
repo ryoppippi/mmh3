@@ -1,0 +1,81 @@
+namespace h3gpu
+
+struct Cache {
+    buffers: Map<(u64, u64, u64), u64>
+    bytes: u64 = 0
+    hits: u64 = 0
+    reads: u64 = 0
+}
+
+pub linear struct Weights {
+    files: Files
+    priv ctx: u64
+    priv cache: Cache
+}
+
+pub fn Weights.new(d: Device, move files: Files) -> Weights {
+    Weights { files: move files, ctx: d.ctx, cache: Cache { buffers: Map.new() } }
+}
+
+pub fn Weights.stats(w: Weights) -> (u64, u64, u64) {
+    (w.cache.bytes, w.cache.hits, w.cache.reads)
+}
+
+fn Cache.purge(mut c: Cache, ctx: u64) needs { Gpu } {
+    for h in c.buffers.values_view() { Gpu.release(ctx, h) }
+    c.buffers.clear()
+    c.bytes = 0
+}
+
+pub fn Weights.clear(mut w: Weights) needs { Gpu } {
+    w.cache.purge(w.ctx)
+}
+
+pub fn Weights.close(move w: Weights) needs { Gpu, Disk } {
+    let Weights { files, ctx, cache } = move w
+    cache.purge(ctx)
+    Files.close(move files)
+}
+
+fn Cache.weight(mut c: Cache, d: Device, files: Files, id: u64, offset: u64, bytes: u64, key: str, limit: u64)
+    -> (u64, bool) needs { Gpu, Reader } fails { h3graph.Problem } {
+    let span = (id, offset, bytes)
+    if c.buffers.lookup(span) is .Some(h) {
+        c.hits += 1
+        return (h, true)
+    }
+    let h = load(d, files, id, offset, bytes, key)?
+    c.reads += bytes
+    if c.bytes <= limit && bytes <= limit - c.bytes {
+        c.buffers.insert(span, h)
+        c.bytes += bytes
+        return (h, true)
+    }
+    (h, false)
+}
+
+pub fn Weights.execute(mut w: Weights, d: Device, g: h3graph.Graph, inputs: Map<str, Vec<f32>>, outputs: [h3graph.Buffer])
+    -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
+    provide { Collective.Local } { w.distributed(d,g,inputs,outputs)? }
+}
+
+pub fn Weights.distributed(mut w: Weights, d: Device, g: h3graph.Graph, inputs: Map<str, Vec<f32>>, outputs: [h3graph.Buffer])
+    -> Vec<Vec<f32>> needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
+    let (plan, limit) = w.admit(d, g, outputs)?
+    execute(d, w.files, mut w.cache, limit, g, plan, inputs, outputs)?
+}
+
+pub fn Weights.output(mut w: Weights, d: Device, g: h3graph.Graph, out: h3graph.Buffer)
+    -> Output needs { Gpu, Reader } fails { h3graph.Problem } {
+    let (plan, limit) = w.admit(d, g, [out])?
+    provide { Collective.Local } { retain(d, w.files, mut w.cache, limit, g, plan, out)? }
+}
+
+fn Weights.admit(mut w: Weights, d: Device, g: h3graph.Graph, outputs: [h3graph.Buffer])
+    -> (h3graph.Schedule, u64) needs { Gpu } fails { h3graph.Problem } {
+    if w.ctx != d.ctx { fail h3graph.Problem { message: "wrong device for resident weights" } }
+    let plan = g.schedule(outputs)?
+    let limit = room(d, plan, w.cache.bytes)?
+    if w.cache.bytes > limit { w.cache.purge(d.ctx) }
+    (move plan, limit)
+}

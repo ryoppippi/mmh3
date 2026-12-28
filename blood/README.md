@@ -1,0 +1,61 @@
+# mmh3 in Blood
+
+An experimental port of the mmh3 host program to Blood 0.0.25. It covers the image and video
+commands, the HTTP server, workers and the model tools. The Rust program remains the reference.
+
+The Metal kernels in `crates/mmh3-metal/kernels` and the Swift runtime beside them are shared with
+the Rust build. The port adds a few kernels of its own for audio, reference and upscaling layouts.
+A speed difference therefore comes from scheduling, loading and graph construction, not from a
+different matrix product.
+
+## Build and run
+
+Run from the repository root on an Apple silicon Mac with Metal tensor operations and Xcode.
+
+```sh
+export BLOOD=/path/to/blood-0.0.25/blood
+make -C blood app tools
+blood/build/mmh3-blood image --models models --prompt 'A red boat at a jetty.' --seed 1 --out boat.png
+blood/build/mmh3-blood generate --models models --schedule pih3 \
+  --dwd minimax_h3_pih3_2step_dwd.safetensors --width 640 --height 384 --frames 73 \
+  --prompt 'A red boat drifts down a river.' --seed 1 --out boat.mp4
+blood/build/mmh3-blood server --models models
+```
+
+Set `MMH3_ROOT` to the repository to start the program from another directory. `MMH3_READ_WORKERS`
+sets the number of checkpoint readers, from 1 to 64. On macOS, a non-empty `MMH3_NOCACHE` keeps
+checkpoint reads out of the page cache. Options and HTTP routes follow the Rust
+program. See [the documentation](../docs/README.md) for what they mean.
+
+## Tests
+
+```sh
+make -C blood check
+make -C blood test
+make -C blood metal-test
+make -C blood host-test
+```
+
+`test` needs ffmpeg on the `PATH`. `h3proof` explores every buffer schedule of up to five
+operations over three buffers and checks that each buffer is released once, after its last use.
+It says nothing about longer graphs, the kernels, or numerical accuracy.
+
+## What has been compared with Rust
+
+Measured on an Apple M5 Max with the INT8 checkpoints. Equality means identical decoded RGB, raw
+video frames and floating-point PCM.
+
+| Workload | Result |
+| --- | --- |
+| Two seeds at 2048 × 2048 in one batch | Equal |
+| Text and keyframe video, drafts | Equal |
+| FP32 reference image editing at 512 × 512 | Equal, including the latent |
+| Reference pictures, a first frame, a silent H.264 clip, 32 kHz stereo WAV or H.264 with uncompressed stereo audio at 320 × 192 | Equal in the tested cases |
+| AAC reference input | Differs. On macOS, AVFoundation and Symphonia can decode different PCM samples from the same file before inference. |
+| One worker, either language on either side | Equal |
+| Two participating workers | Equal with the same split. Splitting attention can change rounding relative to one worker. A Rust coordinator may drop an unrated Blood worker in a mixed pair. |
+| AAC in the final MP4 | Differs, since the encoders differ. The PCM before encoding is equal. |
+
+The two-worker runs used processes on one Mac. Speed across several machines, and speed and
+accuracy on NVIDIA hardware, have not been measured. The CUDA host code compiles on Linux ARM64
+and passes its tests without a GPU.

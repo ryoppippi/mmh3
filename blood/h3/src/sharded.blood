@@ -1,0 +1,179 @@
+namespace h3
+
+linear struct ActiveStep {
+    weights: h3gpu.Weights
+    mesh: Mesh
+    span: h3wire.ShardSpan
+    whole: bool
+    model: Denoiser
+    shape: h3layout.GenerationShape
+    layout: h3layout.PackedLayout
+    sparse: h3wire.SparseSettings
+    video_shift: f32
+    audio_shift: f32
+    steps: u32
+}
+
+linear struct StepState { session: Option<ActiveStep> = .None }
+
+fn dispose_session(move session: Option<ActiveStep>) needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Net } {
+    if move session is .Some(s) {
+        let ActiveStep { weights, mesh, .. } = move s
+        close_mesh(move mesh)
+        h3gpu.Weights.close(move weights)
+    }
+}
+
+fn release_sessions(move state: std.sync.Shared<std.sync.Mutex<StepState>>) needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Net } {
+    std.sync.Shared.release_mutex_with(move state, { move s =>
+        let StepState { session } = move s
+        dispose_session(move session)
+    })
+}
+
+fn resolve_digest(models: str, dirs: [str], wanted: u64) -> str needs { std.sys.Fs } fails { h3net.Remote } {
+    if wanted == 0 { fail invalid_work("a step needs a checkpoint identity") }
+    for folder in dirs {
+        let base = std.path.join(models,folder)
+        let contents = std.sys.Fs.list(base) ?? continue
+        for entry in contents {
+            if !entry.name.ends_with(".safetensors") { continue }
+            let path = std.path.join(base,entry.name)
+            let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? continue
+            if info.kind != .File { continue }
+            let (digest,_) = identify(path) ?? continue
+            if digest == wanted { return path }
+        }
+    }
+    fail invalid_work("worker has no matching checkpoint")
+}
+
+fn session_options(models: str, request: h3wire.OpenSession, shape: h3layout.GenerationShape) -> h3cli.Options
+    needs { std.sys.Fs } fails { h3net.Remote } {
+    if request.checkpoint.role != "dit.h3" || request.precision != 0 || request.steps == 0 || request.steps > 10000 {
+        fail invalid_work("invalid step count, precision or model role")
+    }
+    if request.shift_video <= 0.0 || !request.shift_video.is_finite() || request.shift_audio <= 0.0 || !request.shift_audio.is_finite() {
+        fail invalid_work("invalid diffusion shifts")
+    }
+    let o = h3cli.Options {
+        command: "generate", out: "", steps: request.steps.to_u64(), width: shape.width, height: shape.height, frames: shape.frames,
+        shift_video: request.shift_video, shift_audio: request.shift_audio, schedule: "uniform",
+        dit: resolve_digest(models,["diffusion_models"],request.checkpoint.digest)?,
+        attention: match request.sparse.method {
+            h3wire.SOL => "sol"
+            h3wire.VSA => "vsa"
+            h3wire.DENSE => "dense"
+            _ => fail invalid_work("unknown sparse attention method")
+        }
+    }
+    if request.adapters.len() > 2 { fail invalid_work("expected at most one patch and one LoRA") }
+    for i in 0..request.adapters.len() {
+        let a = request.adapters[i]
+        if !a.strength.is_finite() || a.mode != h3wire.ADAPTER { fail invalid_work("invalid adapter mode or strength") }
+        let path = resolve_digest(models,["patches","loras"],a.digest)?
+        if i == 0 && a.strength == 1.0 { o.patch = move path }
+        else if o.lora.is_empty() { o.lora = move path; o.lora_strength = a.strength }
+        else { fail invalid_work("the first of two adapters must have unit strength") }
+    }
+    o
+}
+
+fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str, address: std.sys.SocketAddr, request: h3wire.OpenSession, data: [u8]) -> h3wire.SessionReady
+    needs { std.sys.Net, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3net.Remote } {
+    if state.session.is_some() { fail invalid_work("worker already has an active session") }
+    if request.ranks > 1 && request.sparse.method != h3wire.DENSE { fail invalid_work("multiple ranks require dense attention") }
+    let (shape,prompt,conditions) = decode_session_inputs(request,data) ?? fail invalid_work("invalid model inputs")
+    let o = session_options(models,request,shape)?
+    let layout = conditions.layout(shape,request.context_shape[0].to_u64()) ?? fail invalid_work("invalid step layout")
+    let weights = h3gpu.Weights.new(d,h3gpu.Files.new())
+    errdefer h3gpu.Weights.close(move weights)
+    let dit = try {
+        prepare_model(d,mut weights,o,shape,prompt)?
+    } catch {
+        h3graph.Problem { message } => fail invalid_work("cannot prepare diffusion model: $message")
+        std.sys.IoError { .. } => fail invalid_work("diffusion checkpoint unavailable")
+        std.Malformed { .. } => fail invalid_work("invalid diffusion checkpoint")
+    }
+    if dit.model.sigmas.len() >= 2 { fail invalid_work("worker needs a video diffusion checkpoint") }
+    let shard = h3shard.Shard.from_wire(request.rank,request.ranks,request.shard,layout.len(),dit.model.heads) ??
+        fail invalid_work("invalid rank assignment")
+    if !shard.is_whole() && shard.spans[0].tokens[1].to_u64() < layout.segment(.Text).end {
+        fail invalid_work("the first rank must hold all text rows")
+    }
+    let mesh = open_mesh(shard,dit.model.width,token,address)?
+    errdefer close_mesh(move mesh)
+    let offer = mesh_offer(mesh)?
+    dit.conditions = move conditions
+    let active = ActiveStep { mesh: move mesh, span: shard.own(), whole: shard.is_whole(), weights: move weights, model: move dit, shape, layout: move layout,
+        sparse: request.sparse, video_shift: request.shift_video, audio_shift: request.shift_audio, steps: request.steps }
+    dispose_session(std.mem.replace(mut state.session,.Some(move active)))
+    offer
+}
+
+fn join_session(mut held: StepState, table: h3wire.SessionTable) needs { std.sys.Net, std.sys.Dns, h3gpu.Gpu, h3gpu.Disk } fails { h3net.Remote } {
+    let .Some(active) = held.session.take() else { fail invalid_work("no active session") }
+    defer dispose_session(std.mem.replace(mut held.session,.Some(move active)))
+    join_mesh(mut active.mesh,table)?
+}
+
+priv layer Peers(mesh: Mesh): h3gpu.Collective needs { std.sys.Net } {
+    fn gather(values: [u8], scales: [u8]) -> (Vec<u8>,Vec<u8>) fails { h3graph.Problem } {
+        try { gather_rows(mesh,values,scales)? } catch {
+            h3net.Remote { message } => fail h3graph.Problem { message }
+        }
+    }
+    fn scatter(values: [u8]) -> Vec<u8> fails { h3graph.Problem } {
+        try { scatter_heads(mesh,values)? } catch {
+            h3net.Remote { message } => fail h3graph.Problem { message }
+        }
+    }
+}
+
+fn session_attention(s: h3wire.SparseSettings, i: u32, steps: u32, tokens: u64)
+    -> Option<h3layout.SparseMethod> fails { h3net.Remote } {
+    if !s.start_fraction.is_finite() || s.start_fraction < 0.0 || s.start_fraction > 1.0 ||
+        !s.tau.is_finite() || !s.vsa_sparsity.is_finite() || s.vsa_sparsity < 0.0 || s.vsa_sparsity > 1.0 {
+        fail invalid_work("invalid sparse settings")
+    }
+    if i.to_f32() < s.start_fraction * steps.to_f32() || tokens < s.min_tokens.to_u64() { return .None }
+    match s.method {
+        h3wire.SOL => .Some(.Sol { tau: s.tau })
+        h3wire.VSA => .Some(.Vsa { sparsity: s.vsa_sparsity })
+        _ => .None
+    }
+}
+
+fn do_step(mut s: ActiveStep, d: h3gpu.Device, step: h3wire.StepShard, data: [u8]) -> h3net.Output<h3wire.VelocityPart>
+    needs { std.sys.Net, h3gpu.Gpu, h3gpu.Reader } fails { h3net.Remote } {
+    if !step.sigma.is_finite() || step.sigma < 0.0 || step.sigma > 1.0 || step.step >= s.steps { fail invalid_work("out of range sampler step") }
+    let split = 24*s.shape.latent_frames*(s.shape.height/16)*(s.shape.width/16)*4
+    if data.len() != split + s.shape.audio_frames*64*4 { fail invalid_work("wrong number of latent bytes") }
+    let samples = Samples { video: from_wire(data[0..split])?, audio: from_wire(data[split..])?, features: [] }
+    let cfg = Step { sigma: step.sigma, next: 0.0, video_shift: s.video_shift, audio_shift: s.audio_shift, half: d.fast,
+        sparse: session_attention(s.sparse,step.step,s.steps,s.layout.len())? }
+    let tr = Trajectory { seed: 0, rng: h3sampler.NormalSampler.new(0), samples: move samples }
+    if !s.whole { cfg.rank = .Some(s.span) }
+    let (rows,outputs) = provide { Peers(s.mesh) } {
+        try {
+            s.model.predict(d,mut s.weights,s.shape,s.layout,cfg,[move tr],s.steps > 1)?
+        } catch {
+            h3graph.Problem { message } => fail invalid_work("diffusion step failed: $message")
+        }
+    }
+    let v = if rows.weights.is_empty() { [] } else { weighted_rows(rows,outputs) ?? fail invalid_work("incomplete model output") }
+    let a = if outputs.len() > rows.weights.len() { outputs[outputs.len()-1].clone() } else { [] }
+    let part = h3shard.VelocityRows { first: s.span.tokens[0].to_u64(), end: s.span.tokens[1].to_u64(), video: move v, audio: move a }
+    let value = part.descriptor() ?? fail invalid_work("invalid velocity shape")
+    let payload = part.payload() ?? fail invalid_work("invalid velocity")
+    h3net.Output { value, payload }
+}
+
+
+
+fn current_step(mut held: StepState, card: h3gpu.Device, request: h3wire.StepShard, latents: [u8])
+    -> h3net.Output<h3wire.VelocityPart> needs { std.sys.Net, h3gpu.Gpu, h3gpu.Reader, h3gpu.Disk } fails { h3net.Remote } {
+    let .Some(active) = held.session.take() else { fail invalid_work("no active session") }
+    defer dispose_session(std.mem.replace(mut held.session,.Some(move active)))
+    do_step(mut active,card,request,latents)?
+}

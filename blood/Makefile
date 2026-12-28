@@ -1,0 +1,93 @@
+BLOOD ?= blood
+PYTHON ?= python3
+NVCC ?= nvcc
+CUDA_HOME ?= /usr/local/cuda
+CUDA_ARCH ?= sm_80
+OUT ?= build
+GPU := engine/models/h3gpu
+RUNTIME := $(GPU)/lib/libmmh3gpu.a
+METAL := ../crates/mmh3-metal
+CUDA := h3cuda/graph
+MODEL_OPS := $(METAL)/kernels/ops.metal engine/models/h3audio/prepare.metal \
+             engine/models/h3reference/prepare.metal engine/models/h3upscale/layout.metal
+HOST_TESTS := h3numeric h3graph h3cpu h3linear h3attn h3vae h3dwd h3audio h3qwen h3reference h3upscale \
+              h3veda h3file h3sampler h3layout h3cli h3wire h3picture h3tokens h3net h3server \
+              h3media h3codec h3shard h3proof h3tools h3
+
+.PHONY: all app tools check test host-test probe
+all: app tools
+
+app: $(RUNTIME) codecs | $(OUT)
+	$(BLOOD) build h3.main --release -o "$(OUT)/mmh3-blood"
+
+tools: $(RUNTIME) codecs | $(OUT)
+	$(BLOOD) build h3tools.main --release -o "$(OUT)/mmh3-tools-blood"
+
+.PHONY: codecs
+codecs:
+	$(MAKE) -C engine/models/h3codec
+
+check:
+	$(BLOOD) check
+	$(BLOOD) lint
+
+test: $(RUNTIME) codecs
+	$(BLOOD) test $(HOST_TESTS) --timeout 180
+
+host-test: | $(OUT)
+	$(MAKE) -C engine/models/h3codec test-abi test-native
+	$(CXX) -std=c++17 -Wall -Wextra -Werror $(CUDA)/tests/video.cpp -o $(OUT)/video-test
+	$(OUT)/video-test
+	mkdir -p $(OUT)/host-ops
+	$(PYTHON) $(CUDA)/ops/generate.py $(OUT)/host-ops/ops.cu
+	$(CXX) -std=c++17 -I$(CUDA)/ops/tests -I$(OUT)/host-ops $(CUDA)/ops/tests/host.cpp -o $(OUT)/ops-test
+	$(OUT)/ops-test
+	BLOOD="$(BLOOD)" bash h3cuda/test-host.sh
+	BLOOD="$(BLOOD)" bash h3rdma/test-host.sh
+
+probe: $(RUNTIME) | $(OUT)
+	$(BLOOD) build h3gpu.probe.main --release -o "$(OUT)/probe"
+	"$(OUT)/probe" $(METAL)/kernels/ops.metal $(METAL)/kernels/matmul.metal
+
+$(OUT) $(GPU)/lib:
+	mkdir -p "$@"
+
+ifeq ($(shell uname -s),Darwin)
+.PHONY: metal-test
+metal-test: | $(OUT)
+	xcrun swiftc -target "$(shell uname -m)-apple-macosx15.0" -parse-as-library -O \
+	    $(METAL)/native/runtime.swift $(GPU)/storage.swift $(GPU)/tests/StorageLifetime.swift \
+	    -o "$(OUT)/storage-lifetime"
+	"$(OUT)/storage-lifetime"
+
+$(RUNTIME): $(METAL)/native/runtime.swift $(GPU)/storage.swift | $(GPU)/lib
+	xcrun swiftc -target "$(shell uname -m)-apple-macosx15.0" -parse-as-library \
+	    -emit-library -static -O -module-name H3GraphRuntime $^ -o "$@"
+else
+export LIBRARY_PATH := $(CUDA_HOME)/lib64:$(LIBRARY_PATH)
+NVFLAGS := -std=c++17 -O2 -arch=$(CUDA_ARCH) -Xcompiler=-fPIC
+OBJ := $(OUT)/$(CUDA_ARCH)
+OBJECTS := $(addprefix $(OBJ)/,runtime.o ops.o attention.o gemm.o video.o)
+
+$(OBJ):
+	mkdir -p "$@"
+
+$(OUT)/ops.cu: $(CUDA)/ops/generate.py $(wildcard $(CUDA)/ops/*.cuh) $(MODEL_OPS) | $(OUT)
+	$(PYTHON) $(CUDA)/ops/generate.py "$@"
+
+$(OBJ)/ops.o: $(OUT)/ops.cu | $(OBJ)
+	$(NVCC) $(NVFLAGS) -c "$<" -o "$@"
+
+$(OBJ)/attention.o: $(CUDA)/attention/attention.cu | $(OBJ)
+	$(NVCC) $(NVFLAGS) -c "$<" -o "$@"
+
+$(OBJ)/gemm.o: $(CUDA)/gemm/gemm.cu | $(OBJ)
+	$(NVCC) $(NVFLAGS) -c "$<" -o "$@"
+
+$(OBJ)/%.o: $(CUDA)/%.cu $(CUDA)/launch.h $(CUDA)/video.h | $(OBJ)
+	$(NVCC) $(NVFLAGS) -c "$<" -o "$@"
+
+.PHONY: force
+$(RUNTIME): $(OBJECTS) force | $(GPU)/lib
+	$(AR) rcs "$@" $(OBJECTS)
+endif

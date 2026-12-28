@@ -1,0 +1,117 @@
+namespace h3
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path,std.bytes.of_str(text))?
+}
+
+// Fs.write swaps in a new file, so writing over one takes a descriptor.
+fn overwrite(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path,.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,bytes)?
+}
+
+test "a resident DiT is identified by its files, their roles and the LoRA strength" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dit = temp.join("dit")?
+        let extra = temp.join("extra")?
+        put(dit,"dit")?
+        put(extra,"extra")?
+        let o = h3cli.Options { command: "image", out: "", dit: dit.clone() }
+        let plain = model_identity(o)?
+        o.seed = 7
+        o.prompt = "another"
+        o.lora_strength = 0.5
+        assert same_model(plain,model_identity(o)?)
+        o.patch = extra.clone()
+        let patched = model_identity(o)?
+        o.patch = ""
+        o.lora = extra.clone()
+        let tuned = model_identity(o)?
+        assert !same_model(plain,patched) && !same_model(patched,tuned)
+        o.lora_strength = 1.0
+        assert !same_model(tuned,model_identity(o)?)
+        o.lora = ""
+        o.veda_predictor = extra.clone()
+        assert same_model(plain,model_identity(o)?)
+        o.attention = "veda"
+        assert !same_model(plain,model_identity(o)?)
+        std.sys.Fs.remove(dit)?
+        assert (try model_identity(o)).is_err()
+    }
+}
+
+test "a replaced model file is told apart from an overwritten one" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("model")?
+        let next = temp.join("next")?
+        put(path,"first")?
+        let files: Vec<ModelFile> = [model_file("dit",path)?]
+        assert file_change(files) == .Unchanged
+        require_unchanged(files)?
+        put(next,"other")?
+        std.sys.Fs.rename(next,path)?
+        assert file_change(files) == .Replaced
+        assert (try require_unchanged(files)).is_err()
+        files = [model_file("dit",path)?]
+        overwrite(path,std.bytes.of_str("longer than before"))?
+        assert file_change(files) == .Rewritten
+        std.sys.Fs.remove(path)?
+        assert file_change(files) == .Replaced
+    }
+}
+
+test "an encoded prompt is reused only for the same words, media, precision and encoder" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path().clone()
+        std.sys.Fs.make_dir_all("$root/crates/mmh3-core/src/tokenizer")?
+        put("$root/crates/mmh3-core/src/tokenizer/merges.txt","merges")?
+        let encoder = temp.join("encoder")?
+        put(encoder,"encoder")?
+        let o = h3cli.Options { command: "image", out: "", prompt: "a cat", text_encoder: encoder.clone() }
+        let media = Media {}
+        let first = prompt_identity(o,root,media)?
+        o.seed = 9
+        o.steps = 4
+        assert same_prompt(first,prompt_identity(o,root,media)?)
+
+        let grid = h3picture.VisionGrid { height: 2, width: 4 }
+        media.order.push(.Picture(grid))
+        media.patches.push(VisionInput { grid, patches: [0.0,1.0] })
+        let pictured = prompt_identity(o,root,media)?
+        assert !same_prompt(first,pictured)
+        media.patches[0].patches[1] = 1.5
+        assert !same_prompt(pictured,prompt_identity(o,root,media)?)
+
+        let plain = Media {}
+        o.attention_precision = "fp32"
+        assert !same_prompt(first,prompt_identity(o,root,plain)?)
+        o.attention_precision = ""
+        o.command = "generate"
+        assert !same_prompt(first,prompt_identity(o,root,plain)?)
+        o.command = "image"
+        o.prompt = "a dog"
+        assert !same_prompt(first,prompt_identity(o,root,plain)?)
+        o.prompt = "a cat"
+        put(encoder,"another encoder")?
+        assert !same_prompt(first,prompt_identity(o,root,plain)?)
+
+        o.workers.push(h3cli.Machine { local: false, address: "host" })
+        let remote = prompt_identity(o,root,plain)?
+        assert remote.is_none() && !same_prompt(remote,remote)
+    }
+}
+
+test "a stage beside the DiT gets what the budget or the device leaves" {
+    assert remaining_memory(100,0,30) == 70
+    assert remaining_memory(100,50,30) == 20
+    assert remaining_memory(100,500,30) == 70
+    assert remaining_memory(100,20,30) == 0
+    assert remaining_memory(0,0,30) == 0
+}

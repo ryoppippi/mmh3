@@ -1,0 +1,308 @@
+namespace h3net
+
+priv fn fixture_checkpoint() -> h3wire.Checkpoint {
+    h3wire.Checkpoint { role: "fixture", digest: 77 }
+}
+
+priv fn fixture_session() -> h3wire.OpenSession {
+    h3wire.OpenSession {
+        checkpoint: fixture_checkpoint(), ranks: 1, rank: 0, video_shape: [1, 1, 1, 1],
+        audio_shape: [0, 0, 0], context_shape: [1, 1], shift_video: 1.0, shift_audio: 1.0,
+        steps: 1, sparse: h3wire.SparseSettings { method: 0, tau: 0.0, vsa_sparsity: 0.0, start_fraction: 0.0, min_tokens: 0 },
+        precision: 0, conditions: [], adapters: [], shard: [], run: 1, processes: [0],
+    }
+}
+
+priv fn fixture_region(kind: u32, bytes: u64) -> h3wire.RemoteRegion {
+    h3wire.RemoteRegion { owner: 0, kind, peer: 0, address: 0, bytes, keys: [] }
+}
+
+priv fn fixture_offer() -> h3wire.SessionReady {
+    h3wire.SessionReady { listen_port: 40123, regions: [fixture_region(6, 56), fixture_region(7, 28)] }
+}
+
+priv fn fixture_table() -> h3wire.SessionTable {
+    h3wire.SessionTable { listens: [h3wire.PeerListen { rank: 0, address: "127.0.0.1:40123" }], regions: fixture_offer().regions }
+}
+
+priv layer Fixture(closes: std.sync.Channel<bool>): Model {
+    fn select(device: u32, consistent: bool) -> h3wire.Welcome fails { Remote } {
+        if device != 0 || !consistent { fail Remote { message: "invalid selection" } }
+        h3wire.Welcome {
+            backend: h3wire.BACKEND_METAL, device: "fixture", memory_bytes: 0,
+            capabilities: 15, transports: h3wire.TRANSPORT_TCP, speed: .None,
+            checkpoints: [fixture_checkpoint()], rdma: [], protocol: h3wire.PROTOCOL,
+            devices: 1, card: 0, process: 0,
+        }
+    }
+    fn prepare(checkpoint: h3wire.Checkpoint) { assert checkpoint.digest == 77 }
+    fn encode_text(request: h3wire.EncodeText) -> Output<h3wire.TextStates> fails { Remote } {
+        if request.ids.len() == 0 { fail Remote { message: "empty prompt" } }
+        Output { value: h3wire.TextStates { tokens: 1, hidden: 1 }, payload: [0, 0, 128, 63] }
+    }
+    fn decode_audio(request: h3wire.DecodeAudio, latent: [u8]) -> Output<h3wire.Samples> {
+        assert request.checkpoint.digest == 77 && latent[2] == 128
+        Output { value: h3wire.Samples { shape: [1] }, payload: [0, 0, 0, 64] }
+    }
+    fn decode_video(request: h3wire.DecodeVideo, latent: [u8]) -> Vec<u8> {
+        assert request.chunk == 7 && latent[3] == 63
+        [7, 8, 9]
+    }
+    fn decode_whole(request: h3wire.DecodeVideo, latent: [u8]) -> Output<h3wire.Frames> {
+        assert request.chunk == 7 && latent[3] == 63
+        Output { value: h3wire.Frames { frames: 1, height: 2, width: 2 }, payload: [1, 2, 3, 4, 5, 6] }
+    }
+    fn open(request: h3wire.OpenSession, context: [u8]) -> h3wire.SessionReady {
+        assert request.rank == 0 && context[4] == 1
+        fixture_offer()
+    }
+    fn join(table: h3wire.SessionTable) fails { Remote } {
+        let got = h3wire.encode_session_table(table) ?? fail Remote { message: "bad table" }
+        let sent = h3wire.encode_session_table(fixture_table()) ?? fail Remote { message: "bad table" }
+        assert got == sent
+    }
+    fn step(request: h3wire.StepShard, latents: [u8]) -> Output<h3wire.VelocityPart> {
+        assert request.step == 0 && latents[3] == 63
+        Output {
+            value: h3wire.VelocityPart { first_row: 0, last_row: 1, video_values: 1, audio_values: 0 },
+            payload: [0, 0, 0, 64],
+        }
+    }
+    fn close() { assert closes.try_send(true).is_ok() }
+}
+
+priv fn local(port: u16) -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+}
+
+priv fn greeting(token: str) -> h3wire.Hello {
+    h3wire.Hello { leader: "test", token: token.clone(), rdma: [], protocol: h3wire.PROTOCOL, consistent: true, device: 0 }
+}
+
+priv fn exercise(address: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Clock } fails { Remote, std.Malformed, std.sys.IoError } {
+    let w = connect(address, greeting("test"), 16777216)?
+    defer disconnect(move w)?
+    assert w.welcome.device == "fixture"
+    let _ = ping(mut w)?
+    assert bandwidth(mut w, 4194305)? > 0.0
+    prepare(mut w, fixture_checkpoint())?
+    let refused = try {
+        let _ = encode_text(mut w, h3wire.EncodeText { checkpoint: fixture_checkpoint(), ids: [] })?
+        false
+    } catch {
+        Remote { message } => message == "empty prompt",
+        _ => ?,
+    }
+    assert refused
+    let text = encode_text(mut w, h3wire.EncodeText { checkpoint: fixture_checkpoint(), ids: [42] })?
+    let latent = text.body[text.position..]
+    let audio = decode_audio(mut w, h3wire.DecodeAudio { checkpoint: fixture_checkpoint(), shape: [1, 1, 1] }, latent)?
+    assert audio.body[audio.position + 3] == 64
+    let video = h3wire.DecodeVideo {
+        checkpoint: fixture_checkpoint(), chunk: 7, tile_size: 0, tile_overlap: 0, shape: [1, 1, 1, 1], hand_over: false,
+    }
+    let canvas = decode_video(mut w, video, latent)?
+    assert canvas.body[canvas.position] == 7
+    let frames = decode_whole(mut w, video, latent)?
+    assert frames.body[frames.position + 5] == 6
+    let open = fixture_session()
+    open_session(mut w, open, [0, 0, 128, 63, 1])?
+    exchange_links(mut w)?
+    assert h3wire.encode_session_ready(ready(mut w)?)? == h3wire.encode_session_ready(fixture_offer())?
+    send_table(mut w, fixture_table())?
+    step_shard(mut w, h3wire.StepShard { step: 0, sigma: 1.0 }, latent)?
+    let part = velocity(mut w)?
+    assert part.body[part.position + 3] == 64
+    close_session(mut w)?
+    let _ = ping(mut w)?
+}
+
+test "TCP leader and worker" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        let address = local(std.sys.Net.local_port(listener)?)
+        scope {
+            let client = fork { let ok: Option<()> = try exercise(address); ok.is_some() }
+            let closes = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move closes)
+            provide { Fixture(closes) } {
+                let served: Option<()> = try serve_one(listener, "test", 16777216)
+                assert served.is_some()
+            }
+            assert std.tasks.Task.join_ok(move client)
+        }
+    }
+}
+
+test "TCP peer join and writes" {
+    provide { std.sys.Host } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        let sender = dial_peer(local(std.sys.Net.local_port(listener)?), 0, "test")?
+        defer std.sys.Net.close(move sender)?
+        let receiver = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move receiver)?
+        assert identify_peer(receiver, 1, "test")? == 0
+        let write = h3wire.ShardWrite { to: 1, kind: 3, peer: 0, offset: 7, bytes: 2, last: 1 }
+        send_write(sender, write, [11, 22], 100)?
+        let got = receive_write(receiver, 1, 100)?
+        assert got.value.offset == 7 && got.body[got.position + 1] == 22
+    }
+}
+
+test "TCP refuses wrong token, wrong protocol and unauthenticated ping" {
+    let closes = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move closes)
+    provide { std.sys.Host, Fixture(closes) } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        for i in 0..3 {
+            let client = std.sys.Net.connect(local(std.sys.Net.local_port(listener)?), .None)?
+            defer std.sys.Net.close(move client)?
+            if i == 2 {
+                send(client, .Ping, 45, [], [], 100)?
+            } else {
+                let hello = greeting(if i == 0 { "wrong" } else { "test" })
+                if i == 1 { hello.protocol = 4 }
+                send(client, .Hello, 45, h3wire.encode_hello(hello)?, [], 100)?
+            }
+            serve_one(listener, "test", 100)?
+            let rejected = try {
+                let _ = expect(client, .Welcome, 45, 100)?
+                false
+            } catch {
+                Remote { message } => message.len() > 0,
+                _ => ?,
+            }
+            assert rejected
+        }
+    }
+}
+
+test "TCP rejects mismatched replies, oversized headers and short bodies" {
+    provide { std.sys.Host } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        for i in 0..3 {
+            let client = std.sys.Net.connect(local(std.sys.Net.local_port(listener)?), .None)?
+            defer std.sys.Net.close(move client)?
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close(move peer)?
+            let header = h3wire.Header { kind: .Pong, request: if i == 0 { 3 } else { 2 }, length: if i == 1 { 1000 } else { 2 } }
+            let bytes = h3wire.encode_header(header)
+            std.sys.Net.send(peer, bytes[..5])?
+            std.sys.Net.send(peer, bytes[5..])?
+            std.sys.Net.send(peer, [1])?
+            if i != 2 { std.sys.Net.send(peer, [2])? }
+            std.sys.Net.shutdown_write(peer)?
+            let rejected = try {
+                let _ = expect(client, .Pong, 2, 10)?
+                false
+            } catch {
+                std.Malformed { at } => at == if i == 2 { 1 } else { 0 },
+                _ => ?,
+            }
+            assert rejected
+        }
+    }
+}
+
+test "a TCP rank offers its own regions without remote memory" {
+    check_offer(fixture_offer(), 0)?
+    assert (try check_offer(fixture_offer(), 1)).is_err()
+    for i in 0..3 {
+        let offer = fixture_offer()
+        match i {
+            0 => { offer.listen_port = 65536 }
+            1 => { offer.regions[1].address = 4096 }
+            _ => { offer.regions[1].keys.push(7) }
+        }
+        assert (try check_offer(offer, 0)).is_err()
+    }
+}
+
+test "tensor lengths cannot wrap" {
+    let states = h3wire.TextStates { tokens: std.u64.MAX, hidden: 2 }
+    assert (try states_size(states)) is .Err(_)
+    let frames = h3wire.Frames { frames: std.u32.MAX, height: 65536, width: 65536 }
+    assert (try frames_size(frames)) is .Err(_)
+    let part = h3wire.VelocityPart { first_row: 0, last_row: 1, video_values: std.u64.MAX, audio_values: 1 }
+    assert (try velocity_size(part)) is .Err(_)
+}
+
+priv fn rejection(fd: std.os.Fd, id: u64) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    try {
+        let _ = expect(fd, .Error, id, CONTROL_LIMIT)?
+        ""
+    } catch {
+        Remote { message } => message,
+        _ => ?,
+    }
+}
+
+priv fn multiplex(address: std.sys.SocketAddr, cancel: std.tasks.CancelToken, closes: std.sync.Channel<bool>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Remote, std.Malformed, std.sys.IoError } {
+    let idle = connect(address, greeting("test"), 16777216)?
+    defer disconnect(move idle)?
+    let bad = std.sys.Net.connect(address, .None)?
+    defer std.sys.Net.close(move bad)?
+    send(bad, .Hello, 1, h3wire.encode_hello(greeting("wrong"))?, [], CONTROL_LIMIT)?
+    assert rejection(bad, 1)? == "the token does not match"
+    exercise(address)?
+    assert closes.try_recv().is_ok()
+    let other = connect(address, greeting("test"), 16777216)?
+    defer disconnect(move other)?
+    let prompt = h3wire.EncodeText { checkpoint: fixture_checkpoint(), ids: [42] }
+    let empty = h3wire.EncodeText { checkpoint: fixture_checkpoint(), ids: [] }
+    send(idle.fd, .EncodeText, 2, h3wire.encode_encode_text(prompt)?, [], CONTROL_LIMIT)?
+    send(other.fd, .EncodeText, 2, h3wire.encode_encode_text(empty)?, [], CONTROL_LIMIT)?
+    assert rejection(other.fd, 2)? == "empty prompt"
+    let states = expect(idle.fd, .TextStates, 2, CONTROL_LIMIT)?
+    assert h3wire.decode_text_states(states)?.value.tokens == 1
+    for i in 0..2 {
+        let owner = connect(address, greeting("test"), 16777216)?
+        defer disconnect(move owner)?
+        open_session(mut owner, fixture_session(), [0, 0, 128, 63, 1])?
+        exchange_links(mut owner)?
+        let _ = ready(mut owner)?
+        if i == 0 {
+            open_session(mut other, fixture_session(), [0, 0, 128, 63, 1])?
+            assert rejection(other.fd, 0)? == "shard session already active"
+            assert closes.try_recv().is_err()
+            send(owner.fd, .Ping, 0, [], [], CONTROL_LIMIT)?
+        } else {
+            std.sys.Net.shutdown_write(owner.fd)?
+        }
+        assert read_bytes(owner.fd, 1, true)?.is_empty()
+        assert closes.try_recv().is_ok()
+    }
+    open_session(mut idle, fixture_session(), [0, 0, 128, 63, 1])?
+    exchange_links(mut idle)?
+    let _ = ready(mut idle)?
+    cancel.cancel()
+}
+
+test "TCP multiplexes idle clients and closes only the owning session" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        let address = local(std.sys.Net.local_port(listener)?)
+        let closes = std.sync.Channel.new<bool>(4)
+        defer std.sync.Channel.release(move closes)
+        scope {
+            let cancel = std.tasks.scope_token()
+            let client = fork {
+                defer cancel.cancel()
+                let ok: Option<()> = try multiplex(address, cancel, closes)
+                ok.is_some()
+            }
+            provide { Fixture(closes) } {
+                let served: Option<()> = try serve_many(listener, "test", 16777216)
+                assert served.is_none()
+            }
+            assert std.tasks.Task.join_ok(move client)
+            assert closes.try_recv().is_ok()
+            assert closes.try_recv().is_err()
+        }
+    }
+}

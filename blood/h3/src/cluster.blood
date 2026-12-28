@@ -1,0 +1,88 @@
+namespace h3
+
+fn endpoint(value: str) -> std.sys.SocketAddr needs { std.sys.Dns } fails { h3graph.Problem } {
+    let address: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(value)?) } catch { std.Malformed { .. } => .None }
+    if address is .Some(a) { return a }
+    let ip: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(value)?) } catch { std.Malformed { .. } => .None }
+    if ip is .Some(i) { return std.sys.SocketAddr.from_ip(i,h3net.DEFAULT_PORT) }
+    let parts = value.split(":")
+    if parts.len() > 2 || parts[0].is_empty() { fail h3graph.Problem { message: "invalid worker address" } }
+    let port = if parts.len() == 2 {
+        std.num.parse_u16(parts[1]) ?? fail h3graph.Problem { message: "invalid worker port" }
+    } else { h3net.DEFAULT_PORT }
+    if parts[0] == "localhost" { return std.sys.SocketAddr.localhost(port) }
+    let ips = std.sys.Dns.resolve(parts[0]) ?? fail h3graph.Problem { message: "cannot resolve worker address" }
+    if ips.len() == 0 { fail h3graph.Problem { message: "worker address has no IP" } }
+    let found = std.sys.IpAddr.parse(ips[0]) ?? fail h3graph.Problem { message: "invalid IP for worker" }
+    std.sys.SocketAddr.from_ip(found,port)
+}
+
+fn connect_worker(value: str, token: str, consistent: bool, slot: u32) -> h3net.Worker
+    needs { std.sys.Dns, std.sys.Net } fails { std.sys.IoError, std.Malformed, h3net.Remote, h3graph.Problem } {
+    let hello = h3wire.Hello { leader: "mmh3-blood", token: token.clone(), rdma: [], protocol: h3wire.PROTOCOL, consistent, device: slot }
+    h3net.connect(endpoint(value)?, hello, h3net.BODY_LIMIT)?
+}
+
+fn probe_worker(value: str, token: str)
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, h3net.Remote, h3graph.Problem } {
+    let w = connect_worker(value,token,false,0)?
+    defer h3net.disconnect(move w)?
+    let ping = h3net.ping(mut w)?
+    let speed = h3net.bandwidth(mut w,4194304)?
+    std.sys.Stdio.write_out("$value ${w.welcome.device} capabilities ${w.welcome.capabilities}, ping $ping ns, $speed GB/s\n")?
+    for f in w.welcome.checkpoints { std.sys.Stdio.write_out("${f.role} ${f.digest}\n")? }
+}
+
+fn worker_cli(root: str, args: [str])
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+    fails { h3graph.Problem, h3net.Remote, std.sys.IoError, std.Malformed } {
+    let m = Map.new<str,str>()
+    let i: u64 = 0
+    while i < args.len() {
+        let key = args[i]
+        if i+1 >= args.len() || m.contains(key) { fail h3graph.Problem { message: "each worker option needs one value" } }
+        match key {
+            "--models" | "--listen" | "--probe" | "--token" | "--vram-budget" | "--idle-unload" | "--transport" | "--devices" =>
+                { m.insert(key.clone(),args[i+1].clone()) }
+            _ => fail h3graph.Problem { message: "unknown worker option $key" }
+        }
+        i += 2
+    }
+    let token = if m.lookup("--token") is .Some(path) {
+        let raw = std.sys.Fs.read_text(path) ?? fail h3graph.Problem { message: "cannot read token file" }
+        if raw.trim().is_empty() { fail h3graph.Problem { message: "empty token file" } }
+        raw.trim().clone()
+    } else { "" }
+    let transport = m.get("--transport") ?? "auto"
+    if transport != "auto" && transport != "socket" { fail h3graph.Problem { message: "expected auto or socket transport" } }
+    std.sys.Process.ignore_sigpipe()
+    if m.lookup("--probe") is .Some(peer) { probe_worker(peer,token)?; return }
+    if (m.get("--devices") ?? "0") != "0" { fail h3graph.Problem { message: "no such device slot" } }
+    let models = m.get("--models") ?? (std.sys.Env.var("MMH3_MODELS") ?? "")
+    if models.is_empty() { fail h3graph.Problem { message: "expected --models or MMH3_MODELS" } }
+    let listen = m.get("--listen") ?? "127.0.0.1:7833"
+    let address = endpoint(listen)?
+    let budget = std.num.parse_f32(m.get("--vram-budget") ?? "0") ?? fail h3graph.Problem { message: "invalid memory budget" }
+    let _ = std.num.parse_u64(m.get("--idle-unload") ?? "0") ?? fail h3graph.Problem { message: "invalid idle interval" }
+    let pid = std.sys.Random.bytes(8) ?? fail h3graph.Problem { message: "unable to identify worker" }
+    let process = std.bytes.load_u64_le(pid,0)
+    let card = device(root)?
+    defer h3gpu.Device.close(move card)
+    card.limit(budget)?
+    let listener = h3net.listen(address)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("worker listening on ${address.ip().text()}:${std.sys.Net.local_port(listener)?}")
+    let offers = catalogue(models)?
+    provide { Inference(card,models,offers,process,token,address) } {
+        h3net.serve_many(listener,token,h3net.BODY_LIMIT)?
+    }
+}
+
+test "worker addresses preserve explicit ports and local defaults" {
+    provide { std.sys.Host } {
+        assert endpoint("localhost")? == std.sys.SocketAddr.localhost(7833)
+        assert endpoint("127.0.0.1:9812")? == std.sys.SocketAddr.localhost(9812)
+        assert endpoint("::1")? == std.sys.SocketAddr.localhost_v6(7833)
+    }
+}
