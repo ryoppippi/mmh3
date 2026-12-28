@@ -202,6 +202,16 @@ impl SafeTensors {
         })
     }
 
+    /// Reopens a checkpoint selected by local identity. A replacement must not
+    /// populate a cache entry that still names the previous version.
+    pub fn open_version(path: &Path, identity: u64) -> Result<Self, Error> {
+        let file = Self::open(path)?;
+        if file.local_identity() != identity {
+            return Err(format_error("checkpoint changed after selection"));
+        }
+        Ok(file)
+    }
+
     /// Tensors in the order their data appears in the file.
     pub fn tensors(&self) -> &[TensorInfo] {
         &self.tensors

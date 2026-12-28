@@ -421,7 +421,7 @@ impl Models {
         // have room for the encoder and the DiT but exhaust shared memory together.
         #[cfg(feature = "metal")]
         if self.stream_text {
-            let file = SafeTensors::open(path)?;
+            let file = SafeTensors::open_version(path, key.encoder)?;
             let encoder = single_use_encoder(&file, key.attention)?;
             return encode(&encoder);
         }
@@ -436,7 +436,7 @@ impl Models {
     ) -> Result<&TextEncoder, Box<dyn Error>> {
         if self.text_encoder.kept.as_ref().map(|(kept, _)| *kept) != Some(key.encoder) {
             self.text_encoder.kept = None;
-            let file = SafeTensors::open(path)?;
+            let file = SafeTensors::open_version(path, key.encoder)?;
             let encoder = self.read_fitting(
                 || load(path, || TextEncoder::load(&file)),
                 || load(path, || TextEncoder::load_fitting(&file)),
@@ -508,8 +508,8 @@ impl Models {
         path: &Path,
         key: VideoDecoderKey,
     ) -> Result<VideoDecoder, Box<dyn Error>> {
-        let file = SafeTensors::open(path)?;
-        let (_, tile_size, tile_overlap) = key;
+        let (identity, tile_size, tile_overlap) = key;
+        let file = SafeTensors::open_version(path, identity)?;
         self.read(|| {
             load(path, || {
                 #[allow(unused_mut)]
@@ -573,7 +573,7 @@ impl Models {
     ) -> Result<&AudioDecoder, Box<dyn Error>> {
         if self.audio_decoder.kept.as_ref().map(|(kept, _)| *kept) != Some(key) {
             self.audio_decoder.kept = None;
-            let file = SafeTensors::open(path)?;
+            let file = SafeTensors::open_version(path, key)?;
             let decoder = self.read(|| load(path, || AudioDecoder::load(&file, "")))?;
             self.audio_decoder.kept = Some((key, decoder));
         }
@@ -605,7 +605,7 @@ impl Models {
     ) -> Result<&LatentUpscaler, Box<dyn Error>> {
         if self.latent_upscaler.kept.as_ref().map(|(kept, _)| *kept) != Some(key) {
             self.latent_upscaler.kept = None;
-            let file = SafeTensors::open(path)?;
+            let file = SafeTensors::open_version(path, key)?;
             let upscaler = self.read(|| load(path, || LatentUpscaler::load(&file)))?;
             self.latent_upscaler.kept = Some((key, upscaler));
         }
@@ -1379,6 +1379,32 @@ mod tests {
 
     #[cfg(feature = "metal")]
     #[test]
+    fn a_prompt_miss_rejects_a_replaced_encoder_before_loading() {
+        use super::{ContextKey, Models, SafeTensors};
+        use mmh3_core::safetensors::write_f32;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("encoder.safetensors");
+        let next = temp.path().join("next.safetensors");
+        write_f32(&path, &[("alpha", &[1], &[1.0])], &[]).unwrap();
+        let id = SafeTensors::open(&path).unwrap().local_identity();
+        let key = ContextKey::text(id, vec![4, 2, 7, 1]);
+        write_f32(&next, &[("alpha", &[1], &[2.0])], &[]).unwrap();
+        std::fs::rename(next, &path).unwrap();
+        for stream_text in [false, true] {
+            let mut models = Models {
+                stream_text,
+                ..Models::new(0)
+            };
+            let error = models.encode_text(&path, &key).unwrap_err();
+            assert!(error.to_string().contains("checkpoint changed"), "{error}");
+            assert!(models.context(&key).is_none());
+            assert!(models.kept().is_empty());
+        }
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
     #[ignore = "reads the text encoder twice, run with --ignored when the checkpoint is installed"]
     fn streaming_keeps_the_same_prompt_but_releases_the_encoder() {
         use super::{ContextKey, Models};
@@ -1390,7 +1416,8 @@ mod tests {
             eprintln!("no checkpoint at {}, skipping", path.display());
             return;
         }
-        let key = ContextKey::text(17, vec![4, 2, 7, 1]);
+        let id = super::SafeTensors::open(&path).unwrap().local_identity();
+        let key = ContextKey::text(id, vec![4, 2, 7, 1]);
         let expected = Models::new(0).encode_text(&path, &key).unwrap();
         let mut streamed = Models {
             stream_text: true,
