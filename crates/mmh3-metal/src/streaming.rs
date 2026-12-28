@@ -385,8 +385,9 @@ impl Stream {
             return Ok(Some(region));
         }
         if self.regions < REGIONS {
+            let region = Region::new(self.largest())?;
             self.regions += 1;
-            return Region::new(self.largest()).map(Some);
+            return Ok(Some(region));
         }
         Ok(None)
     }
@@ -818,6 +819,37 @@ mod tests {
         }
         stream.prepare_worker(&weights, 1, &mut || false).unwrap();
         assert!(stream.loaded.iter().all(|&loaded| loaded));
+    }
+
+    #[test]
+    fn rejected_host_allocations_leave_every_read_slot_available() {
+        let impossible = isize::MAX as usize + 1;
+        let mut block = unit("oversized");
+        block.insert(
+            "large",
+            mmh3_core::safetensors::DType::U8,
+            vec![impossible],
+            vec![Piece {
+                file: 0,
+                offset: 0,
+                bytes: impossible,
+            }],
+            Arrangement::Contiguous,
+        );
+        let mut stream = Stream::new("blocks", Files::default(), vec![block], vec![0]);
+        for _ in 0..REGIONS {
+            assert!(stream.free_region().is_err());
+        }
+        stream.units[0] = unit("small");
+        let mut held = Vec::new();
+        for _ in 0..REGIONS {
+            let region = stream.free_region().unwrap().unwrap();
+            held.push(region.clone());
+            stream.used.push_back(region);
+        }
+        assert!(stream.free_region().unwrap().is_none());
+        drop(held);
+        assert!(stream.free_region().unwrap().is_some());
     }
 
     #[test]
