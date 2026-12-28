@@ -59,16 +59,14 @@ pub fn Device.limit(mut d: Device, gib: f32) fails { h3graph.Problem } {
     d.budget = (gib.to_f64() * 1073741824.0).to_u64()
 }
 
-priv fn room(d: Device, peak: u64) -> u64 needs { Gpu } fails { h3graph.Problem } {
+priv fn room(d: Device, plan: h3graph.Schedule, cached: u64) -> u64 needs { Gpu } fails { h3graph.Problem } {
+    let peak = plan.peak
     if d.budget != 0 && peak > d.budget {
         fail h3graph.Problem { message: "graph needs $peak live bytes, above budget ${d.budget}" }
     }
     let data: [u64; 2] = [0,0]
     if Gpu.memory(mut data) != 0 { return 0 }
-    let recommended = data[0] / 4 * 3
-    let limit = if d.budget == 0 { recommended } else { std.num.min(d.budget, recommended) }
-    if limit < peak { return 0 }
-    limit - peak
+    plan.cache_limit(data[0],data[1],cached,d.budget)
 }
 
 priv fn group_size(name: str) -> u64 {

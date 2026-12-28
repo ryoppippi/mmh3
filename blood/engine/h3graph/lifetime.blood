@@ -7,6 +7,15 @@ pub struct Schedule {
     traffic: u64
 }
 
+pub fn Schedule.cache_limit(plan: Schedule, total: u64, used: u64, cached: u64, budget: u64) -> u64 {
+    // Device usage already includes this cache. Only other allocations compete with the new plan.
+    let outside = used - std.num.min(used, cached)
+    let available = total - std.num.min(total, outside)
+    let recommended = std.num.min(total / 4 * 3, available)
+    let limit = if budget == 0 { recommended } else { std.num.min(budget, recommended) }
+    limit - std.num.min(limit, plan.peak)
+}
+
 pub fn Graph.schedule(g: Graph, outputs: [Buffer]) -> Schedule fails { Problem } {
     let end = g.ops.len()
     let last = g.last.clone()
@@ -86,4 +95,18 @@ test "a stale allocation is rejected before the first device side effect" {
     let x = g.transpose(b)?
     g.last[b.id] = 0
     assert (try g.schedule([x])) is .Err(_)
+}
+
+test "the cache leaves headroom for other models and the live graph" {
+    let graph = Graph.new()
+    let output = graph.empty(4,4)?
+    let plan = graph.schedule([output])?
+    assert plan.peak == 64
+    assert plan.cache_limit(1024,0,0,0) == 704
+    assert plan.cache_limit(1024,704,704,0) == 704
+    assert plan.cache_limit(1024,768,256,0) == 448
+    assert plan.cache_limit(1024,768,256,192) == 128
+    assert plan.cache_limit(1024,960,0,0) == 0
+    assert plan.cache_limit(1024,std.u64.MAX,0,0) == 0
+    assert plan.cache_limit(1024,0,512,0) == 704
 }

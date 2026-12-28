@@ -75,7 +75,7 @@ fn Weights.admit(mut w: Weights, d: Device, g: h3graph.Graph, outputs: [h3graph.
     -> (h3graph.Schedule, u64) needs { Gpu } fails { h3graph.Problem } {
     if w.ctx != d.ctx { fail h3graph.Problem { message: "wrong device for resident weights" } }
     let plan = g.schedule(outputs)?
-    let limit = room(d, plan.peak)?
+    let limit = room(d, plan, w.cache.bytes)?
     if w.cache.bytes > limit { w.cache.purge(d.ctx) }
     (move plan, limit)
 }
