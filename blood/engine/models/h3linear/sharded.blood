@@ -56,4 +56,3 @@ test "a rank reads only its columns of the three projections" {
     }
     assert (try project_heads(mut g,x,"qkv",9,4,2,3)) is .Err(_)
 }
-

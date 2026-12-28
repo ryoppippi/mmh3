@@ -324,5 +324,3 @@ test "Rust remote_regions descriptor" {
         assert result.is_err()
     }
 }
-
-

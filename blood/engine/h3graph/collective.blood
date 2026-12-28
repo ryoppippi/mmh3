@@ -47,4 +47,3 @@ test "the exchange retains the local attention result until the final copy" {
     assert (try g.scatter(a,7,3,256,384)) is .Err(_)
     assert (try g.scatter(a,6,3,257,384)) is .Err(_)
 }
-

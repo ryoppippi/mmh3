@@ -142,4 +142,3 @@ fn shared_sample(d: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationSh
     }
     .Some(move tr.samples)
 }
-

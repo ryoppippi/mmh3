@@ -59,4 +59,3 @@ print model residency information. Times are in nanoseconds. Drop sample zero fo
 hosts to exclude initialisation and compilation. The order alternates within each pair
 for the GPU runs. Each returned tensor must be finite and match the first result.
 Keep the machine load comparable across runs and report the number of pairs.
-

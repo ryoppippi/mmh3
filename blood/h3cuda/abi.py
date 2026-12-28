@@ -45,7 +45,8 @@ def declarations():
         signature, = re.findall(r'extern "C"\s+int\s+mmh3_' + op + r'\s*\(([^()]*)\)\s*\{', sources)
         args = [parameter(op, a) for a in signature.split(",") if a.strip()]
         # Keep pointee types and qualifiers visible even where Blood uses opaque addresses.
-        yield "    // " + " ".join(signature.split())
+        if args:
+            yield "    // " + " ".join(signature.split())
         yield f'    fn {op}({", ".join(args)}) -> i32 = "mmh3_{op}"'
     yield "}"
 

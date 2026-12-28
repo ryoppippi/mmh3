@@ -24,7 +24,6 @@ pub extern service Native {
     fn cuda_stream_destroy(stream: std.ffi.MutPtr<u8>) -> i32 = "mmh3_cuda_stream_destroy"
     // cudaStream_t stream
     fn cuda_stream_synchronize(stream: std.ffi.MutPtr<u8>) -> i32 = "mmh3_cuda_stream_synchronize"
-    // 
     fn cuda_synchronize() -> i32 = "mmh3_cuda_synchronize"
     // float *data, float value, size_t count
     fn cuda_fill_f32(data: std.ffi.MutPtr<u8>, value: f32, count: u64) -> i32 = "mmh3_cuda_fill_f32"

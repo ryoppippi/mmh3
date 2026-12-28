@@ -25,4 +25,3 @@ priv fn upload(handles: [u64], b: h3graph.Buffer, data: [u8]) needs { Gpu } fail
         fail h3graph.Problem { message: "invalid exchange buffer" }
     }
 }
-
