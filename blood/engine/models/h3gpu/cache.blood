@@ -13,14 +13,16 @@ pub linear struct Weights {
     files: Files
     priv ctx: u64
     priv cache: Cache
+    priv setup: Cache
 }
 
 pub fn Weights.new(d: Device, move files: Files) -> Weights {
-    Weights { files: move files, ctx: d.ctx, cache: Cache { buffers: Map.new(), keep: true } }
+    Weights { files: move files, ctx: d.ctx,
+        cache: Cache { buffers: Map.new(), keep: true }, setup: Cache { buffers: Map.new(), keep: true } }
 }
 
 pub fn Weights.stats(w: Weights) -> (u64, u64, u64) {
-    (w.cache.bytes, w.cache.hits, w.cache.reads)
+    (w.cache.bytes+w.setup.bytes, w.cache.hits+w.setup.hits, w.cache.reads+w.setup.reads)
 }
 
 fn Cache.purge(mut c: Cache, ctx: u64) needs { Gpu } {
@@ -29,13 +31,30 @@ fn Cache.purge(mut c: Cache, ctx: u64) needs { Gpu } {
     c.bytes = 0
 }
 
+fn Cache.trim(mut c: Cache, ctx: u64, limit: u64) needs { Gpu } {
+    if c.bytes <= limit { return }
+    if limit == 0 { c.purge(ctx); return }
+    for span in c.buffers.keys() {
+        if c.buffers.remove(span) is .Some(h) {
+            Gpu.release(ctx,h)
+            c.bytes -= span.2
+            if c.bytes <= limit { break }
+        }
+    }
+}
+
 pub fn Weights.clear(mut w: Weights) needs { Gpu } {
+    w.setup.purge(w.ctx)
     w.cache.purge(w.ctx)
 }
 
 pub fn Weights.close(move w: Weights) needs { Gpu, Disk } {
-    let Weights { files, ctx, cache } = move w
+    let Weights { files, ctx, cache, setup } = move w
+    let held = cache.bytes > 0 || setup.bytes > 0
+    setup.purge(ctx)
     cache.purge(ctx)
+    // An idle worker keeps its device open. CUDA queues frees on its stream.
+    if held { let _ = Gpu.sync(ctx) }
     Files.close(move files)
 }
 
@@ -63,7 +82,7 @@ fn Cache.ahead(c: Cache, d: Device, files: Files, g: h3graph.Graph, start: u64) 
             if source is .Checkpoint { file, offset, key } {
                 if c.buffers.contains((file,offset,buf.bytes)) { continue }
                 if !c.fits(buf.bytes, 0) { return .None }
-                let pending = start_read(d,files,file,offset,buf.bytes,key,at) ?? return .None
+                let pending = start_read(d,files,file,offset,buf.bytes,key,at,{ => false }) ?? return .None
                 return .Some(move pending)
             }
         }
@@ -72,7 +91,7 @@ fn Cache.ahead(c: Cache, d: Device, files: Files, g: h3graph.Graph, start: u64) 
 }
 
 fn Cache.weight(mut c: Cache, d: Device, files: Files, id: u64, offset: u64, bytes: u64, key: str,
-    mut ahead: Option<Pending>, at: u64) -> (u64, bool) needs { Gpu, Reader } fails { h3graph.Problem } {
+    mut ahead: Option<Pending>, at: u64, reclaim: () -> bool from { reclaim }) -> (u64, bool) needs { Gpu, Reader } fails { h3graph.Problem } {
     let span = (id, offset, bytes)
     if c.buffers.lookup(span) is .Some(h) {
         c.hits += 1
@@ -92,7 +111,7 @@ fn Cache.weight(mut c: Cache, d: Device, files: Files, id: u64, offset: u64, byt
         }
         Pending.finish(move queued,d,key)?
     } else {
-        let transfer = start_read(d,files,id,offset,bytes,key,at)?
+        let transfer = start_read(d,files,id,offset,bytes,key,at,reclaim)?
         Pending.finish(move transfer,d,key)?
     }
     c.reads += bytes
@@ -112,31 +131,49 @@ pub fn Weights.execute(mut w: Weights, d: Device, g: h3graph.Graph, inputs: Map<
 
 pub fn Weights.distributed(mut w: Weights, d: Device, g: h3graph.Graph, inputs: Map<str, Vec<f32>>, outputs: [h3graph.Buffer])
     -> Vec<Vec<f32>> needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
-    let plan = w.admit(d, g, outputs)?
-    execute(d, w.files, mut w.cache, g, plan, inputs, outputs)?
+    let plan = w.admit(d, g, outputs,true)?
+    execute(d, w.files, mut w.cache, g, plan, inputs, outputs, { => false })?
+}
+
+pub fn Weights.prepare(mut w: Weights, d: Device, g: h3graph.Graph, inputs: Map<str, Vec<f32>>, outputs: [h3graph.Buffer])
+    -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
+    let plan = w.admit(d, g, outputs,false)?
+    provide { Collective.Local } { execute(d, w.files, mut w.setup, g, plan, inputs, outputs, { => false })? }
 }
 
 // File numbers start at zero for each Files instance. Share the memory allowance
 // with an unrelated graph without letting it borrow handles from this cache.
 pub fn Weights.alongside(mut w: Weights, d: Device, files: Files, g: h3graph.Graph, inputs: Map<str,Vec<f32>>, outputs: [h3graph.Buffer])
     -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
-    let plan = w.admit(d, g, outputs)?
-    temporary(d, files, g, plan, inputs, outputs, w.cache.limit - w.cache.bytes)?
+    let plan = w.admit(d, g, outputs,false)?
+    let spare = w.cache.limit - w.cache.bytes
+    // Actual allocation can fail below the estimate. Only this independent graph
+    // can release the resident handles without invalidating an active binding.
+    temporary(d,files,g,plan,inputs,outputs,spare,{ =>
+        if w.cache.bytes == 0 && w.setup.bytes == 0 { return false }
+        w.clear()
+        Gpu.sync(w.ctx) == 0
+    })?
 }
 
 pub fn Weights.output(mut w: Weights, d: Device, g: h3graph.Graph, out: h3graph.Buffer)
     -> Output needs { Gpu, Reader } fails { h3graph.Problem } {
-    let plan = w.admit(d, g, [out])?
+    let plan = w.admit(d, g, [out],true)?
     provide { Collective.Local } { retain(d, w.files, mut w.cache, g, plan, out)? }
 }
 
-fn Weights.admit(mut w: Weights, d: Device, g: h3graph.Graph, outputs: [h3graph.Buffer])
+fn Weights.admit(mut w: Weights, d: Device, g: h3graph.Graph, outputs: [h3graph.Buffer], repeated: bool)
     -> h3graph.Schedule needs { Gpu } fails { h3graph.Problem } {
     if w.ctx != d.ctx { fail h3graph.Problem { message: "wrong device for resident weights" } }
     let plan = g.schedule(outputs)?
-    let limit = room(d, plan, w.cache.bytes)?
-    if w.cache.bytes > limit { w.cache.purge(d.ctx) }
-    w.cache.limit = limit
+    let limit = room(d, plan, w.cache.bytes+w.setup.bytes)?
+    // A prompt runs once, whereas every sampler step needs the diffusion weights.
+    // Evict only between graphs, before any live binding can borrow a handle.
+    let reserve = if repeated { std.num.max(plan.traffic,w.cache.bytes) } else { w.cache.bytes }
+    w.setup.trim(d.ctx,limit-std.num.min(reserve,limit))
+    w.cache.limit = limit-w.setup.bytes
+    w.cache.trim(d.ctx,w.cache.limit)
+    w.setup.limit = limit-w.cache.bytes
     move plan
 }
 

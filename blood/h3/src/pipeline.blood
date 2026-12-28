@@ -197,7 +197,7 @@ fn Denoiser.read_prompt(mut dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.W
     let raw = g.floats(tokens, dit.model.text_cols, prompt.clone())?
     let refined = refine(mut g, dit.model, raw, Attention { half: o.half_attention(), int8: o.attention_precision == "int8-fp16", fused_qkv: d.fused_qkv })?
     dit.text = if dit.keep {
-        let result = weights.execute(d,g,Map.new(),[refined])?
+        let result = weights.prepare(d,g,Map.new(),[refined])?
         result.pop() ?? fail h3graph.Problem { message: "missing prompt projection" }
     } else { run_one(d, weights.files, g, Map.new(), refined)? }
     dit.tokens = tokens

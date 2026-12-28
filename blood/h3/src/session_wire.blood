@@ -254,12 +254,16 @@ priv fn sample_request(shape: h3layout.GenerationShape, tokens: u32, named: Vec<
     }
 }
 
-test "a worker releases every input and schedule between sessions" {
+fn sample_denoiser() -> Denoiser fails { h3graph.Problem, std.Malformed } {
     let (_,prompt,conditions) = sample_session()?
     let model = Model { heads: 1, head_dim: 1, width: 1, layers: 1, refiners: 0, rank: 1, grid: 1,
         video_cols: 96, audio_cols: 32, text_cols: 5120, table: [], freq: [], sigmas: [] }
-    let dit = Denoiser { base: h3graph.Graph.new(), model, grid: h3sampler.Schedule { video: [1.0,0.0], audio: [1.0,0.0] },
+    Denoiser { base: h3graph.Graph.new(), model, grid: h3sampler.Schedule { video: [1.0,0.0], audio: [1.0,0.0] },
         text: prompt, tokens: 3, conditions, keep: true, gated: true }
+}
+
+test "a worker releases every input and schedule between sessions" {
+    let dit = sample_denoiser()?
     dit.clear_request()
     assert dit.tokens == 0 && dit.text.is_empty()
     assert dit.grid.video.is_empty() && dit.grid.audio.is_empty()

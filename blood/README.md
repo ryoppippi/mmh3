@@ -65,9 +65,10 @@ at the end of each session. Changing the checkpoint, patch, LoRA or its strength
 new model. A failed step discards the old weights when the session closes.
 
 A full model can occupy about 20 GiB per worker. Use `--vram-budget GIB` to limit the
-working set. The text and decoder graphs leave room for the cached weights or evict them
-before starting. Each worker reports bytes read, bytes retained and weights reused after
-a successful session.
+working set. The worker reserves room for live buffers before each graph. It keeps
+weights needed on every diffusion step ahead of weights used only to project the prompt.
+An independent encoder or decoder can release the cached weights if an allocation fails.
+Each worker reports bytes read, bytes retained and weights reused after a successful session.
 
 Use `worker --idle-unload SECONDS` to release both caches after a quiet period. Zero
 (the default) disables expiry. Probes and checkpoint hints leave the timeout unchanged.

@@ -4,13 +4,6 @@ fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write(path,std.bytes.of_str(text))?
 }
 
-// Fs.write swaps in a new file, so writing over one takes a descriptor.
-fn overwrite(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path,.Truncate)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd,bytes)?
-}
-
 test "a resident DiT is identified by its files, their roles and the LoRA strength" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?

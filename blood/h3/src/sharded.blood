@@ -55,12 +55,14 @@ fn StepState.finish(mut state: StepState) needs { std.sys.Net, std.sys.Fs, std.s
     close_model(std.mem.replace(mut state.model,.Some(move m)))
 }
 
+fn StepState.close(move state: StepState) needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Net } {
+    let StepState { session, model, .. } = move state
+    dispose_session(move session)
+    close_model(move model)
+}
+
 fn release_sessions(move state: std.sync.Shared<std.sync.Mutex<StepState>>) needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Net } {
-    std.sync.Shared.release_mutex_with(move state, { move s =>
-        let StepState { session, model, .. } = move s
-        dispose_session(move session)
-        close_model(move model)
-    })
+    std.sync.Shared.release_mutex_with(move state, { move s => StepState.close(move s) })
 }
 
 fn resolve_digest(models: str, dirs: [str], wanted: u64, role: str) -> ModelFile needs { std.sys.Fs } fails { h3net.Remote } {

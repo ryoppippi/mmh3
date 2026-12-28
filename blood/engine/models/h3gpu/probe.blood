@@ -58,7 +58,7 @@ priv fn check_adjacent_graphs(mut d: h3gpu.Device)
     defer tmp.close_quiet()
     let left = tmp.join("left")?
     let right = tmp.join("right")?
-    std.sys.Fs.write(left,[0,0,128,63])?
+    std.sys.Fs.write(left,[0,0,128,63,0,0,64,64])?
     std.sys.Fs.write(right,[0,0,0,64])?
     let kept = h3gpu.Weights.new(d,h3gpu.Files.new())
     defer h3gpu.Weights.close(move kept)
@@ -84,6 +84,20 @@ priv fn check_adjacent_graphs(mut d: h3gpu.Device)
     assert kept.stats().0 == 0
     assert kept.execute(d,g,Map.new(),[out])?[0][0] == 1.0
     assert kept.stats().2 == 8
+
+    let setup = h3graph.Graph.new()
+    let input = setup.bind(1,1,4,.Checkpoint { file,offset: 4,key: "projection" })?
+    d.budget = 8
+    assert kept.prepare(d,setup,Map.new(),[input])?[0][0] == 3.0
+    for _i in 0..2 {
+        assert kept.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    }
+    assert kept.stats().2 == 16 && kept.stats().1 == 2
+    d.budget = 12
+    assert kept.prepare(d,setup,Map.new(),[input])?[0][0] == 3.0
+    assert kept.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    assert kept.prepare(d,setup,Map.new(),[input])?[0][0] == 3.0
+    assert kept.stats().0 == 8 && kept.stats().1 == 4 && kept.stats().2 == 20
 }
 
 pub fn main() fails { h3graph.Problem, std.sys.IoError } {

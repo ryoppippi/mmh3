@@ -1,21 +1,27 @@
 namespace h3gpu
 
-priv fn grab(d: Device, size: u64, source: h3graph.Source, inputs: Map<str, Vec<f32>>) -> u64 needs { Gpu } fails { h3graph.Problem } {
+fn allocate(make: () -> u64 from { make }, reclaim: () -> bool from { reclaim }) -> u64 {
+    let h = make()
+    if h == 0 && reclaim() { make() } else { h }
+}
+
+priv fn grab(d: Device, size: u64, source: h3graph.Source, inputs: Map<str, Vec<f32>>, reclaim: () -> bool from { reclaim })
+    -> u64 needs { Gpu } fails { h3graph.Problem } {
     let handle = match source {
-        .Empty => Gpu.alloc(d.ctx, size, .None)
+        .Empty => allocate({ => Gpu.alloc(d.ctx, size, .None) },reclaim)
         .Checkpoint { .. } => fail h3graph.Problem { message: "unbound checkpoint" }
         .Floats(v) => {
             if v.len() * 4 != size { fail h3graph.Problem { message: "wrong float allocation size" } }
-            Gpu.upload_f32(d.ctx, size, v.view_of())
+            allocate({ => Gpu.upload_f32(d.ctx, size, v.view_of()) },reclaim)
         }
         .Words(v) => {
             if v.len() * 4 != size { fail h3graph.Problem { message: "wrong word allocation size" } }
-            Gpu.upload_u32(d.ctx, size, v)
+            allocate({ => Gpu.upload_u32(d.ctx, size, v) },reclaim)
         }
         .Input(key) => {
             let .Some(v) = inputs.get_view(key) else { fail h3graph.Problem { message: "missing graph input $key" } }
             if v.len() * 4 != size { fail h3graph.Problem { message: "wrong input size for $key" } }
-            Gpu.upload_f32(d.ctx, size, v.view_of())
+            allocate({ => Gpu.upload_f32(d.ctx, size, v.view_of()) },reclaim)
         }
     }
     if handle == 0 { fail h3graph.Problem { message: "GPU allocation of $size bytes failed" } }
@@ -44,7 +50,8 @@ fn submit(d: Device, op: h3graph.Op, handles: [u64], mut ids: Vec<u64>, i: u64) 
     }
 }
 
-priv fn launch(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str, Vec<f32>>, mut handles: [u64], mut borrowed: [bool]) needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
+priv fn launch(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str, Vec<f32>>, mut handles: [u64], mut borrowed: [bool],
+    reclaim: () -> bool from { reclaim }) needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
     let ids = Vec.with_capacity<u64>(30)
     let ahead: Option<Pending> = .None
     defer abandon_read(move ahead,d)
@@ -54,7 +61,7 @@ priv fn launch(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan
             .Bind { buf, source } => {
                 if source is .Checkpoint { file, offset, key } {
                     let previous = cache.reads
-                    let (h, kept) = cache.weight(d, files, file, offset, buf.bytes, key, mut ahead, i)?
+                    let (h, kept) = cache.weight(d, files, file, offset, buf.bytes, key, mut ahead, i, reclaim)?
                     if overlap && buf.bytes > READ_CHUNK && cache.reads != previous {
                         let next = cache.ahead(d,files,g,i+1)
                         abandon_read(std.mem.replace(mut ahead,move next),d)
@@ -62,7 +69,7 @@ priv fn launch(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan
                     handles[buf.index()] = h
                     borrowed[buf.index()] = kept
                 } else {
-                    handles[buf.index()] = grab(d, buf.bytes, source, inputs)?
+                    handles[buf.index()] = grab(d, buf.bytes, source, inputs, reclaim)?
                 }
             }
             .Gather { x,scales,values,factors } => {
@@ -87,21 +94,21 @@ priv fn launch(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan
 
 pub fn Device.execute(d: Device, files: Files, g: h3graph.Graph, inputs: Map<str, Vec<f32>>, outputs: [h3graph.Buffer]) -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
     let plan = g.schedule(outputs)?
-    temporary(d, files, g, plan, inputs, outputs, room(d, plan, 0)?)?
+    temporary(d, files, g, plan, inputs, outputs, room(d, plan, 0)?,{ => false })?
 }
 
 fn temporary(d: Device, files: Files, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str,Vec<f32>>,
-    outputs: [h3graph.Buffer], limit: u64) -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
+    outputs: [h3graph.Buffer], limit: u64, reclaim: () -> bool from { reclaim }) -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
     let cache = Cache { buffers: Map.new(), limit }
-    provide { Collective.Local } { execute(d, files, mut cache, g, plan, inputs, outputs)? }
+    provide { Collective.Local } { execute(d, files, mut cache, g, plan, inputs, outputs, reclaim)? }
 }
 
 fn execute(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str, Vec<f32>>,
-    outputs: [h3graph.Buffer]) -> Vec<Vec<f32>> needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
+    outputs: [h3graph.Buffer], reclaim: () -> bool from { reclaim }) -> Vec<Vec<f32>> needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
     let handles = Vec.filled<u64>(g.last.len(), 0)
     let borrowed = Vec.filled<bool>(g.last.len(), false)
     defer clear(d, handles, borrowed)
-    launch(d, files, mut cache, g, plan, inputs, mut handles, mut borrowed)?
+    launch(d, files, mut cache, g, plan, inputs, mut handles, mut borrowed, reclaim)?
     d.sync()?
     let result = Vec.with_capacity<Vec<f32>>(outputs.len())
     for b in outputs {
@@ -133,11 +140,24 @@ fn retain(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan: h3g
     let handles = Vec.filled<u64>(g.last.len(),0)
     let borrowed = Vec.filled<bool>(g.last.len(),false)
     defer clear(d,handles,borrowed)
-    launch(d,files,mut cache,g,plan,Map.new(),mut handles,mut borrowed)?
+    launch(d,files,mut cache,g,plan,Map.new(),mut handles,mut borrowed,{ => false })?
     d.sync()?
     let raw = handles[out.index()]
     if raw == 0 { fail h3graph.Problem { message: "missing graph output" } }
     if borrowed[out.index()] { cache.detach(raw)? }
     handles[out.index()] = 0
     Output { raw, ctx: d.ctx, bytes: out.bytes }
+}
+
+test "only a failed allocation with reclaimed storage gets a second attempt" {
+    let calls = 0u64
+    let reclaimed = 0u64
+    let ok = allocate({ => calls += 1; 20u64 },{ => reclaimed += 1; true })
+    assert ok == 20 && calls == 1 && reclaimed == 0
+    let exhausted = allocate({ => calls += 1; 0u64 },{ => reclaimed += 1; false })
+    assert exhausted == 0 && calls == 2 && reclaimed == 1
+    let recovered = allocate({ => calls += 1; if calls == 4 { 27u64 } else { 0u64 } },{ => reclaimed += 1; true })
+    assert recovered == 27 && calls == 4 && reclaimed == 2
+    let failed = allocate({ => calls += 1; 0u64 },{ => reclaimed += 1; true })
+    assert failed == 0 && calls == 6 && reclaimed == 3
 }
