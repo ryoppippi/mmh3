@@ -128,6 +128,14 @@ priv fn decoder_lifetime(d: h3gpu.Device, path: str)
     let checkpoint = h3wire.Checkpoint { role: "video", digest: 1 }
     let offer = Offer { path: path.clone(), checkpoint: checkpoint.clone(), version: media.sources[0].file.version, unit: h3wire.CAPABILITY_DECODE_VIDEO }
     let request = h3wire.DecodeVideo { checkpoint, chunk: 0, tile_size: 0, tile_overlap: 0, shape: [24,1,1,1], hand_over: false }
+    let other = "$path.alt"
+    std.sys.Fs.write(other,decoder_fixture(5.0))?
+    let alt = h3wire.Checkpoint { role: "video.fp16",digest: 2 }
+    let stale = Offer { path: other.clone(), checkpoint: alt.clone(), version: model_file("decoder",other)?.version, unit: offer.unit }
+    std.sys.Fs.write(other,decoder_fixture(6.0))?
+    let alternate = h3wire.DecodeVideo { checkpoint: alt, ..request.clone() }
+    assert (try worker_video(mut media,d,[offer.clone(),stale],alternate,Vec.filled<u8>(96,0),false)).is_err()
+    assert media.weights.retained(previous) && media.sources.len() == 1
     assert (try worker_video(mut media,d,[offer.clone()],request,[0,0,192,127],false)).is_err()
     assert (try worker_video(mut media,d,[offer],request,Vec.filled<u8>(96,0),false)).is_err()
     assert media.weights.retained(previous) && media.sources.len() == 1

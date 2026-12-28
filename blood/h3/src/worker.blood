@@ -64,7 +64,7 @@ priv fn StepState.encode(mut state: StepState, card: h3gpu.Device, offers: [Offe
 
 priv fn verify_decoder(mut media: MediaCache, offer: Offer, role: h3server.Model)
     needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk } fails { h3net.Remote } {
-    errdefer media.forget(role)
+    errdefer media.forget_source(role,offer.path)
     offer.verify()?
     for source in media.sources {
         if source.role == role && source.file.path == offer.path && !same_version(source.file.version,offer.version) {

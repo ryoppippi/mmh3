@@ -40,6 +40,15 @@ fn MediaCache.forget(mut media: MediaCache, role: h3server.Model) needs { h3gpu.
     }
 }
 
+fn MediaCache.forget_source(mut media: MediaCache, role: h3server.Model, path: str) needs { h3gpu.Gpu, h3gpu.Disk } {
+    for i in 0..media.sources.len() {
+        if media.sources[i].role == role && media.sources[i].file.path == path {
+            media.forget(role)
+            return
+        }
+    }
+}
+
 fn MediaCache.unload(mut media: MediaCache) needs { h3gpu.Gpu, h3gpu.Disk } {
     media.weights.forget(0,media.weights.files.position())
     media.sources.clear()
@@ -53,13 +62,12 @@ fn ModelFile.verify_descriptor(file: ModelFile, fd: std.os.Fd) needs { std.sys.F
 
 fn MediaCache.source(mut media: MediaCache, path: str, role: h3server.Model) -> u64
     needs { h3numeric.HostMath, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
-    errdefer media.forget(role)
+    errdefer media.forget_source(role,path)
     let file = model_file("decoder",path)?
     for i in 0..media.sources.len() {
         let old = media.sources[i]
         if old.role == role && old.file.path == path && same_version(old.file.version,file.version) { return i }
     }
-    media.forget(role)
     // A path can be rebound and restored between two opens. Bind the index,
     // activation parameters and all queued reads to one verified descriptor.
     let fd = std.sys.Fs.open(path,.Read)?
@@ -73,6 +81,7 @@ fn MediaCache.source(mut media: MediaCache, path: str, role: h3server.Model) -> 
         (move header,move inputs)
     }
     let id = media.weights.files.adopt(move fd)?
+    media.forget(role)
     media.sources.push(Source { role, file: move file, id, header: move header, activations: move inputs })
     media.sources.len()-1
 }
