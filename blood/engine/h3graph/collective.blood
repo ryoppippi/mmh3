@@ -44,6 +44,12 @@ test "the exchange retains the local attention result until the final copy" {
     assert y.rows == 3 && y.cols == 384
     assert g.last[a.index()] == g.ops.len()-2
     assert plan.release[g.ops.len()] == [y.index()]
+    assert !plan.scratch[full.index()] && !plan.scratch[factors.index()] && !plan.scratch[y.index()]
+    for op in g.ops {
+        if op is .Scatter { sent, received } {
+            assert plan.scratch[sent.index()] && !plan.scratch[received.index()]
+        }
+    }
     assert (try g.scatter(a,7,3,256,384)) is .Err(_)
     assert (try g.scatter(a,6,3,257,384)) is .Err(_)
 }

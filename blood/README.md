@@ -38,6 +38,11 @@ On Metal, the text encoder reuses transient weight buffers after the GPU has fin
 them. Evicting a retained weight returns its storage to Metal. The cache limit accounts for
 the live graph, other allocations reported by the device and any explicit memory budget.
 
+GPU operations on the same Metal queue can reuse a temporary after its last consumer
+has been encoded. Checkpoint reads, host inputs, exchange destinations and exported
+outputs retain exact lengths. With a device budget, temporaries also use exact lengths.
+Without one, a large temporary can reuse up to twice its logical size.
+
 ## Worker placement
 
 A worker with INT8 tensor operations and a diffusion checkpoint directory reports product
@@ -95,8 +100,10 @@ make -C blood host-test
 ```
 
 `test` needs ffmpeg on the `PATH`. `h3proof` explores every buffer schedule of up to five
-operations over three buffers and checks that each buffer is released once, after its last use.
-It says nothing about longer graphs, the kernels, or numerical accuracy.
+operations over three buffers, varying whether each binding is a host input or a temporary.
+It checks that each buffer is released once after its last use and that no input or requested
+output is marked as scratch. These traces cover bindings and kernel consumers. Separate tests
+cover exchange destinations. The model does not verify longer graphs, GPU execution or accuracy.
 
 ## What has been compared with Rust
 

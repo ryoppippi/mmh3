@@ -2,6 +2,7 @@ namespace h3graph
 
 pub struct Schedule {
     release: Vec<Vec<u64>>
+    scratch: Vec<bool>
     peak: u64
     reads: u64
     traffic: u64
@@ -33,6 +34,8 @@ pub fn Graph.schedule(g: Graph, outputs: [Buffer]) -> Schedule fails { Problem }
         release[last[i]].push(i)
     }
     let active = Vec.filled<u64>(last.len(), 0)
+    // Exported buffers and exchange destinations require exact lengths for host access.
+    let scratch = Vec.filled<bool>(last.len(), false)
     let peak: u64 = 0
     let total: u64 = 0
     let traffic: u64 = 0
@@ -43,6 +46,7 @@ pub fn Graph.schedule(g: Graph, outputs: [Buffer]) -> Schedule fails { Problem }
             .Bind { buf, source } => {
                 if buf.id != next || next >= last.len() { fail Problem { message: "out-of-order binding" } }
                 active[next] = buf.bytes
+                if source is .Empty { scratch[next] = last[next] != end }
                 next += 1
                 total += buf.bytes
                 if total > peak { peak = total }
@@ -57,11 +61,14 @@ pub fn Graph.schedule(g: Graph, outputs: [Buffer]) -> Schedule fails { Problem }
                 for b in [x,scales,values,factors] {
                     if b.id >= next || active[b.id] != b.bytes { fail Problem { message: "invalid gather buffer $b" } }
                 }
+                scratch[values.id] = false
+                scratch[factors.id] = false
             }
             .Scatter { sent,received } => {
                 for b in [sent,received] {
                     if b.id >= next || active[b.id] != b.bytes { fail Problem { message: "invalid scatter buffer $b" } }
                 }
+                scratch[received.id] = false
             }
             .Product { x, w, out, .. } => {
                 for b in [x,w,out] {
@@ -79,7 +86,7 @@ pub fn Graph.schedule(g: Graph, outputs: [Buffer]) -> Schedule fails { Problem }
     for b in outputs {
         if active[b.id] != b.bytes { fail Problem { message: "unavailable output $b" } }
     }
-    Schedule { release: move release, peak, reads, traffic }
+    Schedule { release: move release, scratch: move scratch, peak, reads, traffic }
 }
 
 test "result stays live even when last used by another kernel" {
@@ -89,6 +96,7 @@ test "result stays live even when last used by another kernel" {
     let y = g.transpose(x)?
     let s = g.schedule([b, y])?
     assert s.peak == 192
+    assert s.scratch == [false,true,false]
     assert s.release[g.ops.len()] == [b.id, y.id]
     assert s.release[g.ops.len() - 1] == [x.id]
 }

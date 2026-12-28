@@ -18,7 +18,7 @@ pub fn Device.median_ns(d: Device, g: h3graph.Graph, trials: u64, workspace: u64
     defer clear(d,handles,Vec.filled<bool>(handles.len(),false))
     for op in g.ops {
         if op is .Bind { buf, source } {
-            handles[buf.index()] = grab(d,buf.bytes,source,Map.new(),{ => false })?
+            handles[buf.index()] = grab(d,buf.bytes,false,source,Map.new(),{ => false })?
         }
     }
     let times = Vec.new<u64>()

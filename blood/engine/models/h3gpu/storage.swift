@@ -31,6 +31,15 @@ public func gpuStats(_ ctx: UnsafeMutableRawPointer, _ counts: UnsafeMutablePoin
     metalStats(ctx, counts)
 }
 
+@_cdecl("mmh3_gpu_scratch")
+public func gpuScratch(_ ctx: UnsafeMutableRawPointer, _ count: Int, _ flexible: Bool) -> UnsafeMutableRawPointer? {
+    guard flexible else {
+        return metalScratch(ctx, count, nil)
+    }
+    var capacity = count
+    return metalScratch(ctx, count, &capacity)
+}
+
 @_cdecl("mmh3_gpu_alloc")
 public func gpuAlloc(_ ctx: UnsafeMutableRawPointer, _ count: Int, _ data: UnsafeRawPointer?)
     -> UnsafeMutableRawPointer?

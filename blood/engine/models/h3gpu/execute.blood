@@ -5,10 +5,16 @@ fn allocate(make: () -> u64 from { make }, reclaim: () -> bool from { reclaim })
     if h == 0 && reclaim() { make() } else { h }
 }
 
-priv fn grab(d: Device, size: u64, source: h3graph.Source, inputs: Map<str, Vec<f32>>, reclaim: () -> bool from { reclaim })
+priv fn grab(d: Device, size: u64, scratch: bool, source: h3graph.Source, inputs: Map<str, Vec<f32>>, reclaim: () -> bool from { reclaim })
     -> u64 needs { Gpu } fails { h3graph.Problem } {
     let handle = match source {
-        .Empty => allocate({ => Gpu.alloc(d.ctx, size, .None) },reclaim)
+        .Empty => {
+            if scratch {
+                allocate({ => Gpu.scratch(d.ctx, size, d.budget == 0) },reclaim)
+            } else {
+                allocate({ => Gpu.alloc(d.ctx, size, .None) },reclaim)
+            }
+        }
         .Checkpoint { .. } => fail h3graph.Problem { message: "unbound checkpoint" }
         .Floats(v) => {
             if v.len() * 4 != size { fail h3graph.Problem { message: "wrong float allocation size" } }
@@ -69,7 +75,7 @@ priv fn launch(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan
                     handles[buf.index()] = h
                     borrowed[buf.index()] = kept
                 } else {
-                    handles[buf.index()] = grab(d, buf.bytes, source, inputs, reclaim)?
+                    handles[buf.index()] = grab(d, buf.bytes, plan.scratch[buf.index()], source, inputs, reclaim)?
                 }
             }
             .Gather { x,scales,values,factors } => {
