@@ -3,7 +3,7 @@
 use crate::{
     AttentionPrecision, Device, Error, LinearPrecision, Result,
     model::Weights,
-    ops::{Array, PackedRows, RowMap, attends_in_half},
+    ops::{Array, AttentionInputs, PackedRows, QkvLayout, RowMap, attends_in_half},
 };
 use mmh3_core::{
     media::Yuv420,
@@ -20,9 +20,33 @@ pub mod dwd;
 
 pub use mmh3_core::vae::{DEFAULT_TILE_OVERLAP_MIN, DEFAULT_TILE_SIZE};
 
-/// Tokens of a picture's tiles that decode together: about sixty tiles of 256 pixels, well past the
-/// sixteen or so beyond which a larger batch is hardly faster, at about a gigabyte of activations.
+/// Bound the number of rows across spatial tiles. Each tile has its own attention heads.
 const BATCH_TOKENS: usize = 16384;
+const MAX_VIDEO_TILES: usize = 6;
+
+// Changing the row count can change how MPS rounds a dot product. Only the packed
+// transformer products can take all video tiles together.
+fn project_tiles(
+    x: &Array,
+    tiles: usize,
+    project: impl Fn(&Array) -> Result<Array>,
+) -> Result<Array> {
+    if tiles == 1 {
+        return project(x);
+    }
+    let rows = x.rows / tiles;
+    let flat = x.reshape(rows, tiles * x.cols)?;
+    let parts = (0..tiles)
+        .map(|tile| project(&flat.slice(0, rows, tile * x.cols, x.cols)?))
+        .collect::<Result<Vec<_>>>()?;
+    Array::concat(&parts, true)?.reshape(x.rows, parts[0].cols)
+}
+
+fn video_capacity(tokens: usize, dim: usize, expanded: usize, free: usize) -> usize {
+    // Allow for residuals, QKV and packed inputs alongside the MLP and its output.
+    let per_row = 32 * dim + 8 * expanded;
+    ((free / per_row).min(BATCH_TOKENS) / tokens).clamp(1, MAX_VIDEO_TILES)
+}
 
 /// What a decode is told when it asks for a chunk: the canvas another machine decoded, nothing
 /// when the chunk was never handed out and this machine is to decode it, or why a chunk that was
@@ -278,11 +302,47 @@ impl MetalVideoDecoder {
         self.patch_frames == 1
     }
 
+    fn tile_batch(&self, tokens: usize, count: usize) -> Result<usize> {
+        if self.is_picture() {
+            return Ok((BATCH_TOKENS / tokens).max(1));
+        }
+        if count <= 1
+            || tokens > BATCH_TOKENS / 2
+            || self.precision.0 != LinearPrecision::Int8
+            || QkvLayout::Interleaved64(self.dim / 64)
+                .fused_width(tokens, self.dim)
+                .is_none()
+        {
+            return Ok(1);
+        }
+        let w = self.weights()?;
+        if !attends_in_half(&w.device, w.attention_precision, 64)
+            || !PackedRows::fit(self.dim, w.linear_precision)
+        {
+            return Ok(1);
+        }
+        let rows = tokens * count.min(MAX_VIDEO_TILES).min(BATCH_TOKENS / tokens);
+        let mut expanded = 0;
+        for i in 0..self.layers {
+            let p = format!("decoder.transformer_blocks.{i}");
+            if w.contains(&format!("{p}.norm1.bias"))
+                || w.contains(&format!("{p}.norm2.bias"))
+                || !["attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2"]
+                    .iter()
+                    .all(|part| w.can_stack_rows(&format!("{p}.{part}"), rows))
+            {
+                return Ok(1);
+            }
+            expanded = expanded.max(w.shape(&format!("{p}.ff.w1.weight"))?[0]);
+        }
+        Ok(video_capacity(tokens, self.dim, expanded, crate::free_bytes()?).min(count))
+    }
+
     /// Decodes `tiles` tiles of `frames × height × width` latent tokens together. `latent_rows`
     /// holds each token's channels for every tile in turn, `[token][tile][channel]`, which is how
-    /// the transformer keeps them: every product takes all the tiles' rows at once, and a token's
-    /// rows of all the tiles side by side make one row of the attention, whose heads are then
-    /// every tile's. Returns the pixels `[tile][3][frames × height × 16 × width × 16]`.
+    /// the transformer keeps them. Its projections take rows from every tile. Attention treats
+    /// the tiles as independent groups of heads at each token. Returns the pixels
+    /// `[tile][3][frames × height × 16 × width × 16]`.
     fn tiles(
         &self,
         latent_rows: &[f32],
@@ -294,7 +354,10 @@ impl MetalVideoDecoder {
         let w = self.weights()?;
         let patches = frames * height * width;
         let rows = Array::from_f32(&w.device, patches * tiles, self.channels, latent_rows)?;
-        let rows = w.linear(&w.linear(&rows, "post_quant_conv")?, "decoder.x_embedder")?;
+        let separate = if self.is_picture() { 1 } else { tiles };
+        let rows = project_tiles(&rows, separate, |rows| {
+            w.linear(&w.linear(rows, "post_quant_conv")?, "decoder.x_embedder")
+        })?;
         let registers = w
             .array("decoder.register_tokens")?
             .reshape(self.registers, self.dim)?;
@@ -329,21 +392,21 @@ impl MetalVideoDecoder {
         };
         // Each head's query, key and value lie side by side, and the query and key norms have no
         // weights of their own.
-        let attend = |qkv: &Array, p: &str| -> Result<Array> {
-            let attended = qkv
-                .reshape(tokens, tiles * 3 * self.dim)?
-                .attention_inputs(
-                    tiles * heads,
-                    (&ones, &ones),
-                    1e-5,
-                    Some(&angles),
-                    attends_in_half(&w.device, w.attention_precision, 64),
-                    true,
-                    false,
-                )?
-                .attend()?;
+        let half = attends_in_half(&w.device, w.attention_precision, 64);
+        let inputs = |qkv: &Array| -> Result<AttentionInputs> {
+            qkv.reshape(tokens, tiles * 3 * self.dim)?.attention_inputs(
+                tiles * heads,
+                (&ones, &ones),
+                1e-5,
+                Some(&angles),
+                half,
+                true,
+                false,
+            )
+        };
+        let attend = |inputs: AttentionInputs, p: &str| -> Result<Array> {
             linear(
-                &attended.reshape(tokens * tiles, self.dim)?,
+                &inputs.attend()?.reshape(tokens * tiles, self.dim)?,
                 &format!("{p}.attn.to_out"),
             )
         };
@@ -361,6 +424,23 @@ impl MetalVideoDecoder {
                     && !w.contains(&format!("{p}.norm2.bias"))
             });
         if fused {
+            let layout = QkvLayout::Interleaved64(heads);
+            let packed_angles = if !self.is_picture()
+                && half
+                && w.linear_precision == LinearPrecision::Int8
+                && layout.fused_width(x.rows, x.cols).is_some()
+            {
+                // The product sees one row per (token, tile), while attention sees one
+                // row per token with all tiles' heads side by side.
+                Some(if tiles == 1 {
+                    angles.clone()
+                } else {
+                    Array::concat(&vec![angles.clone(); tiles], true)?
+                        .reshape(x.rows, angles.cols)?
+                })
+            } else {
+                None
+            };
             let zeros = Array::zeros(&w.device, 1, self.dim)?;
             let rows = RowMap::new(&w.device, &vec![0; x.rows])?;
             let mut pending: Option<(Array, Array)> = None;
@@ -377,9 +457,29 @@ impl MetalVideoDecoder {
                 if let Some(updated) = updated {
                     x = updated;
                 }
-                let qkv =
-                    w.linear_prepacked(&packed, normed.as_ref(), &format!("{p}.attn.to_qkv"))?;
-                let attended = attend(&qkv, &p)?;
+                let name = format!("{p}.attn.to_qkv");
+                let prepared = if let Some(rotation) = &packed_angles {
+                    w.qkv_prepacked(
+                        &packed,
+                        normed.as_ref(),
+                        &name,
+                        layout,
+                        (&ones, &ones),
+                        1e-5,
+                        Some(rotation),
+                    )?
+                } else {
+                    None
+                };
+                let qkv = match prepared {
+                    Some(parts) => AttentionInputs {
+                        rows: tokens,
+                        heads: tiles * heads,
+                        ..parts
+                    },
+                    None => inputs(&w.linear_prepacked(&packed, normed.as_ref(), &name)?)?,
+                };
+                let attended = attend(qkv, &p)?;
                 let (updated, normed, packed) = x.add_norm_pack(
                     Some((&attended, &w.vector(&format!("{p}.scale1"))?, 0)),
                     &w.vector(&format!("{p}.norm2.weight"))?,
@@ -406,7 +506,7 @@ impl MetalVideoDecoder {
                     &w.norm(&x, &format!("{p}.norm1"), 1e-5)?,
                     &format!("{p}.attn.to_qkv"),
                 )?;
-                let attended = attend(&qkv, &p)?;
+                let attended = attend(inputs(&qkv)?, &p)?;
                 x = x.add_scaled(&attended, &w.vector(&format!("{p}.scale1"))?)?;
                 let normed = w.norm(&x, &format!("{p}.norm2"), 1e-5)?;
                 let (w1, w2) = (format!("{p}.ff.w1"), format!("{p}.ff.w2"));
@@ -422,12 +522,10 @@ impl MetalVideoDecoder {
         }
 
         let features = 3 * self.patch_frames * SPATIAL_RATIO * SPATIAL_RATIO;
-        let projected = linear(&w.norm(&x, "decoder.norm_out", 1e-5)?, "decoder.proj_out")?.slice(
-            0,
-            patches * tiles,
-            0,
-            features,
-        )?;
+        let projected = project_tiles(&x, separate, |x| {
+            linear(&w.norm(x, "decoder.norm_out", 1e-5)?, "decoder.proj_out")
+        })?
+        .slice(0, patches * tiles, 0, features)?;
         let (f, h, wp) = (frames * self.patch_frames, height * 16, width * 16);
         let pixels = Array::empty(&w.device, tiles * 3, f * h * wp)?;
         w.device.run(
@@ -661,14 +759,8 @@ impl MetalVideoDecoder {
         let mut previous: Vec<Option<Array>> = vec![None; columns.starts.len()];
         let mut left_tile: Option<Array> = None;
 
-        // A picture's tiles of a few hundred tokens each leave most of the matrix units idle, so
-        // they decode as many at a time as fill BATCH_TOKENS. A video's go one at a time.
-        let per_batch = if self.is_picture() {
-            let tokens = cf * (th / 16) * (tw / 16) + self.registers + 1;
-            (BATCH_TOKENS / tokens).max(1)
-        } else {
-            1
-        };
+        let tokens = cf * (th / 16) * (tw / 16) + self.registers + 1;
+        let per_batch = self.tile_batch(tokens, rows.starts.len() * columns.starts.len())?;
         let places: Vec<(usize, usize)> = (0..rows.starts.len())
             .flat_map(|row| (0..columns.starts.len()).map(move |column| (row, column)))
             .collect();
@@ -901,4 +993,96 @@ struct Geometry {
     cf: usize,
     canvas_frames: usize,
     output_frames: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_batches_fit_the_rows_and_the_available_working_set() {
+        let tokens = 7 * 16 * 16 + 5;
+        let bytes = tokens * (32 * 2048 + 8 * 16384);
+        assert_eq!(video_capacity(tokens, 2048, 16384, 0), 1);
+        assert_eq!(video_capacity(tokens, 2048, 16384, 2 * bytes - 1), 1);
+        assert_eq!(video_capacity(tokens, 2048, 16384, 2 * bytes), 2);
+        assert_eq!(
+            video_capacity(tokens, 2048, 16384, usize::MAX),
+            MAX_VIDEO_TILES
+        );
+        assert_eq!(video_capacity(4096, 2048, 16384, usize::MAX), 4);
+        assert_eq!(video_capacity(BATCH_TOKENS + 1, 2048, 16384, usize::MAX), 1);
+    }
+
+    #[test]
+    fn edge_projections_see_one_tile_and_reassemble_interleaved_rows() {
+        let device = Device::new().unwrap();
+        for tiles in [1, 2, 3, 6] {
+            let values: Vec<_> = (0..17 * tiles * 8).map(|i| i as f32).collect();
+            let x = Array::from_f32(&device, 17 * tiles, 8, &values).unwrap();
+            let y = project_tiles(&x, tiles, |one| {
+                assert_eq!(one.shape(), [17, 8]);
+                one.slice(0, 17, 2, 4)
+            })
+            .unwrap();
+            let expected: Vec<_> = values
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .flat_map(|r| &r[2..6])
+                .copied()
+                .collect();
+            assert_eq!(y.shape(), [17 * tiles, 4]);
+            assert_eq!(y.to_f32().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the INT8 video VAE and a Metal device with tensor operations"]
+    fn packed_video_tiles_match_separate_decodes() {
+        let path = std::env::var("MMH3_VIDEO_VAE").unwrap();
+        let file = SafeTensors::open(std::path::Path::new(&path)).unwrap();
+        let mut decoder =
+            MetalVideoDecoder::load(&file, "", DEFAULT_TILE_SIZE, DEFAULT_TILE_OVERLAP_MIN)
+                .unwrap();
+        decoder
+            .set_precision(LinearPrecision::Int8, AttentionPrecision::Fp16)
+            .unwrap();
+        let (frames, h, w) = (7, 16, 16);
+        let patches = frames * h * w;
+        let channels = decoder.channels;
+        let n = decoder
+            .tile_batch(patches + decoder.registers + 1, 3)
+            .unwrap();
+        assert!(n > 1);
+        let rows = (0..n * patches * channels)
+            .map(|i| ((i * 137 + i / 17) % 1741) as f32 / 512.0 - 1.7)
+            .collect::<Vec<_>>();
+        let together = decoder
+            .tiles(&rows, n, frames, h, w)
+            .unwrap()
+            .to_f32()
+            .unwrap();
+        for tile in 0..n {
+            let offset = tile * channels;
+            let values = rows
+                .chunks_exact(n * channels)
+                .flat_map(|row| &row[offset..offset + channels])
+                .copied()
+                .collect::<Vec<_>>();
+            let single = decoder
+                .tiles(&values, 1, frames, h, w)
+                .unwrap()
+                .to_f32()
+                .unwrap();
+            let start = tile * single.len();
+            for (i, expected) in single.iter().enumerate() {
+                assert_eq!(
+                    together[start + i].to_bits(),
+                    expected.to_bits(),
+                    "tile {tile} at {i}"
+                );
+            }
+        }
+    }
 }
