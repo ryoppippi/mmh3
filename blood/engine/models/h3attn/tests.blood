@@ -186,6 +186,20 @@ test "VSA windows offset every tile and the kernel writes directly to the batch"
     let _ = g.schedule([out])?
 }
 
+test "unsigned FP32 extents stay valid but half attention requires signed offsets" {
+    let g = h3graph.Graph.new()
+    let rows: u64 = 131072
+    let cols: u64 = 128 * 128
+    let pass = sol(mut g, rows, 128, 1.3, (0,1), (0,0))?
+    let q = g.empty(rows,cols)?
+    let full = Inputs { q, k: q, v: q, heads: 128, dim: 128, half: false, quant: .None }
+    let out = sparse(mut g, pass, full, .None)?
+    assert out.len() == 2147483648
+    let h = g.bind(rows,cols,rows * cols * 2,.Empty)?
+    let half = Inputs.from_half(h,h,h,128,128)?
+    assert (try sparse(mut g, pass, half, .None)).is_err()
+}
+
 test "invalid sparse window counts fail before binding the tables" {
     let g = h3graph.Graph.new()
     for count in [0u64, 4294967296u64] {

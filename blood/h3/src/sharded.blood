@@ -216,7 +216,9 @@ fn do_step(s: ActiveStep, mut m: ResidentModel, d: h3gpu.Device, step: h3wire.St
     if !s.whole { cfg.rank = .Some(s.span) }
     let (rows,outputs) = provide { Peers(s.mesh) } {
         try {
-            m.dit.predict(d,mut m.weights,s.shape,s.layout,cfg,[move tr],true)?
+            let (g, rows) = m.dit.step_graph(d,s.layout,cfg)?
+            let outputs = m.dit.predict(d,mut m.weights,s.shape,g,rows,[move tr],true)?
+            (move rows, move outputs)
         } catch {
             h3graph.Problem { message } => fail invalid_work("diffusion step failed: $message")
         }
