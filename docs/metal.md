@@ -111,6 +111,19 @@ the same encoder. INT8/FP8 attention, NVFP4 and LoRA merge mode are not yet supp
 The Metal CLI supports `generate`, `image`, `latent`, `device` and checkpoint inspection. The
 `bench` and `check` are not yet available. See [Usage](usage.md) for general command options.
 
+## Checkpoint reads
+
+The Rust loader uses up to eight threads per reader, including the calling thread. Set
+`MMH3_READ_WORKERS` to a number from 1 to 64 to change that limit. The loader also caps
+it at the available CPU parallelism and the number of read requests. Use
+`MMH3_READ_WORKERS=1` to read on the calling thread alone when other jobs are busy.
+This setting applies to weights read straight into place. Aligned reads through a staging
+buffer still run in sequence.
+
+By default, Rust asks macOS to bypass the page cache. Set `MMH3_USE_PAGE_CACHE=1` to
+use it. The [Blood host](../blood/README.md) defaults to one reader and uses the page
+cache unless `MMH3_NOCACHE=1` is set.
+
 ## Multiple seeds
 
 Generate several candidates for one text prompt with a single model load. Give each output
