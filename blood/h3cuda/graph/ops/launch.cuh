@@ -6,9 +6,7 @@ struct Operation {
     unsigned dimensions;
 };
 
-const Operation operations[] = {
-@OPS@
-};
+const Operation operations[] = {MMH3_GENERATED_OPERATIONS};
 
 bool valid_shape(const Operation &op, const uint *p) {
     for (unsigned i = 0; i < op.words; ++i)
@@ -38,10 +36,11 @@ bool valid_shape(const Operation &op, const uint *p) {
         return p[1] <= p[2];
     if (k == (const void *)op_attention_sparse_128)
         return p[0] <= UINT32_MAX / 8;
-    unsigned width = k == (const void *)op_attention_32 ? 32 :
-                     k == (const void *)op_attention_64 ? 64 :
-                     k == (const void *)op_attention_128 ? 128 :
-                     k == (const void *)op_attention_256 ? 256 : 0;
+    unsigned width = k == (const void *)op_attention_32    ? 32
+                     : k == (const void *)op_attention_64  ? 64
+                     : k == (const void *)op_attention_128 ? 128
+                     : k == (const void *)op_attention_256 ? 256
+                                                           : 0;
     if (width)
         return p[3] <= width && p[1] % p[2] == 0 &&
                ((uint64_t(p[5]) + 7) / 8) * p[1] <= UINT32_MAX && p[5] <= UINT32_MAX - 7;
@@ -49,8 +48,8 @@ bool valid_shape(const Operation &op, const uint *p) {
 }
 } // namespace
 
-cudaError_t launch_ops(const char *name, void *const *b, size_t n, const uint32_t *p,
-                       size_t np, uint64_t count, unsigned group, bool groups, cudaStream_t stream) {
+cudaError_t launch_ops(const char *name, void *const *b, size_t n, const uint32_t *p, size_t np,
+                       uint64_t count, unsigned group, bool groups, cudaStream_t stream) {
     if (!name || !b || !p || !count || count > UINT32_MAX || !group || group > 1024 ||
         (groups && group != 256))
         return cudaErrorInvalidValue;
