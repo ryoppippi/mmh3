@@ -149,15 +149,16 @@ pub fn Device.output(d: Device, files: Files, g: h3graph.Graph, out: h3graph.Buf
     needs { Gpu, Reader } fails { h3graph.Problem } {
     let plan = g.schedule([out])?
     let cache = Cache { buffers: Map.new(), limit: room(d, plan, 0)? }
-    provide { Collective.Local } { retain(d,files,mut cache,g,plan,out)? }
+    provide { Collective.Local } { retain(d,files,mut cache,g,plan,out,{ => false })? }
 }
 
-fn retain(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan: h3graph.Schedule, out: h3graph.Buffer) -> Output
+fn retain(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan: h3graph.Schedule, out: h3graph.Buffer,
+    reclaim: () -> bool from { reclaim }) -> Output
     needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
     let handles = Vec.filled<u64>(g.last.len(),0)
     let borrowed = Vec.filled<bool>(g.last.len(),false)
     defer clear(d,handles,borrowed)
-    launch(d,files,mut cache,g,plan,Map.new(),mut handles,mut borrowed,{ => false })?
+    launch(d,files,mut cache,g,plan,Map.new(),mut handles,mut borrowed,reclaim)?
     d.sync()?
     let raw = handles[out.index()]
     if raw == 0 { fail h3graph.Problem { message: "missing graph output" } }

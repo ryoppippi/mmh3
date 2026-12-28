@@ -14,15 +14,28 @@ pub linear struct Weights {
     priv ctx: u64
     priv cache: Cache
     priv setup: Cache
+    priv media: Cache
 }
 
 pub fn Weights.new(d: Device, move files: Files) -> Weights {
     Weights { files: move files, ctx: d.ctx,
-        cache: Cache { buffers: Map.new(), keep: true }, setup: Cache { buffers: Map.new(), keep: true } }
+        cache: Cache { buffers: Map.new(), keep: true }, setup: Cache { buffers: Map.new(), keep: true },
+        media: Cache { buffers: Map.new(), keep: true } }
 }
 
 pub fn Weights.stats(w: Weights) -> (u64, u64, u64) {
     (w.cache.bytes+w.setup.bytes, w.cache.hits+w.setup.hits, w.cache.reads+w.setup.reads)
+}
+
+pub fn Weights.decoder_stats(w: Weights) -> (u64,u64,u64) {
+    (w.media.bytes,w.media.hits,w.media.reads)
+}
+
+pub fn Weights.held(w: Weights) -> u64 { w.cache.bytes+w.setup.bytes+w.media.bytes }
+
+pub fn Weights.retained(w: Weights, file: u64) -> bool {
+    for span in w.media.buffers.keys() { if span.0 == file { return true } }
+    false
 }
 
 fn Cache.purge(mut c: Cache, ctx: u64) needs { Gpu } {
@@ -31,26 +44,62 @@ fn Cache.purge(mut c: Cache, ctx: u64) needs { Gpu } {
     c.bytes = 0
 }
 
-fn Cache.trim(mut c: Cache, ctx: u64, limit: u64) needs { Gpu } {
-    if c.bytes <= limit { return }
-    if limit == 0 { c.purge(ctx); return }
-    for span in c.buffers.keys() {
-        if c.buffers.remove(span) is .Some(h) {
-            Gpu.release(ctx,h)
-            c.bytes -= span.2
-            if c.bytes <= limit { break }
-        }
+fn Cache.remove(mut c: Cache, ctx: u64, span: (u64,u64,u64)) needs { Gpu } {
+    if c.buffers.remove(span) is .Some(h) {
+        Gpu.release(ctx,h)
+        c.bytes -= span.2
     }
 }
 
+fn Cache.trim(mut c: Cache, ctx: u64, limit: u64, prefer: Option<u64>) needs { Gpu } {
+    if c.bytes <= limit { return }
+    if limit == 0 { c.purge(ctx); return }
+    if prefer is .Some(id) {
+        for span in c.buffers.keys() {
+            if span.0 != id { c.remove(ctx,span) }
+            if c.bytes <= limit { return }
+        }
+    }
+    for span in c.buffers.keys() {
+        c.remove(ctx,span)
+        if c.bytes <= limit { break }
+    }
+}
+
+fn Cache.forget(mut c: Cache, ctx: u64, first: u64, end: u64) needs { Gpu } {
+    for span in c.buffers.keys() {
+        if span.0 >= first && span.0 < end { c.remove(ctx,span) }
+    }
+}
+
+pub fn Weights.forget(mut w: Weights, first: u64, end: u64) needs { Gpu, Disk } {
+    let before = w.held()
+    w.media.forget(w.ctx,first,end)
+    w.setup.forget(w.ctx,first,end)
+    w.cache.forget(w.ctx,first,end)
+    if before != w.held() { let _ = Gpu.sync(w.ctx) }
+    w.files.close_range(first,end)
+}
+
+// Only caches outside the running graph may be reclaimed. Its live bindings
+// can still borrow any buffer in the active cache.
+fn reclaim_idle(ctx: u64, mut a: Cache, mut b: Cache) -> bool needs { Gpu } {
+    if a.bytes == 0 && b.bytes == 0 { return false }
+    a.purge(ctx)
+    b.purge(ctx)
+    Gpu.sync(ctx) == 0
+}
+
 pub fn Weights.clear(mut w: Weights) needs { Gpu } {
+    w.media.purge(w.ctx)
     w.setup.purge(w.ctx)
     w.cache.purge(w.ctx)
 }
 
 pub fn Weights.close(move w: Weights) needs { Gpu, Disk } {
-    let Weights { files, ctx, cache, setup } = move w
-    let held = cache.bytes > 0 || setup.bytes > 0
+    let Weights { files, ctx, cache, setup, media } = move w
+    let held = cache.bytes > 0 || setup.bytes > 0 || media.bytes > 0
+    media.purge(ctx)
     setup.purge(ctx)
     cache.purge(ctx)
     // An idle worker keeps its device open. CUDA queues frees on its stream.
@@ -127,6 +176,20 @@ fn Cache.weight(mut c: Cache, d: Device, files: Files, id: u64, offset: u64, byt
     (h, false)
 }
 
+fn execute_cached(d: Device, files: Files, mut active: Cache, mut first: Cache, mut second: Cache, g: h3graph.Graph,
+    plan: h3graph.Schedule, inputs: Map<str,Vec<f32>>, outputs: [h3graph.Buffer])
+    -> Vec<Vec<f32>> needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
+    execute(d,files,mut active,g,plan,inputs,outputs,{ => reclaim_idle(d.ctx,mut first,mut second) })?
+}
+
+fn retain_cached(d: Device, files: Files, mut active: Cache, mut first: Cache, mut second: Cache,
+    g: h3graph.Graph, plan: h3graph.Schedule, out: h3graph.Buffer)
+    -> Output needs { Gpu, Reader } fails { h3graph.Problem } {
+    provide { Collective.Local } {
+        retain(d,files,mut active,g,plan,out,{ => reclaim_idle(d.ctx,mut first,mut second) })?
+    }
+}
+
 pub fn Weights.execute(mut w: Weights, d: Device, g: h3graph.Graph, inputs: Map<str, Vec<f32>>, outputs: [h3graph.Buffer])
     -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
     provide { Collective.Local } { w.distributed(d,g,inputs,outputs)? }
@@ -135,13 +198,13 @@ pub fn Weights.execute(mut w: Weights, d: Device, g: h3graph.Graph, inputs: Map<
 pub fn Weights.distributed(mut w: Weights, d: Device, g: h3graph.Graph, inputs: Map<str, Vec<f32>>, outputs: [h3graph.Buffer])
     -> Vec<Vec<f32>> needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
     let plan = w.admit(d,g,outputs,.Sampler)?
-    execute(d, w.files, mut w.cache, g, plan, inputs, outputs, { => false })?
+    execute_cached(d,w.files,mut w.cache,mut w.media,mut w.setup,g,plan,inputs,outputs)?
 }
 
 pub fn Weights.prepare(mut w: Weights, d: Device, g: h3graph.Graph, inputs: Map<str, Vec<f32>>, outputs: [h3graph.Buffer])
     -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
     let plan = w.admit(d,g,outputs,.Setup)?
-    provide { Collective.Local } { execute(d, w.files, mut w.setup, g, plan, inputs, outputs, { => false })? }
+    provide { Collective.Local } { execute_cached(d,w.files,mut w.setup,mut w.media,mut w.cache,g,plan,inputs,outputs)? }
 }
 
 // File numbers start at zero for each Files instance. Share the memory allowance
@@ -153,7 +216,7 @@ pub fn Weights.alongside(mut w: Weights, d: Device, files: Files, g: h3graph.Gra
     // Actual allocation can fail below the estimate. Only this independent graph
     // can release the resident handles without invalidating an active binding.
     temporary(d,files,g,plan,inputs,outputs,spare,{ =>
-        if w.cache.bytes == 0 && w.setup.bytes == 0 { return false }
+        if w.held() == 0 { return false }
         w.clear()
         Gpu.sync(w.ctx) == 0
     })?
@@ -162,13 +225,28 @@ pub fn Weights.alongside(mut w: Weights, d: Device, files: Files, g: h3graph.Gra
 pub fn Weights.output(mut w: Weights, d: Device, g: h3graph.Graph, out: h3graph.Buffer)
     -> Output needs { Gpu, Reader } fails { h3graph.Problem } {
     let plan = w.admit(d,g,[out],.Sampler)?
-    provide { Collective.Local } { retain(d, w.files, mut w.cache, g, plan, out)? }
+    retain_cached(d,w.files,mut w.cache,mut w.media,mut w.setup,g,plan,out)?
+}
+
+pub fn Weights.decode(mut w: Weights, d: Device, file: u64, g: h3graph.Graph, inputs: Map<str,Vec<f32>>, out: h3graph.Buffer)
+    -> Vec<f32> needs { Gpu, Reader } fails { h3graph.Problem } {
+    let plan = w.admit(d,g,[out],.Decoder(file))?
+    let results = provide { Collective.Local } {
+        execute_cached(d,w.files,mut w.media,mut w.setup,mut w.cache,g,plan,inputs,[out])?
+    }
+    results.pop() ?? fail h3graph.Problem { message: "missing decoder output" }
+}
+
+pub fn Weights.decode_output(mut w: Weights, d: Device, file: u64, g: h3graph.Graph, out: h3graph.Buffer)
+    -> Output needs { Gpu, Reader } fails { h3graph.Problem } {
+    let plan = w.admit(d,g,[out],.Decoder(file))?
+    retain_cached(d,w.files,mut w.media,mut w.setup,mut w.cache,g,plan,out)?
 }
 
 @derive(Copy)
-enum WeightUse { Sampler, Setup, Independent }
+enum WeightUse { Sampler, Setup, Independent, Decoder(u64) }
 
-struct Reservation { sampler: u64, streaming: bool }
+struct Reservation { sampler: u64, setup: u64, streaming: bool }
 
 // A single checkpoint span can be bound by several operations. Count it
 // once whether the first binding hits a resident handle or reads the file.
@@ -188,23 +266,26 @@ fn Cache.demand(c: Cache, g: h3graph.Graph, room: u64) -> Option<u64> {
     .Some(bytes)
 }
 
-fn WeightUse.reservation(usage: WeightUse, sampler: Cache, setup: Cache, g: h3graph.Graph, plan: h3graph.Schedule,
-    room: u64, pooled: bool) -> Reservation {
+fn WeightUse.reservation(usage: WeightUse, sampler: Cache, setup: Cache, media: Cache, g: h3graph.Graph,
+    plan: h3graph.Schedule, room: u64, pooled: bool) -> Reservation {
     if !pooled {
         let reserve = if usage is .Sampler { std.num.max(plan.traffic,sampler.bytes) } else { sampler.bytes }
-        return Reservation { sampler: reserve, streaming: false }
+        return Reservation { sampler: reserve, setup: setup.bytes, streaming: false }
     }
-    // The sampler can displace setup weights. Independent graphs never
-    // borrow handles, even when file numbers coincide across Files instances.
+    // The sampler can displace setup weights, and both take precedence over decoders.
+    // Independent graphs never borrow handles, even when file numbers coincide.
     if usage is .Sampler {
-        if sampler.demand(g,room) is .Some(bytes) {
-            return Reservation { sampler: bytes, streaming: false }
-        }
-        return Reservation { sampler: room, streaming: plan.reads > 0 }
+        let wanted = sampler.demand(g,room)
+        return Reservation { sampler: wanted ?? room, setup: setup.bytes, streaming: plan.reads > 0 && wanted is .None }
     }
     let left = room-std.num.min(room,sampler.bytes)
-    let streaming = plan.reads > 0 && (usage is .Independent || setup.demand(g,left) is .None)
-    Reservation { sampler: sampler.bytes, streaming }
+    if usage is .Setup {
+        let wanted = setup.demand(g,left)
+        return Reservation { sampler: sampler.bytes, setup: wanted ?? left, streaming: plan.reads > 0 && wanted is .None }
+    }
+    let free = left-std.num.min(left,setup.bytes)
+    let streaming = plan.reads > 0 && (usage is .Independent || media.demand(g,free) is .None)
+    Reservation { sampler: sampler.bytes, setup: setup.bytes, streaming }
 }
 
 fn retention_limit(g: h3graph.Graph, plan: h3graph.Schedule, room: u64, caps: [u64; 2]) -> u64 {
@@ -252,21 +333,24 @@ fn Weights.admit(mut w: Weights, d: Device, g: h3graph.Graph, outputs: [h3graph.
     -> h3graph.Schedule needs { Gpu } fails { h3graph.Problem } {
     if w.ctx != d.ctx { fail h3graph.Problem { message: "wrong device for resident weights" } }
     let plan = g.schedule(outputs)?
-    let available = room(d, plan, w.cache.bytes+w.setup.bytes)?
+    let available = room(d,plan,w.held())?
     let pooled = d.pool_limit != 0 && available > 0 && Gpu.backend() == 1
-    let reserved = usage.reservation(w.cache,w.setup,g,plan,available,pooled)
+    let reserved = usage.reservation(w.cache,w.setup,w.media,g,plan,available,pooled)
     let limit = available
     if reserved.streaming {
         let caps: [u64; 2] = [0,0]
         Gpu.pool_limits(d.ctx,mut caps)
         limit = retention_limit(g,plan,available,caps)
     }
-    // A prompt runs once, whereas every sampler step needs the diffusion weights.
-    // Evict only between graphs, before any live binding can borrow a handle.
-    w.setup.trim(d.ctx,limit-std.num.min(reserved.sampler,limit))
-    w.cache.limit = limit-w.setup.bytes
-    w.cache.trim(d.ctx,w.cache.limit)
-    w.setup.limit = limit-w.cache.bytes
+    // Only inactive caches can release handles after the first binding.
+    let decoder: Option<u64> = if usage is .Decoder(file) { .Some(file) } else { .None }
+    let left = limit-std.num.min(reserved.sampler,limit)
+    w.media.trim(d.ctx,left-std.num.min(left,reserved.setup),decoder)
+    w.setup.trim(d.ctx,left-w.media.bytes,.None)
+    w.cache.limit = limit-w.setup.bytes-w.media.bytes
+    w.cache.trim(d.ctx,w.cache.limit,.None)
+    w.setup.limit = limit-w.cache.bytes-w.media.bytes
+    w.media.limit = limit-w.cache.bytes-w.setup.bytes
     move plan
 }
 
@@ -310,14 +394,14 @@ test "a disjoint resident span cannot pay for the next graph" {
     let plan = g.schedule([])?
     assert plan.peak == 64 && plan.traffic == 256
     let empty = Cache { buffers: Map.new(), keep: true }
-    assert !WeightUse.Sampler.reservation(resident,empty,g,plan,256,true).streaming
-    assert WeightUse.Setup.reservation(resident,empty,g,plan,256,true).streaming
-    assert WeightUse.Independent.reservation(resident,empty,g,plan,512,true).streaming
-    assert !WeightUse.Setup.reservation(empty,resident,g,plan,256,true).streaming
+    assert !WeightUse.Sampler.reservation(resident,empty,empty,g,plan,256,true).streaming
+    assert WeightUse.Setup.reservation(resident,empty,empty,g,plan,256,true).streaming
+    assert WeightUse.Independent.reservation(resident,empty,empty,g,plan,512,true).streaming
+    assert !WeightUse.Setup.reservation(empty,resident,empty,g,plan,256,true).streaming
     let _ = resident.buffers.remove((1,0,64))
     resident.buffers.insert((2,0,64),5)
-    assert WeightUse.Sampler.reservation(resident,empty,g,plan,256,true).streaming
-    assert WeightUse.Setup.reservation(empty,resident,g,plan,256,true).streaming
+    assert WeightUse.Sampler.reservation(resident,empty,empty,g,plan,256,true).streaming
+    assert WeightUse.Setup.reservation(empty,resident,empty,g,plan,256,true).streaming
     assert resident.demand(g,320) is .Some(_)
     assert retention_limit(g,plan,256,[256,4]) == 192
 }
@@ -338,14 +422,15 @@ test "a disjoint sampler evicts setup before streaming a weight that fits" {
     for offset in [0u64,64] {
         let _ = g.bind(1,64,64,.Checkpoint { file: 2, offset, key: "new" })?
     }
+    let media = Cache { buffers: Map.new() }
     let sampler = Cache { buffers: Map.new(), bytes: 128, keep: true }
     sampler.buffers.insert((1,0,128),11)
     let setup = Cache { buffers: Map.new(), bytes: 128, keep: true }
     setup.buffers.insert((3,0,128),12)
     let plan = g.schedule([])?
-    let r = WeightUse.Sampler.reservation(sampler,setup,g,plan,256,true)
+    let r = WeightUse.Sampler.reservation(sampler,setup,media,g,plan,256,true)
     assert !r.streaming && r.sampler == 256
-    let automatic = WeightUse.Sampler.reservation(sampler,setup,g,plan,256,false)
+    let automatic = WeightUse.Sampler.reservation(sampler,setup,media,g,plan,256,false)
     assert !automatic.streaming && automatic.sampler == 128
 }
 
@@ -356,14 +441,47 @@ test "a checkpoint bound twice reserves only one allocation before and after a h
     }
     let plan = g.schedule([])?
     assert plan.traffic == 192
+    let media = Cache { buffers: Map.new() }
     let sampler = Cache { buffers: Map.new(), keep: true }
     let setup = Cache { buffers: Map.new(), keep: true }
-    let cold = WeightUse.Sampler.reservation(sampler,setup,g,plan,96,true)
+    let cold = WeightUse.Sampler.reservation(sampler,setup,media,g,plan,96,true)
     assert !cold.streaming && cold.sampler == 96
     sampler.buffers.insert((1,0,96),7)
     sampler.bytes = 96
-    let hot = WeightUse.Sampler.reservation(sampler,setup,g,plan,96,true)
+    let hot = WeightUse.Sampler.reservation(sampler,setup,media,g,plan,96,true)
     assert !hot.streaming && hot.sampler == 96
+}
+
+test "prompt setup can reclaim decoder space without displacing sampler weights" {
+    let g = h3graph.Graph.new()
+    let _ = g.bind(1,96,96,.Checkpoint { file: 1, offset: 0, key: "prompt" })?
+    let plan = g.schedule([])?
+    let sampler = Cache { buffers: Map.new(), bytes: 128, keep: true }
+    sampler.buffers.insert((0,0,128),11)
+    let setup = Cache { buffers: Map.new(), keep: true }
+    let media = Cache { buffers: Map.new(), bytes: 96, keep: true }
+    media.buffers.insert((2,0,96),12)
+    let r = WeightUse.Setup.reservation(sampler,setup,media,g,plan,224,true)
+    assert !r.streaming && r.sampler == 128 && r.setup == 96
+    let tight = WeightUse.Setup.reservation(sampler,setup,media,g,plan,192,true)
+    assert tight.streaming && tight.sampler == 128 && tight.setup == 64
+}
+
+test "decoder demand borrows only its own handles in spare space" {
+    let g = h3graph.Graph.new()
+    let _ = g.bind(1,64,64,.Checkpoint { file: 1, offset: 0, key: "decode" })?
+    let plan = g.schedule([])?
+    let sampler = Cache { buffers: Map.new(), bytes: 64, keep: true }
+    sampler.buffers.insert((0,0,64),11)
+    let setup = Cache { buffers: Map.new(), bytes: 64, keep: true }
+    setup.buffers.insert((1,0,64),12)
+    let media = Cache { buffers: Map.new(), bytes: 64, keep: true }
+    media.buffers.insert((2,0,64),13)
+    let cold = WeightUse.Decoder(1).reservation(sampler,setup,media,g,plan,192,true)
+    assert cold.streaming && cold.sampler == 64 && cold.setup == 64
+    let _ = media.buffers.remove((2,0,64))
+    media.buffers.insert((1,0,64),14)
+    assert !WeightUse.Decoder(1).reservation(sampler,setup,media,g,plan,192,true).streaming
 }
 
 test "retaining a small weight preserves room for the queued read" {

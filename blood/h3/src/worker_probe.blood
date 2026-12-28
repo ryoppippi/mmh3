@@ -16,12 +16,12 @@ priv fn worker_fixture(d: h3gpu.Device, path: str, ending: Ending, o: h3cli.Opti
     fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3net.Remote } {
     std.sys.Fs.write(path,[0,0,128,63])?
     let identity = model_identity(o)?
-    let weights = h3gpu.Weights.new(d,h3gpu.Files.new())
-    errdefer h3gpu.Weights.close(move weights)
-    let file = weights.files.add(path)?
+    let media = MediaCache.new(d,true)
+    errdefer MediaCache.close(move media)
+    let file = media.weights.files.add(path)?
     let g = h3graph.Graph.new()
     let out = g.bind(1,1,4,.Checkpoint { file,offset: 0,key: "weight" })?
-    assert weights.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    assert media.weights.execute(d,g,Map.new(),[out])?[0][0] == 1.0
     let dit = sample_denoiser()?
     let shape = h3layout.GenerationShape.new(64,32,22)?
     let layout = dit.conditions.layout(shape,dit.tokens)?
@@ -34,8 +34,8 @@ priv fn worker_fixture(d: h3gpu.Device, path: str, ending: Ending, o: h3cli.Opti
     let active = ActiveStep { mesh: move mesh, span: shard.own(), whole: true, hits: 0, reads: 0, shape,
         layout: move layout, sparse: sample_request(shape,3,[]).sparse, video_shift: 1.0,
         audio_shift: 1.0, steps: 2, reusable: !(ending is .Unused) }
-    let m = ResidentModel { identity: identity.clone(), weights: move weights, dit: move dit }
-    let state = StepState { session: .Some(move active), model: .Some(move m) }
+    let m = ResidentModel { identity: identity.clone(), first: file, end: file+1, dit: move dit }
+    let state = StepState { media: move media, session: .Some(move active), model: .Some(move m) }
     state.prompt.keep(move prompt,{ p => p.ids.len() })
     (move state,move g,out,move identity)
 }
@@ -57,19 +57,19 @@ priv fn worker_lifetime(d: h3gpu.Device, path: str, ending: Ending)
     state.finish()
     assert state.session.is_none() && !state.prompt.entries.is_empty()
     if ending is .Complete {
-        let cached = worker_model(mut state.model,d,o,identity.clone())?
-        defer close_model(std.mem.replace(mut state.model,.Some(move cached)))
+        let cached = worker_model(mut state.model,mut state.media.weights,o,identity.clone())?
+        defer close_model(mut state.media.weights,std.mem.replace(mut state.model,.Some(move cached)))
         assert cached.dit.tokens == 0 && cached.dit.conditions.rows.is_empty()
-        assert cached.weights.execute(d,g,Map.new(),[out])?[0][0] == 1.0
-        assert cached.weights.stats().1 == 1 && cached.weights.stats().2 == 4
+        assert state.media.weights.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+        assert state.media.weights.stats().1 == 1 && state.media.weights.stats().2 == 4
     } else if ending is .Different || ending is .Stale {
         assert state.model.is_some()
         let other = identity.clone()
         if ending is .Stale { overwrite(path,[1,2])? } else { other.strength += 1 }
         // The four-byte fixture cannot be parsed as a new diffusion checkpoint.
         let refused = try {
-            let loaded = worker_model(mut state.model,d,o,move other)?
-            close_model(.Some(move loaded))
+            let loaded = worker_model(mut state.model,mut state.media.weights,o,move other)?
+            close_model(mut state.media.weights,.Some(move loaded))
             false
         } catch {
             h3graph.Problem { .. } => true
@@ -81,11 +81,60 @@ priv fn worker_lifetime(d: h3gpu.Device, path: str, ending: Ending)
     if ending is .Complete { assert state.model.is_some() }
     state.unload()
     assert state.model.is_none() && state.prompt.entries.is_empty()
+    assert state.media.weights.held() == 0 && state.media.sources.is_empty()
+}
+
+priv fn decoder_fixture(value: f32) -> Vec<u8> {
+    let header = r#"{"bias":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(header.len())
+    bytes.push_str(header)
+    bytes.push_u32_le(value.to_bits())
+    bytes.into_vec()
+}
+
+priv fn decoder_lifetime(d: h3gpu.Device, path: str)
+    needs { std.sys.Fs, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let media = MediaCache.new(d,true)
+    defer MediaCache.close(move media)
+    let previous = 0u64
+    for k in 0..3 {
+        let expected = if k == 0 { 1.0f32 } else if k == 1 { 2.0f32 } else { 3.0f32 }
+        let data = decoder_fixture(expected)
+        if k == 2 { overwrite(path,data)? } else { std.sys.Fs.write(path,data)? }
+        let i = media.source(path,.VideoVae)?
+        let file = media.sources[i].id
+        if k > 0 { assert file > previous && !media.weights.retained(previous) }
+        previous = file
+        assert media.loaded().is_empty()
+        let g = h3graph.Graph.new()
+        let offset = media.sources[i].header.data_offset
+        let out = g.bind(1,1,4,.Checkpoint { file,offset,key: "bias" })?
+        for _n in 0..2 {
+            let j = media.source(path,.VideoVae)?
+            assert j == i && media.sources[j].id == file
+            assert media.run(d,i,g,Map.new(),out)?[0] == expected
+        }
+        assert media.loaded() == [h3server.Model.VideoVae]
+        assert media.weights.held() == 4 && media.sources.len() == 1
+    }
+    assert media.weights.decoder_stats().1 == 3 && media.weights.decoder_stats().2 == 12
+    let j = media.source(path,.ImageVae)?
+    assert media.sources[j].id > previous && media.sources.len() == 2
+    media.forget(.ImageVae)
+    assert media.weights.retained(previous)
+    let g = h3graph.Graph.new()
+    let out = g.bind(1,1,4,.Checkpoint { file: previous,offset: media.sources[0].header.data_offset,key: "bias" })?
+    std.sys.Fs.write(path,decoder_fixture(4.0))?
+    assert (try media.run(d,0,g,Map.new(),out)).is_err()
+    media.unload()
+    assert media.sources.is_empty() && media.loaded().is_empty() && media.weights.held() == 0
 }
 
 pub fn probe_worker_lifetime(d: h3gpu.Device, path: str)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
     fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3net.Remote } {
+    decoder_lifetime(d,path)?
     for ending in [Ending.Complete, .Unused, .Failed, .Replaced, .Overwritten, .Different, .Stale] {
         worker_lifetime(d,path,ending)?
     }

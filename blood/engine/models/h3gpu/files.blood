@@ -8,22 +8,36 @@ pub shareable extern service Disk {
     fn set_nocache(fd: i32) = "mmh3_gpu_set_nocache"
 }
 
-pub linear struct Files { priv fds: Vec<i32> }
+// Graphs use file numbers as part of their cache keys. Never recycle a number
+// when replacing one model while another model remains on the device.
+pub linear struct Files { priv fds: Map<u64,i32>, priv next: u64 = 0 }
 
-pub fn Files.new() -> Files { Files { fds: [] } }
+pub fn Files.new() -> Files { Files { fds: Map.new() } }
+
+pub fn Files.position(files: Files) -> u64 { files.next }
+
+fn Files.close_range(mut files: Files, first: u64, end: u64) needs { Disk } {
+    for id in files.fds.keys() {
+        if id >= first && id < end {
+            if files.fds.remove(id) is .Some(fd) { let _ = Disk.close(fd) }
+        }
+    }
+}
 
 pub fn Files.add(mut files: Files, path: str) -> u64 needs { Disk } fails { h3graph.Problem } {
+    if files.next == std.u64.MAX { fail h3graph.Problem { message: "too many checkpoint files" } }
     let fd = Disk.open(terminated(path)?, 0)
     if fd < 0 { fail h3graph.Problem { message: "cannot open $path" } }
     Disk.set_nocache(fd)
-    let id = files.fds.len()
-    files.fds.push(fd)
+    let id = files.next
+    files.next += 1
+    files.fds.insert(id,fd)
     id
 }
 
 pub fn Files.close(move files: Files) needs { Disk } {
-    let Files { fds } = move files
-    for fd in fds { let _ = Disk.close(fd) }
+    let Files { fds, .. } = move files
+    for fd in fds.values_view() { let _ = Disk.close(fd) }
 }
 
 priv fn fill(fd: i32, base: u64, offset: u64, size: u64) -> bool needs { Disk } {
@@ -154,7 +168,8 @@ linear struct Pending { at: u64, buf: u64, bytes: u64, ticket: Transfer }
 
 fn start_read(d: Device, files: Files, id: u64, offset: u64, size: u64, key: str, at: u64,
     reclaim: () -> bool from { reclaim }) -> Pending needs { Gpu, Reader } fails { h3graph.Problem } {
-    if id >= files.fds.len() || size > 9223372036854775807 || offset > 9223372036854775807 - size {
+    let .Some(fd) = files.fds.lookup(id) else { fail h3graph.Problem { message: "unknown checkpoint for $key" } }
+    if size > 9223372036854775807 || offset > 9223372036854775807 - size {
         fail h3graph.Problem { message: "invalid read for $key" }
     }
     let buf = allocate({ => Gpu.alloc(d.ctx, size, .None, d.pool_limit) },reclaim)
@@ -162,7 +177,7 @@ fn start_read(d: Device, files: Files, id: u64, offset: u64, size: u64, key: str
     errdefer Gpu.release(d.ctx, buf)
     let base = allocate({ => Gpu.storage(buf, size) },reclaim)
     if base == 0 { fail h3graph.Problem { message: "no shared storage for $key" } }
-    let ticket = Reader.submit(files.fds[id],base,offset,size)
+    let ticket = Reader.submit(fd,base,offset,size)
     Pending { at, buf, bytes: size, ticket: move ticket }
 }
 
