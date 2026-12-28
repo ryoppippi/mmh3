@@ -1,0 +1,309 @@
+{
+  "base": "63594b5070ac7a83403418362c759aab006e207f",
+  "host": "Apple M5 Max, 128 GiB",
+  "comparison": "Each configuration is compared with the upstream build on the same input with the same number of workers. The two-worker upstream controls used IPv4. Worker partitioning can affect numerical rounding. These are correctness tests and contain no timing claim.",
+  "seed": 1,
+  "prompt": "A small bright red wooden boat drifts down a calm river under a stone bridge. The camera slowly tracks the boat from the bank. Sunlight glitters on the ripples. Only splashing water and birds chirping are audible.",
+  "settings": {
+    "22": {
+      "width": 320,
+      "height": 192,
+      "steps": 1,
+      "schedule": "uniform",
+      "adapter": null
+    },
+    "73": {
+      "width": 640,
+      "height": 384,
+      "steps": 2,
+      "schedule": "pih3",
+      "attention": "dense",
+      "patch": "minimax_h3_pih3_2step_dwd.safetensors",
+      "pixel_refiner": false
+    }
+  },
+  "streams": "FFmpeg streamhash SHA-256 over decoded YUV420p and decoded stereo 32 kHz float32 PCM. NUT outputs are uncompressed.",
+  "download": "The lossless clip is the 73-frame Blood leader with a Rust worker on IPv4 and a Blood worker on IPv6. Its H.264/AAC preview is for viewing only.",
+  "revision": "3ef8ddd3ee5998236e1295edbb84961150c37ff9",
+  "builds": {
+    "Rust": "7dda01733a4843e581f5297aba5efc33f644cfb0",
+    "Blood": "3ef8ddd3ee5998236e1295edbb84961150c37ff9",
+    "previous Rust": "94062a690ededf2a2dc7d3b0feac3daa6924a890",
+    "previous Blood": "492c5ec135e4338f5c22c1f0517a0ca3e34110f5"
+  },
+  "note": "The commit after the Rust build changes only the Blood peer and its test. Checked against the upstream two-worker controls in workers.csv. Each item lists the leader, workers in rank order and control connection families. Each used fresh processes on a single Mac. The 73-frame Blood/Rust/Blood output also matched the earlier brb_46 NUT file byte for byte.",
+  "runs": [
+    {
+      "frames": 22,
+      "leader": "Rust",
+      "workers": [
+        "Rust",
+        "Rust"
+      ],
+      "connections": [
+        "IPv4",
+        "IPv6"
+      ],
+      "matches_upstream": true,
+      "yuv420p_sha256": "ede65b841add4b1aa940b87f04cf6e02beae8bc15047e371287823e9c2db3584",
+      "pcm_f32le_sha256": "49ade1ee8f23f221b8d4db48b75af063f7afacdf70453ef9dd01301e88aca136"
+    },
+    {
+      "frames": 22,
+      "leader": "Blood",
+      "workers": [
+        "Blood",
+        "Blood"
+      ],
+      "connections": [
+        "IPv6",
+        "IPv4"
+      ],
+      "matches_upstream": true,
+      "yuv420p_sha256": "ede65b841add4b1aa940b87f04cf6e02beae8bc15047e371287823e9c2db3584",
+      "pcm_f32le_sha256": "49ade1ee8f23f221b8d4db48b75af063f7afacdf70453ef9dd01301e88aca136"
+    },
+    {
+      "frames": 22,
+      "leader": "Rust",
+      "workers": [
+        "Blood",
+        "Rust"
+      ],
+      "connections": [
+        "IPv4",
+        "IPv6"
+      ],
+      "matches_upstream": true,
+      "yuv420p_sha256": "ede65b841add4b1aa940b87f04cf6e02beae8bc15047e371287823e9c2db3584",
+      "pcm_f32le_sha256": "49ade1ee8f23f221b8d4db48b75af063f7afacdf70453ef9dd01301e88aca136"
+    },
+    {
+      "frames": 22,
+      "leader": "Blood",
+      "workers": [
+        "Rust",
+        "Blood"
+      ],
+      "connections": [
+        "IPv4",
+        "IPv6"
+      ],
+      "matches_upstream": true,
+      "yuv420p_sha256": "ede65b841add4b1aa940b87f04cf6e02beae8bc15047e371287823e9c2db3584",
+      "pcm_f32le_sha256": "49ade1ee8f23f221b8d4db48b75af063f7afacdf70453ef9dd01301e88aca136"
+    },
+    {
+      "frames": 22,
+      "leader": "Rust",
+      "workers": [
+        "Rust",
+        "Blood"
+      ],
+      "connections": [
+        "IPv6",
+        "IPv4"
+      ],
+      "matches_upstream": true,
+      "yuv420p_sha256": "ede65b841add4b1aa940b87f04cf6e02beae8bc15047e371287823e9c2db3584",
+      "pcm_f32le_sha256": "49ade1ee8f23f221b8d4db48b75af063f7afacdf70453ef9dd01301e88aca136"
+    },
+    {
+      "frames": 22,
+      "leader": "Blood",
+      "workers": [
+        "Blood",
+        "Rust"
+      ],
+      "connections": [
+        "IPv6",
+        "IPv4"
+      ],
+      "matches_upstream": true,
+      "yuv420p_sha256": "ede65b841add4b1aa940b87f04cf6e02beae8bc15047e371287823e9c2db3584",
+      "pcm_f32le_sha256": "49ade1ee8f23f221b8d4db48b75af063f7afacdf70453ef9dd01301e88aca136"
+    },
+    {
+      "frames": 22,
+      "leader": "Rust",
+      "workers": [
+        "Blood",
+        "Blood"
+      ],
+      "connections": [
+        "IPv6",
+        "IPv6"
+      ],
+      "matches_upstream": true,
+      "yuv420p_sha256": "ede65b841add4b1aa940b87f04cf6e02beae8bc15047e371287823e9c2db3584",
+      "pcm_f32le_sha256": "49ade1ee8f23f221b8d4db48b75af063f7afacdf70453ef9dd01301e88aca136"
+    },
+    {
+      "frames": 22,
+      "leader": "Blood",
+      "workers": [
+        "Rust",
+        "Rust"
+      ],
+      "connections": [
+        "IPv6",
+        "IPv6"
+      ],
+      "matches_upstream": true,
+      "yuv420p_sha256": "ede65b841add4b1aa940b87f04cf6e02beae8bc15047e371287823e9c2db3584",
+      "pcm_f32le_sha256": "49ade1ee8f23f221b8d4db48b75af063f7afacdf70453ef9dd01301e88aca136"
+    },
+    {
+      "frames": 22,
+      "leader": "previous Rust",
+      "workers": [
+        "previous Blood",
+        "Blood"
+      ],
+      "connections": [
+        "IPv4",
+        "IPv4"
+      ],
+      "matches_upstream": true,
+      "yuv420p_sha256": "ede65b841add4b1aa940b87f04cf6e02beae8bc15047e371287823e9c2db3584",
+      "pcm_f32le_sha256": "49ade1ee8f23f221b8d4db48b75af063f7afacdf70453ef9dd01301e88aca136"
+    },
+    {
+      "frames": 22,
+      "leader": "previous Blood",
+      "workers": [
+        "Rust",
+        "previous Rust"
+      ],
+      "connections": [
+        "IPv4",
+        "IPv4"
+      ],
+      "matches_upstream": true,
+      "yuv420p_sha256": "ede65b841add4b1aa940b87f04cf6e02beae8bc15047e371287823e9c2db3584",
+      "pcm_f32le_sha256": "49ade1ee8f23f221b8d4db48b75af063f7afacdf70453ef9dd01301e88aca136"
+    },
+    {
+      "frames": 22,
+      "leader": "Rust",
+      "workers": [
+        "previous Rust",
+        "Blood"
+      ],
+      "connections": [
+        "IPv4",
+        "IPv6"
+      ],
+      "matches_upstream": true,
+      "yuv420p_sha256": "ede65b841add4b1aa940b87f04cf6e02beae8bc15047e371287823e9c2db3584",
+      "pcm_f32le_sha256": "49ade1ee8f23f221b8d4db48b75af063f7afacdf70453ef9dd01301e88aca136"
+    },
+    {
+      "frames": 22,
+      "leader": "Blood",
+      "workers": [
+        "previous Blood",
+        "Rust"
+      ],
+      "connections": [
+        "IPv6",
+        "IPv4"
+      ],
+      "matches_upstream": true,
+      "yuv420p_sha256": "ede65b841add4b1aa940b87f04cf6e02beae8bc15047e371287823e9c2db3584",
+      "pcm_f32le_sha256": "49ade1ee8f23f221b8d4db48b75af063f7afacdf70453ef9dd01301e88aca136"
+    },
+    {
+      "frames": 73,
+      "leader": "Rust",
+      "workers": [
+        "Rust",
+        "Rust"
+      ],
+      "connections": [
+        "IPv4",
+        "IPv4"
+      ],
+      "matches_upstream": true,
+      "yuv420p_sha256": "6b8c5fc0ac4a6127a88be884ecf46f47779032301c18a2d5b1c441e7697ebe07",
+      "pcm_f32le_sha256": "582d109a676878a9e442684ea540c0305dd889f6caa8b7131a0768278febcfde"
+    },
+    {
+      "frames": 73,
+      "leader": "Blood",
+      "workers": [
+        "Blood",
+        "Blood"
+      ],
+      "connections": [
+        "IPv4",
+        "IPv4"
+      ],
+      "matches_upstream": true,
+      "yuv420p_sha256": "6b8c5fc0ac4a6127a88be884ecf46f47779032301c18a2d5b1c441e7697ebe07",
+      "pcm_f32le_sha256": "582d109a676878a9e442684ea540c0305dd889f6caa8b7131a0768278febcfde"
+    },
+    {
+      "frames": 73,
+      "leader": "Blood",
+      "workers": [
+        "Rust",
+        "Blood"
+      ],
+      "connections": [
+        "IPv4",
+        "IPv6"
+      ],
+      "matches_upstream": true,
+      "yuv420p_sha256": "6b8c5fc0ac4a6127a88be884ecf46f47779032301c18a2d5b1c441e7697ebe07",
+      "pcm_f32le_sha256": "582d109a676878a9e442684ea540c0305dd889f6caa8b7131a0768278febcfde"
+    },
+    {
+      "frames": 73,
+      "leader": "Rust",
+      "workers": [
+        "Blood",
+        "Rust"
+      ],
+      "connections": [
+        "IPv6",
+        "IPv4"
+      ],
+      "matches_upstream": true,
+      "yuv420p_sha256": "6b8c5fc0ac4a6127a88be884ecf46f47779032301c18a2d5b1c441e7697ebe07",
+      "pcm_f32le_sha256": "582d109a676878a9e442684ea540c0305dd889f6caa8b7131a0768278febcfde"
+    }
+  ],
+  "mixed_nut_sha256": "d2820c0ea78327b91f21b913c421f567c1ee8edab3e5b46d71bd819575afdcde",
+  "microbenchmark": {
+    "build": "Copy crates/mmh3-core/src/worker.rs from this revision next to peer-full.rs, then run rustc -O --edition=2024 peer-full.rs and ./peer-full",
+    "compiler": "rustc 1.99.1",
+    "unit": "ms per write, median over 8 rounds of 16 writes per path after 4 warm-up rounds. Order is direct, buffered, buffered, direct. TCP uses 4 MiB read and write buffers over IPv4 loopback. The memory source uses a slice. These timings cover only reception in a fixture and include any waits for the sender. All trials verify the payload markers and each round checks the final buffer.",
+    "rows": [
+      {
+        "source": "memory",
+        "payload_bytes": 14977536,
+        "buffered_ms": 0.7157,
+        "direct_ms": 0.3182
+      },
+      {
+        "source": "memory",
+        "payload_bytes": 19970048,
+        "buffered_ms": 0.8941,
+        "direct_ms": 0.3575
+      },
+      {
+        "source": "tcp",
+        "payload_bytes": 14977536,
+        "buffered_ms": 3.2083,
+        "direct_ms": 3.4843
+      },
+      {
+        "source": "tcp",
+        "payload_bytes": 19970048,
+        "buffered_ms": 5.7031,
+        "direct_ms": 4.9015
+      }
+    ]
+  }
+}
