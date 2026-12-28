@@ -92,7 +92,7 @@ int mmh3_gpu_name(uint32_t gpu, char *name, size_t capacity) {
     return n >= 0 && size_t(n) < capacity ? n : -1;
 }
 
-Context *mmh3_gpu_create(uint32_t gpu, const char *, const char *) {
+Context *mmh3_gpu_create_on(uint32_t gpu, const char *, const char *) {
     int pools = 0;
     if (gpu > INT_MAX || status(cudaSetDevice(gpu), "cudaSetDevice") ||
         status(cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported, gpu),
@@ -124,7 +124,7 @@ int mmh3_gpu_synchronize(Context *ctx) {
     return ctx && ctx->bind() ? status(cudaStreamSynchronize(ctx->stream), "synchronise") : -1;
 }
 
-int mmh3_gpu_memory_info(uint32_t gpu, uint64_t *counts) {
+int mmh3_gpu_memory_info_on(uint32_t gpu, uint64_t *counts) {
     size_t available, total;
     if (!counts || gpu > INT_MAX || status(cudaSetDevice(gpu), "cudaSetDevice") ||
         status(cudaMemGetInfo(&available, &total), "device memory"))

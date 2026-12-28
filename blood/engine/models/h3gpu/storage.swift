@@ -18,18 +18,24 @@ public func gpuCount() -> UInt32 { MTLCreateSystemDefaultDevice() == nil ? 0 : 1
 
 @_cdecl("mmh3_gpu_name")
 public func gpuName(_ index: UInt32, _ name: UnsafeMutablePointer<CChar>, _ capacity: Int) -> Int32 {
-    guard index == 0, let device = MTLCreateSystemDefaultDevice() else { return -1 }
+    guard index == 0, let device = MTLCreateSystemDefaultDevice() else {
+        return -1
+    }
     let bytes = device.name.utf8CString
-    guard bytes.count <= capacity else { return -1 }
+    guard bytes.count <= capacity else {
+        return -1
+    }
     bytes.withUnsafeBufferPointer { name.update(from: $0.baseAddress!, count: $0.count) }
     return Int32(bytes.count - 1)
 }
 
-@_cdecl("mmh3_gpu_create")
+@_cdecl("mmh3_gpu_create_on")
 public func gpuCreate(_ index: UInt32, _ source: UnsafePointer<CChar>, _ tensorSource: UnsafePointer<CChar>)
     -> UnsafeMutableRawPointer?
 {
-    guard index == 0 else { return nil }
+    guard index == 0 else {
+        return nil
+    }
     return metalCreate(source, tensorSource)
 }
 
@@ -45,7 +51,7 @@ public func gpuSubmit(_ ctx: UnsafeMutableRawPointer) -> Int32 { metalSubmit(ctx
 @_cdecl("mmh3_gpu_synchronize")
 public func gpuSync(_ ctx: UnsafeMutableRawPointer) -> Int32 { metalSynchronize(ctx) }
 
-@_cdecl("mmh3_gpu_memory_info")
+@_cdecl("mmh3_gpu_memory_info_on")
 public func gpuMemory(_ index: UInt32, _ data: UnsafeMutablePointer<UInt64>) -> Int32 { index == 0 ? metalMemoryInfo(data) : -1 }
 
 @_cdecl("mmh3_gpu_pool_limits")
