@@ -10,7 +10,6 @@ linear struct Mesh {
     priv peers: Vec<Option<std.os.Fd>>
 }
 
-priv const PEER_WRITE_BYTES: u64 = 29
 priv const BF16_HEAD_BYTES: u64 = h3shard.HEAD_DIM * 2
 
 priv fn peer_refused(peer: u64, message: str) -> h3net.Remote { invalid_work("rank $peer refused the exchange: $message") }
@@ -117,36 +116,21 @@ priv fn send_peer_writes(mesh: Mesh, fd: std.os.Fd, peer: u32, phase: h3shard.Ph
     }
 }
 
-priv fn take_peer_writes(mesh: Mesh, fd: std.os.Fd, peer: u32, phase: h3shard.Phase) -> Vec<h3net.Reply<h3wire.ShardWrite>>
+priv struct PeerRows { values: std.bytes.Bytes, scales: std.bytes.Bytes }
+
+priv fn trade_writes(mesh: Mesh, fd: std.os.Fd, peer: u32, phase: h3shard.Phase, first: [u8], second: [u8], mut into: PeerRows)
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, h3net.Remote } {
-    let spans = mesh.shard.spans
-    let end = spans[spans.len()-1]
-    let theirs = h3shard.Shard.from_wire(peer,spans.len().to_u32(),spans,end.tokens[1].to_u64(),end.heads[1].to_u64())?
-    let expected = h3shard.Exchange.new(theirs,mesh.hidden,false)?.writes(mesh.shard.rank,phase)?
-    let got = Vec.new<h3net.Reply<h3wire.ShardWrite>>()
-    for i in 0..expected.len() {
-        let reply = h3net.receive_write(fd,mesh.shard.rank,expected[i].write.bytes+PEER_WRITE_BYTES)?
-        let _ = mesh.exchange.receive(peer,phase,i,reply.value,reply.body.len()-reply.position)?
-        got.push(move reply)
-    }
-    got
+    let expected = mesh.exchange.incoming(peer,phase)?
+    if mesh.shard.rank < peer { send_peer_writes(mesh,fd,peer,phase,first,second)? }
+    h3net.receive_write_into(fd,expected[0].write,mut into.values)?
+    if expected.len() == 2 { h3net.receive_write_into(fd,expected[1].write,mut into.scales)? }
+    if mesh.shard.rank > peer { send_peer_writes(mesh,fd,peer,phase,first,second)? }
 }
 
-priv fn trade_writes(mesh: Mesh, fd: std.os.Fd, peer: u32, phase: h3shard.Phase, first: [u8], second: [u8])
-    -> Vec<h3net.Reply<h3wire.ShardWrite>> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, h3net.Remote } {
-    if mesh.shard.rank < peer {
-        send_peer_writes(mesh,fd,peer,phase,first,second)?
-        return take_peer_writes(mesh,fd,peer,phase)?
-    }
-    let got = take_peer_writes(mesh,fd,peer,phase)?
-    send_peer_writes(mesh,fd,peer,phase,first,second)?
-    got
-}
-
-priv fn trade_with_peer(mesh: Mesh, peer: u64, phase: h3shard.Phase, first: [u8], second: [u8])
-    -> Vec<h3net.Reply<h3wire.ShardWrite>> needs { std.sys.Net } fails { h3net.Remote } {
+priv fn trade_with_peer(mesh: Mesh, peer: u64, phase: h3shard.Phase, first: [u8], second: [u8], mut into: PeerRows)
+    needs { std.sys.Net } fails { h3net.Remote } {
     if mesh.peers[peer] is .Some(fd) {
-        return try { trade_writes(mesh,fd,peer.to_u32(),phase,first,second)? } catch {
+        return try { trade_writes(mesh,fd,peer.to_u32(),phase,first,second,mut into)? } catch {
             h3net.Remote { message } => fail peer_refused(peer,message)
             std.sys.IoError { .. } => fail peer_lost(peer)
             std.Malformed { .. } => fail peer_garbled(peer)
@@ -158,10 +142,10 @@ priv fn trade_with_peer(mesh: Mesh, peer: u64, phase: h3shard.Phase, first: [u8]
 priv fn trade_empty_write(fd: std.os.Fd, rank: u32, peer: u32) needs { std.sys.Net }
     fails { std.sys.IoError, std.Malformed, h3net.Remote } {
     let write = h3wire.ShardWrite { to: peer, kind: 0, peer: 0, offset: 0, bytes: 0, last: 1 }
-    if rank < peer { h3net.send_write(fd,write,[],PEER_WRITE_BYTES)? }
-    let w = h3net.receive_write(fd,rank,PEER_WRITE_BYTES)?.value
+    if rank < peer { h3net.send_write(fd,write,[],h3wire.SHARD_WRITE_BYTES)? }
+    let w = h3net.receive_write(fd,rank,h3wire.SHARD_WRITE_BYTES)?.value
     if w.kind != 0 || w.peer != 0 || w.offset != 0 || w.last != 1 { fail std.Malformed { at: 0 } }
-    if rank > peer { h3net.send_write(fd,write,[],PEER_WRITE_BYTES)? }
+    if rank > peer { h3net.send_write(fd,write,[],h3wire.SHARD_WRITE_BYTES)? }
 }
 
 @derive(Copy)
@@ -200,19 +184,19 @@ fn gather_rows(mesh: Mesh, quant: [u8], scales: [u8]) -> (Vec<u8>,Vec<u8>) needs
     let ranks = mesh.shard.spans.len()
     let tokens = mesh.shard.spans[ranks-1].tokens[1].to_u64()
     if quant.len() != shard_rows(own)*mesh.hidden || scales.len() != shard_rows(own)*4 { fail invalid_work("wrong number of rows to gather") }
-    let all = Vec.zeroed_u8(tokens*mesh.hidden)
-    let steps = Vec.zeroed_u8(tokens*4)
-    let start = own.tokens[0].to_u64()
-    all.copy_from_slice(start*mesh.hidden,quant,0,quant.len())
-    steps.copy_from_slice(start*4,scales,0,scales.len())
+    let rows = PeerRows { values: std.bytes.Bytes.with_capacity(tokens*mesh.hidden), scales: std.bytes.Bytes.with_capacity(tokens*4) }
+    // Rank order is token order, so each write can append directly to its final window.
     for peer in 0..ranks {
-        if peer == mesh.shard.rank.to_u64() { continue }
-        let got = trade_with_peer(mesh,peer,.Projection,quant,scales)?
-        all.copy_from_slice(got[0].value.offset,got[0].body,got[0].position,got[0].value.bytes)
-        steps.copy_from_slice(got[1].value.offset,got[1].body,got[1].position,got[1].value.bytes)
+        if peer == mesh.shard.rank.to_u64() {
+            rows.values.push_bytes(quant)
+            rows.scales.push_bytes(scales)
+        } else {
+            trade_with_peer(mesh,peer,.Projection,quant,scales,mut rows)?
+        }
     }
     finish_peer_trade(mesh)?
-    (move all,move steps)
+    let PeerRows { values, scales: joined } = rows
+    (values.into_vec(),joined.into_vec())
 }
 
 priv fn place_heads(mut out: Vec<u8>, width: u64, span: h3wire.ShardSpan, part: [u8]) {
@@ -230,11 +214,13 @@ fn scatter_heads(mesh: Mesh, attended: [u8]) -> Vec<u8> needs { std.sys.Net } fa
     let width = end.heads[1].to_u64()*BF16_HEAD_BYTES
     let out = Vec.zeroed_u8(shard_rows(own)*width)
     place_heads(mut out,width,own,attended[own.tokens[0].to_u64()*inner..own.tokens[1].to_u64()*inner])
+    let part = PeerRows { values: std.bytes.Bytes.new(), scales: std.bytes.Bytes.new() }
     for peer in 0..ranks {
         if peer == mesh.shard.rank.to_u64() { continue }
         let span = mesh.shard.spans[peer]
-        let got = trade_with_peer(mesh,peer,.Attention,attended[span.tokens[0].to_u64()*inner..span.tokens[1].to_u64()*inner],[])?
-        place_heads(mut out,width,span,got[0].body[got[0].position..])
+        part.values.clear()
+        trade_with_peer(mesh,peer,.Attention,attended[span.tokens[0].to_u64()*inner..span.tokens[1].to_u64()*inner],[],mut part)?
+        place_heads(mut out,width,span,part.values.view_of())
     }
     finish_peer_trade(mesh)?
     out
@@ -422,7 +408,7 @@ test "the wire bytes of a gather match the Rust exchange and damaged ones are re
             let ignored = std.bytes.Bytes.new()
             assert mesh_against(bad,mut ignored)? == "rank 0 hung up or sent an unexpected message"
         }
-        for size in [0u64,40,second,ready,empty,good.len()-1] {
+        for size in [0u64,40,second-1,second,ready-1,ready,empty,good.len()-1] {
             let ignored = std.bytes.Bytes.new()
             assert mesh_against(good[..size],mut ignored)? == "rank 0 hung up or sent an unexpected message"
         }

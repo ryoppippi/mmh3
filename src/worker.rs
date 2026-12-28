@@ -3188,52 +3188,57 @@ impl Exchanger<'_> {
 
     /// What `peer` wrote, put where its region says, until the one that says it is the last.
     fn take_pending(&mut self, peer: usize) -> Result<(), shard::ExchangeError> {
-        loop {
-            let Exchanger {
-                sockets, regions, ..
-            } = self;
-            let socket = sockets
-                .get_mut(&peer)
-                .ok_or_else(|| exchange_error(format!("no socket to rank {peer}")))?;
-            let (header, body) = worker::receive(socket.reader(), BODY_LIMIT)
-                .map_err(|error| exchange_error(format!("reading from rank {peer}: {error}")))?;
-            if header.kind != Kind::ShardWrite {
-                return Err(exchange_error(format!(
-                    "rank {peer} sent {:?} while its writes were due",
-                    header.kind
-                )));
-            }
-            let (write, payload_at) = worker::ShardWrite::decode(&body)
-                .map_err(|error| exchange_error(format!("a write of rank {peer}: {error}")))?;
-            // Every pair trades directly, so a write that names anybody else went astray rather
-            // than asking to be passed on.
-            if write.to as usize != self.rank {
-                return Err(exchange_error(format!(
-                    "rank {peer} sent a write meant for rank {}",
-                    write.to
-                )));
-            }
-            if write.bytes > 0 {
-                let region = shard::Region::from_code(write.kind, write.peer).ok_or_else(|| {
-                    exchange_error(format!("rank {peer} named region {}", write.kind))
-                })?;
-                let held = regions
-                    .get_mut(&region)
-                    .ok_or_else(|| exchange_error(format!("no {region:?} was made")))?;
-                let (offset, bytes) = (write.offset as usize, write.bytes as usize);
-                let payload = &body[payload_at..];
-                if offset + bytes > held.bytes() || payload.len() != bytes {
-                    return Err(exchange_error(format!(
-                        "rank {peer} wrote {} bytes at {offset} of a {} byte {region:?}",
-                        payload.len(),
+        let socket = self
+            .sockets
+            .get_mut(&peer)
+            .ok_or_else(|| exchange_error(format!("no socket to rank {peer}")))?;
+        read_peer_writes(socket.reader(), self.rank, peer, &mut self.regions)
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn read_peer_writes(
+    reader: &mut impl std::io::Read,
+    rank: usize,
+    peer: usize,
+    regions: &mut HashMap<shard::Region, Held>,
+) -> Result<(), shard::ExchangeError> {
+    loop {
+        let write = worker::ShardWrite::read(reader, BODY_LIMIT)
+            .map_err(|error| exchange_error(format!("a write of rank {peer}: {error}")))?;
+        if write.to as usize != rank {
+            return Err(exchange_error(format!(
+                "rank {peer} sent a write meant for rank {}",
+                write.to
+            )));
+        }
+        if write.bytes > 0 {
+            let region = shard::Region::from_code(write.kind, write.peer).ok_or_else(|| {
+                exchange_error(format!("rank {peer} named region {}", write.kind))
+            })?;
+            let held = regions
+                .get_mut(&region)
+                .ok_or_else(|| exchange_error(format!("no {region:?} was made")))?;
+            let end = write
+                .offset
+                .checked_add(write.bytes)
+                .filter(|&end| end <= held.bytes() as u64)
+                .ok_or_else(|| {
+                    exchange_error(format!(
+                        "rank {peer} wrote {} bytes at {} of a {} byte {region:?}",
+                        write.bytes,
+                        write.offset,
                         held.bytes()
-                    )));
-                }
-                held.as_mut_slice()[offset..offset + bytes].copy_from_slice(payload);
-            }
-            if write.last == 1 {
-                return Ok(());
-            }
+                    ))
+                })?;
+            reader
+                .read_exact(&mut held.as_mut_slice()[write.offset as usize..end as usize])
+                .map_err(|error| {
+                    exchange_error(format!("reading {region:?} from rank {peer}: {error}"))
+                })?;
+        }
+        if write.last == 1 {
+            return Ok(());
         }
     }
 }
@@ -4852,6 +4857,99 @@ mod tests {
             },
         ] {
             assert!(relay_table(&["127.0.0.1:0"], &[offer]).is_err());
+        }
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[test]
+    fn peer_frames_fill_their_own_windows_and_stop_at_the_last_write() {
+        use super::{Held, read_peer_writes};
+        use mmh3_core::{
+            shard::Region,
+            worker::{Kind, ShardWrite, send},
+        };
+        use std::collections::HashMap;
+        let mut regions = HashMap::from([
+            (Region::Normalized, Held::Plain(vec![42; 10])),
+            (Region::Scales, Held::Plain(vec![13; 5])),
+        ]);
+        let mut wire = Vec::new();
+        for (region, offset, payload, last) in [
+            (Region::Normalized, 2, &[1, 2, 3][..], 0),
+            (Region::Scales, 3, &[4, 5][..], 1),
+        ] {
+            let (kind, peer) = region.code();
+            let w = ShardWrite {
+                to: 2,
+                kind,
+                peer,
+                offset,
+                bytes: payload.len() as u64,
+                last,
+            };
+            send(&mut wire, Kind::ShardWrite, 0, &w.encode(), payload).unwrap();
+        }
+        let next = wire.len();
+        let empty = ShardWrite {
+            to: 2,
+            last: 1,
+            ..ShardWrite::default()
+        };
+        send(&mut wire, Kind::ShardWrite, 0, &empty.encode(), &[]).unwrap();
+        let mut stream = wire.as_slice();
+        read_peer_writes(&mut stream, 2, 1, &mut regions).unwrap();
+        assert_eq!(stream, &wire[next..]);
+        assert_eq!(
+            regions[&Region::Normalized].as_slice(),
+            &[42, 42, 1, 2, 3, 42, 42, 42, 42, 42]
+        );
+        assert_eq!(regions[&Region::Scales].as_slice(), &[13, 13, 13, 4, 5]);
+        read_peer_writes(&mut stream, 2, 1, &mut regions).unwrap();
+        assert!(stream.is_empty());
+        assert!(read_peer_writes(&mut &wire[..next - 1], 2, 1, &mut regions).is_err());
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[test]
+    fn peer_destinations_are_checked_before_reading_the_payload() {
+        use super::{Held, read_peer_writes};
+        use mmh3_core::{
+            shard::Region,
+            worker::{Kind, ShardWrite, send},
+        };
+        use std::collections::HashMap;
+        let mut regions = HashMap::from([(Region::Normalized, Held::Plain(vec![10; 4]))]);
+        let (kind, peer) = Region::Normalized.code();
+        let w = ShardWrite {
+            to: 2,
+            kind,
+            peer,
+            offset: 2,
+            bytes: 2,
+            last: 1,
+        };
+        for bad in [
+            ShardWrite { to: 1, ..w },
+            ShardWrite {
+                kind: Region::Scales.code().0,
+                ..w
+            },
+            ShardWrite {
+                kind: u32::MAX,
+                ..w
+            },
+            ShardWrite { offset: 3, ..w },
+            ShardWrite {
+                offset: u64::MAX,
+                ..w
+            },
+        ] {
+            let mut wire = Vec::new();
+            send(&mut wire, Kind::ShardWrite, 0, &bad.encode(), &[1, 2]).unwrap();
+            let mut stream = wire.as_slice();
+            assert!(read_peer_writes(&mut stream, 2, 1, &mut regions).is_err());
+            assert_eq!(stream, &[1, 2]);
+            assert_eq!(regions[&Region::Normalized].as_slice(), &[10; 4]);
         }
     }
 

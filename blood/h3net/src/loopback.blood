@@ -151,6 +151,73 @@ test "TCP peer join and writes" {
     }
 }
 
+priv fn stream_rows(address: std.sys.SocketAddr, write: h3wire.ShardWrite)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(address, .None)?
+    defer std.sys.Net.close(move fd)?
+    let data = Vec.zeroed_u8(write.bytes)
+    data[0] = 13
+    data[data.len()-1] = 29
+    send_write(fd, write, data, BODY_LIMIT)?
+    send(fd, .Ready, 0, [], [], CONTROL_LIMIT)?
+}
+
+priv fn accept_rows(listener: std.os.Fd, write: h3wire.ShardWrite)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    let receiver = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close(move receiver)?
+    let out = std.bytes.Bytes.with_capacity(write.offset + write.bytes)
+    out.push_bytes([7,8,9])
+    receive_write_into(receiver,write,mut out)?
+    let rows = out.into_vec()
+    assert rows.len() == 3 + write.bytes
+    assert rows[0] == 7 && rows[2] == 9 && rows[3] == 13 && rows[rows.len()-1] == 29
+    assert expect(receiver, .Ready, 0, 0)?.is_empty()
+}
+
+test "a planned write appends past one read chunk and stops before the next frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        let address = local(std.sys.Net.local_port(listener)?)
+        let write = h3wire.ShardWrite { to: 2, kind: 6, peer: 0, offset: 3, bytes: 4194307, last: 0 }
+        scope {
+            let client = fork { let ok: Option<()> = try stream_rows(address,write); ok.is_some() }
+            let received: Option<()> = try accept_rows(listener,write)
+            assert std.tasks.Task.join_ok(move client)
+            assert received.is_some()
+        }
+    }
+}
+
+test "a mismatched write leaves the destination and payload untouched" {
+    provide { std.sys.Host } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        let sender = std.sys.Net.connect(local(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close(move sender)?
+        let receiver = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move receiver)?
+        let wanted = h3wire.ShardWrite { to: 2, kind: 6, peer: 0, offset: 2, bytes: 2, last: 0 }
+        let other = wanted
+        other.kind = 7
+        send_write(sender, other, [11,22], 100)?
+        std.sys.Net.shutdown_write(sender)?
+        let out = std.bytes.Bytes.new()
+        out.push_bytes([88,99])
+        let rejected = try {
+            receive_write_into(receiver,wanted,mut out)?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+        assert out.into_vec() == [88,99]
+        assert read_bytes(receiver,2,false)? == [11,22]
+    }
+}
+
 test "TCP refuses wrong token, wrong protocol and unauthenticated ping" {
     let closes = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move closes)

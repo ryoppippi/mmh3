@@ -135,12 +135,15 @@ pub fn Exchange.writes(e: Exchange, peer: u32, phase: Phase) -> Vec<Transfer> fa
     batch(e, e.shard.rank, peer, phase)?
 }
 
+pub fn Exchange.incoming(e: Exchange, sender: u32, phase: Phase) -> Vec<Transfer> fails { std.Malformed } {
+    batch(e, sender, e.shard.rank, phase)?
+}
+
 pub fn Exchange.receive(e: Exchange, sender: u32, phase: Phase, index: u64, write: h3wire.ShardWrite, payload: u64) -> Window fails { std.Malformed } {
-    let expected = batch(e, sender, e.shard.rank, phase)?
+    let expected = e.incoming(sender, phase)?
     check(index < expected.len())?
     let w = expected[index].write
-    check(write.to == w.to && write.kind == w.kind && write.peer == w.peer && write.last == w.last)?
-    check(write.offset == w.offset && write.bytes == w.bytes && payload == w.bytes)?
+    check(write == w && payload == w.bytes)?
     expected[index].destination
 }
 

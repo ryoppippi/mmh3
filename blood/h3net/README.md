@@ -49,7 +49,9 @@ Provide `h3net.Route` to resolve the local address of a connected socket. See [S
 
 Send all `step_shard` requests before collecting any `velocity` responses. Assemble the returned rows and finish with `close_session` on each idle rank. Session frames use request zero.
 
-For TCP peers accept lower ranks first, authenticate each accepted descriptor with `identify_peer`, reject duplicates and dial higher ranks with `dial_peer`. Close all peer descriptors in the layer. Use `send_write` and `receive_write` for ShardWrite frames including the empty final marker. The model layer owns region lookup, destination bounds, exchange ordering and barriers.
+For TCP peers accept lower ranks first, authenticate each accepted descriptor with `identify_peer`, reject duplicates and dial higher ranks with `dial_peer`. Close all peer descriptors in the layer. Use `send_write` and `receive_write` for ShardWrite frames including the empty final marker. When the layout is known, `receive_write_into` checks the descriptor against the expected write and appends only its payload to the destination. Call it in ascending token order with a buffer whose length equals the planned offset. A failed read ends the session. Discard the incomplete buffer.
+
+The model layer owns region lookup, destination bounds, exchange ordering and barriers.
 
 ## Limits and tests
 
