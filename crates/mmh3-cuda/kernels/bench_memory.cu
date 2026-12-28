@@ -16,8 +16,8 @@ extern "C" int mmh3_bench_memory_copy(size_t bytes, int iterations,
                                       float *kernel_gigabytes_per_second,
                                       float *memcpy_gigabytes_per_second, char *message,
                                       size_t message_size) {
-    if (!kernel_gigabytes_per_second || !memcpy_gigabytes_per_second || bytes < sizeof(uint4) ||
-        bytes > SIZE_MAX / 2 || iterations <= 0) {
+    if (!kernel_gigabytes_per_second || !memcpy_gigabytes_per_second || !bytes ||
+        bytes % sizeof(uint4) != 0 || bytes > SIZE_MAX / 2 || iterations <= 0) {
         return cuda_failure(cudaErrorInvalidValue, "memory copy", message, message_size);
     }
     int processors;
@@ -25,7 +25,6 @@ extern "C" int mmh3_bench_memory_copy(size_t bytes, int iterations,
     if (status != cudaSuccess) {
         return cuda_failure(status, "multiprocessor count", message, message_size);
     }
-    bytes = bytes / sizeof(uint4) * sizeof(uint4);
     DeviceMemory source, destination;
     if ((status = cudaMalloc(&source.pointer, bytes)) != cudaSuccess ||
         (status = cudaMalloc(&destination.pointer, bytes)) != cudaSuccess) {

@@ -14,6 +14,7 @@ extern "C" int mmh3_attention_bf16(const __nv_bfloat16 *query, const __nv_bfloat
                                    int64_t value_stride, int64_t output_stride, float scale,
                                    cudaStream_t stream);
 extern "C" int mmh3_int8_gemm_config_count();
+extern "C" bool mmh3_int8_gemm_config_covers(int config, int n, int k);
 extern "C" int mmh3_int8_gemm_group_heights(int *heights, int capacity);
 extern "C" int mmh3_int8_gemm_bf16(int config, int group_m, const int8_t *activations,
                                    const int8_t *weights, const float *activation_scales,
@@ -297,6 +298,18 @@ extern "C" int mmh3_bench_int8_gemm(int64_t m, int64_t n, int64_t k, int iterati
     *best_milliseconds = 0.0f;
     *configs_timed = 0;
     *best_config = -1;
+    const int configs = mmh3_int8_gemm_config_count();
+    auto covers = [&](int config) {
+        return mmh3_int8_gemm_config_covers(config, static_cast<int>(n), static_cast<int>(k));
+    };
+    bool supported = false;
+    for (int config = 0; config < configs; ++config) {
+        supported = supported || covers(config);
+    }
+    if (!supported) {
+        write_message(message, message_size, "no INT8 tiling supports these dimensions");
+        return -1;
+    }
     DeviceMemory activations, weights, activation_scales, weight_scales, output;
     cudaError_t status;
     if ((status = cudaMalloc(&activations.pointer, m * k)) != cudaSuccess ||
@@ -315,6 +328,9 @@ extern "C" int mmh3_bench_int8_gemm(int64_t m, int64_t n, int64_t k, int iterati
 
     int heights[8];
     const int height_count = mmh3_int8_gemm_group_heights(heights, 8);
+    if (height_count < 1 || height_count > 8) {
+        return cuda_failure(cudaErrorInvalidValue, "INT8 group heights", message, message_size);
+    }
     auto run = [&](int tiling) {
         return mmh3_int8_gemm_bf16(tiling / height_count, heights[tiling % height_count],
                                    static_cast<const int8_t *>(activations.pointer),
@@ -325,20 +341,17 @@ extern "C" int mmh3_bench_int8_gemm(int64_t m, int64_t n, int64_t k, int iterati
                                    static_cast<int>(m), static_cast<int>(n), static_cast<int>(k),
                                    nullptr);
     };
-    for (int tiling = 0; tiling < mmh3_int8_gemm_config_count() * height_count; tiling++) {
-        auto launch = [&]() { return static_cast<cudaError_t>(run(tiling)); };
-        for (int warmup = 0; warmup < WARMUP_RUNS; warmup++) {
-            status = launch();
-            if (status != cudaSuccess) {
-                break;
-            }
-        }
-        if (status == cudaErrorInvalidConfiguration || status == cudaErrorLaunchOutOfResources ||
-            status == cudaErrorNotSupported || status == cudaErrorInvalidValue) {
-            cudaGetLastError();
+    for (int tiling = 0; tiling < configs * height_count; tiling++) {
+        if (!covers(tiling / height_count)) {
             continue;
         }
-        if (status != cudaSuccess || (status = cudaDeviceSynchronize()) != cudaSuccess) {
+        auto launch = [&]() { return static_cast<cudaError_t>(run(tiling)); };
+        for (int warmup = 0; warmup < WARMUP_RUNS; warmup++) {
+            if ((status = launch()) != cudaSuccess) {
+                return cuda_failure(status, "int8 GEMM warm-up", message, message_size);
+            }
+        }
+        if ((status = cudaDeviceSynchronize()) != cudaSuccess) {
             return cuda_failure(status, "int8 GEMM warm-up", message, message_size);
         }
         float elapsed;
@@ -352,10 +365,6 @@ extern "C" int mmh3_bench_int8_gemm(int64_t m, int64_t n, int64_t k, int iterati
             *best_config = tiling;
         }
         (*configs_timed)++;
-    }
-    if (*configs_timed == 0) {
-        write_message(message, message_size, "every INT8 GEMM configuration failed to run");
-        return -1;
     }
     return 0;
 }

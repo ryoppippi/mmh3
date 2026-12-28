@@ -277,6 +277,7 @@ pub fn attention(tokens: usize, heads: usize, iterations: usize) -> Result<f32, 
     measurement(milliseconds)
 }
 
+/// Times a device copy of a positive multiple of 16 bytes, one `uint4` per lane.
 pub fn memory_copy(bytes: usize, iterations: usize) -> Result<MemoryBandwidth, CudaError> {
     let iterations = count(iterations, "iterations")?;
     let mut copy_kernel = 0.0;
@@ -312,6 +313,19 @@ mod tests {
         for value in [0.0, -1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
             assert!(measurement(value).is_err());
         }
+    }
+
+    #[test]
+    fn reject_unsupported_shapes_without_launching_or_rounding_a_copy_down() {
+        for (n, k) in [(255, 128), (128, 129)] {
+            let err = gemm(GemmKind::Int8Mmh3, 64, n, k, 1).unwrap_err();
+            assert_eq!(err.code, UNAVAILABLE);
+        }
+        assert_eq!(memory_copy(17, 1).unwrap_err().code, 1);
+        assert_ne!(
+            gemm(GemmKind::Int8Mmh3, 0, 128, 128, 1).unwrap_err().code,
+            UNAVAILABLE
+        );
     }
 
     #[test]
