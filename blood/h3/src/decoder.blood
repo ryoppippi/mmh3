@@ -60,30 +60,37 @@ fn ModelFile.verify_descriptor(file: ModelFile, fd: std.os.Fd) needs { std.sys.F
     }
 }
 
-fn MediaCache.source(mut media: MediaCache, path: str, role: h3server.Model) -> u64
-    needs { h3numeric.HostMath, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
-    errdefer media.forget_source(role,path)
-    let file = model_file("decoder",path)?
+fn MediaCache.plan(mut media: MediaCache, path: str, role: h3server.Model,
+    build: (h3file.Index,u64) -> Result<h3graph.Buffer,h3graph.Problem> from { build })
+    -> (u64,h3graph.Buffer) needs { h3numeric.HostMath, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
+    let file = {
+        errdefer media.forget_source(role,path)
+        model_file("decoder",path)?
+    }
     for i in 0..media.sources.len() {
         let old = media.sources[i]
-        if old.role == role && old.file.path == path && same_version(old.file.version,file.version) { return i }
+        if old.role != role || old.file.path != path { continue }
+        if same_version(old.file.version,file.version) { return (i,build(old.header,old.id)?) }
+        media.forget(role)
+        break
     }
-    // A path can be rebound and restored between two opens. Bind the index,
-    // activation parameters and all queued reads to one verified descriptor.
+    // Keep a working alternative until the new graph has been planned.
+    // Its bindings use the next file number, but failures must not retain the descriptor.
     let fd = std.sys.Fs.open(path,.Read)?
-    let (header,inputs) = {
+    let (header,inputs,out) = {
         errdefer std.sys.Fs.close_quiet(move fd)
         file.verify_descriptor(fd)?
         let header = checkpoint_from(fd)?
         let inputs = if role == .AudioVae { activations(fd,header)? } else { Map.new<str,Vec<f32>>() }
+        let out = build(header,media.weights.files.position())?
         file.verify_descriptor(fd)?
         require_unchanged([file.clone()])?
-        (move header,move inputs)
+        (move header,move inputs,out)
     }
     let id = media.weights.files.adopt(move fd)?
     media.forget(role)
     media.sources.push(Source { role, file: move file, id, header: move header, activations: move inputs })
-    media.sources.len()-1
+    (media.sources.len()-1,out)
 }
 
 fn MediaCache.loaded(media: MediaCache) -> Vec<h3server.Model> {
@@ -106,10 +113,11 @@ pub fn vae_precision(d: h3gpu.Device, accelerated: bool, half: bool) -> h3vae.Pr
 
 fn MediaCache.video_graph(mut media: MediaCache, d: h3gpu.Device, mut g: h3graph.Graph, path: str, shape: h3layout.GenerationShape, samples: Samples, half: bool)
     -> (u64,h3graph.Buffer) needs { h3numeric.HostMath, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
-    let i = media.source(path,video_role(shape,samples))?
-    let source = media.sources[i]
-    let out = video_plan(mut g, source.header, source.id, shape, samples, vae_precision(d, true, half), media.dwd)?
-    (i,out)
+    let precision = vae_precision(d,true,half)
+    let dwd = media.dwd
+    media.plan(path,video_role(shape,samples),{ header,id =>
+        try video_plan(mut g,header,id,shape,samples,precision,dwd)
+    })?
 }
 
 fn MediaCache.run(mut media: MediaCache, d: h3gpu.Device, i: u64, g: h3graph.Graph, inputs: Map<str,Vec<f32>>, out: h3graph.Buffer) -> Vec<f32>
@@ -148,11 +156,14 @@ fn MediaCache.decode_video(mut media: MediaCache, d: h3gpu.Device, path: str, sh
 
 fn MediaCache.decode_audio(mut media: MediaCache, d: h3gpu.Device, path: str, frames: u64, audio: Vec<f32>) -> Vec<f32>
     needs { h3numeric.HostMath, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
-    let i = media.source(path,.AudioVae)?
     let g = h3graph.Graph.new()
-    index(mut g,media.sources[i].header,media.sources[i].id,"")?
-    let x = g.floats(64,frames,audio.clone())?
-    let out = h3audio.decode(mut g,x)?
+    let (i,out) = media.plan(path,.AudioVae,{ header,id =>
+        try {
+            index(mut g,header,id,"")?
+            let x = g.floats(64,frames,audio.clone())?
+            h3audio.decode(mut g,x)?
+        }
+    })?
     let inputs = media.sources[i].activations.clone()
     media.run(d,i,g,inputs,out)?
 }

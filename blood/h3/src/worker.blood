@@ -99,15 +99,18 @@ fn worker_video(mut media: MediaCache, d: h3gpu.Device, offers: [Offer], r: h3wi
     verify_decoder(mut media,offer,.VideoVae)?
     let g = h3graph.Graph.new()
     let pixels = try {
-        let i = media.source(offer.path,.VideoVae)?
-        index(mut g,media.sources[i].header,media.sources[i].id,"")?
         let x = g.floats(24,frames*h*w,move latent)?
         let precision = vae_precision(d, d.fast, d.fast)
-        let output = if whole {
-            h3vae.decode_using(mut g,x,frames,h,w,size,overlap,precision)?
-        } else {
-            h3vae.decode_chunk(mut g,x,frames,h,w,size,overlap,precision,r.chunk.to_u64())?
-        }
+        let (i,output) = media.plan(offer.path,.VideoVae,{ header,id =>
+            try {
+                index(mut g,header,id,"")?
+                if whole {
+                    h3vae.decode_using(mut g,x,frames,h,w,size,overlap,precision)?
+                } else {
+                    h3vae.decode_chunk(mut g,x,frames,h,w,size,overlap,precision,r.chunk.to_u64())?
+                }
+            }
+        })?
         media.run(d,i,g,Map.new(),output)?
     } catch {
         h3graph.Problem { .. } => {

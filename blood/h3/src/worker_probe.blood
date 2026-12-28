@@ -93,6 +93,15 @@ priv fn decoder_fixture(value: f32) -> Vec<u8> {
     bytes.into_vec()
 }
 
+priv fn MediaCache.probe_source(mut media: MediaCache, path: str, role: h3server.Model) -> u64
+    needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Disk, h3gpu.Gpu } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let g = h3graph.Graph.new()
+    let (i,_) = media.plan(path,role,{ header,id =>
+        try g.bind(1,1,4,.Checkpoint { file: id,offset: header.data_offset,key: "bias" })
+    })?
+    i
+}
+
 priv fn decoder_lifetime(d: h3gpu.Device, path: str)
     needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     let media = MediaCache.new(d,true)
@@ -102,7 +111,7 @@ priv fn decoder_lifetime(d: h3gpu.Device, path: str)
         let expected = if k == 0 { 1.0f32 } else if k == 1 { 2.0f32 } else { 3.0f32 }
         let data = decoder_fixture(expected)
         if k == 2 { overwrite(path,data)? } else { std.sys.Fs.write(path,data)? }
-        let i = media.source(path,.VideoVae)?
+        let i = media.probe_source(path,.VideoVae)?
         let file = media.sources[i].id
         if k > 0 { assert file > previous && !media.weights.retained(previous) }
         previous = file
@@ -111,7 +120,7 @@ priv fn decoder_lifetime(d: h3gpu.Device, path: str)
         let offset = media.sources[i].header.data_offset
         let out = g.bind(1,1,4,.Checkpoint { file,offset,key: "bias" })?
         for _n in 0..2 {
-            let j = media.source(path,.VideoVae)?
+            let j = media.probe_source(path,.VideoVae)?
             assert j == i && media.sources[j].id == file
             assert media.run(d,i,g,Map.new(),out)?[0] == expected
         }
@@ -119,7 +128,7 @@ priv fn decoder_lifetime(d: h3gpu.Device, path: str)
         assert media.weights.held() == 4 && media.sources.len() == 1
     }
     assert media.weights.decoder_stats().1 == 3 && media.weights.decoder_stats().2 == 12
-    let j = media.source(path,.ImageVae)?
+    let j = media.probe_source(path,.ImageVae)?
     assert media.sources[j].id > previous && media.sources.len() == 2
     media.forget(.ImageVae)
     assert media.weights.retained(previous)
@@ -132,8 +141,15 @@ priv fn decoder_lifetime(d: h3gpu.Device, path: str)
     std.sys.Fs.write(other,decoder_fixture(5.0))?
     let alt = h3wire.Checkpoint { role: "video.fp16",digest: 2 }
     let stale = Offer { path: other.clone(), checkpoint: alt.clone(), version: model_file("decoder",other)?.version, unit: offer.unit }
-    std.sys.Fs.write(other,decoder_fixture(6.0))?
     let alternate = h3wire.DecodeVideo { checkpoint: alt, ..request.clone() }
+    let invalid = h3wire.DecodeVideo { chunk: 99, ..alternate.clone() }
+    let cold = MediaCache.new(d,true)
+    defer MediaCache.close(move cold)
+    assert (try worker_video(mut cold,d,[stale.clone()],invalid,Vec.filled<u8>(96,0),false)).is_err()
+    assert cold.sources.is_empty() && cold.weights.held() == 0
+    assert (try worker_video(mut media,d,[offer.clone(),stale.clone()],invalid,Vec.filled<u8>(96,0),false)).is_err()
+    assert media.weights.retained(previous) && media.sources.len() == 1
+    std.sys.Fs.write(other,decoder_fixture(6.0))?
     assert (try worker_video(mut media,d,[offer.clone(),stale],alternate,Vec.filled<u8>(96,0),false)).is_err()
     assert media.weights.retained(previous) && media.sources.len() == 1
     assert (try worker_video(mut media,d,[offer.clone()],request,[0,0,192,127],false)).is_err()
