@@ -92,6 +92,7 @@ priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], steps: bo
         worker_video(card,offers,request,latent,true)?
     }
     fn open(request: h3wire.OpenSession, context: [u8]) -> h3wire.SessionReady fails { h3net.Remote } {
+        if !steps { fail invalid_work("diffusion steps unavailable") }
         let answer: Result<h3wire.SessionReady,h3net.Remote> = std.sync.Shared.with_mutex(state, { mut held =>
             try begin_session(mut held,card,models,token,address,request,context)
         })

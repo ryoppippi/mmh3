@@ -187,6 +187,14 @@ test "video VAE attention binds scales and bias in native order" {
     assert params == [64, 2048, 2048, 3, 0, 4]
 }
 
+test "raw INT8 products reject an overflowing signed accumulator" {
+    let g = h3graph.Graph.new()
+    let x = g.input("rows", 1, 147456)?
+    let w = g.bind(1, 147456, 147456, .Empty)?
+    assert (try unscaled_int8(mut g, x, w)).is_err()
+    assert int8_fits(2147483647 / 16256) && !int8_fits(2147483647 / 16256 + 1)
+}
+
 test "signed accumulation overflow falls back to rotated FP32" {
     let g = h3graph.Graph.new()
     conv(mut g, "wide", 2, 132352)

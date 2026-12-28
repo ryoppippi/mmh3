@@ -33,12 +33,15 @@ the live graph, other allocations reported by the device and any explicit memory
 
 ## Worker placement
 
-A worker with a diffusion checkpoint directory reports product and attention throughput in
-its protocol v5 handshake. On Metal, both hosts can read the matching entry from the Rust
-speed cache under `$XDG_CACHE_HOME/mmh3` or `~/.cache/mmh3`. Without a suitable entry,
+A worker with INT8 tensor operations and a diffusion checkpoint directory reports product
+and attention throughput in its protocol v5 handshake. On Metal, both hosts can read the
+matching entry from the Rust speed cache under `$XDG_CACHE_HOME/mmh3` or `~/.cache/mmh3`. Without a suitable entry,
 Blood measures the card at startup and keeps the result in memory for that process.
+Calibration skips cards with less than 512 MiB available. A GPU error during measurement
+stops startup before the worker advertises a device that cannot run requests.
 
 The coordinator splits tokens by product throughput and heads by attention throughput.
+It keeps the entire prompt on the first rank for text refinement.
 When only some workers supply measurements, those workers share the diffusion steps.
 If none supplies a measurement the split is even. Text encoding and decoding remain
 separately assignable. Background load during calibration can change the split.
@@ -71,7 +74,7 @@ video frames and floating-point PCM.
 | Reference pictures, a first frame, a silent H.264 clip, 32 kHz stereo WAV or H.264 with uncompressed stereo audio at 320 × 192 | Equal in the tested cases |
 | AAC reference input | Differs. On macOS, AVFoundation and Symphonia can decode different PCM samples from the same file before inference. |
 | One worker, either language on either side | Equal |
-| Two participating workers | Equal with the same split. Splitting attention can change rounding relative to one worker. A Rust coordinator may drop an unrated Blood worker in a mixed pair. |
+| Two workers with measured rates | Equal with the same split across all eight language combinations, including a 1∶16 product ratio and 3∶1 attention ratio. Splitting attention can change rounding relative to one worker. |
 | AAC in the final MP4 | Differs, since the encoders differ. The PCM before encoding is equal. |
 
 The two-worker runs used processes on one Mac. Speed across several machines, and speed and

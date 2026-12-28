@@ -64,7 +64,7 @@ fn packed_finish(mut g: h3graph.Graph, p: Packed, name: str, w: h3graph.Buffer) 
 }
 
 fn packed_projection(mut g: h3graph.Graph, p: Packed, name: str, w: h3graph.Buffer, gated: bool) -> h3graph.Buffer fails { h3graph.Problem } {
-    if w.bytes != w.len() || g.kind("${name}.weight")? != "I8" || (p.precision == .Int8 && w.cols > 2147483647 / 16256) {
+    if w.bytes != w.len() || g.kind("${name}.weight")? != "I8" {
         fail h3graph.Problem { message: "invalid packed INT8 layer $name" }
     }
     let f = packed_finish(mut g, p, name, w)?
@@ -86,7 +86,7 @@ pub fn prepacked(mut g: h3graph.Graph, p: Packed, name: str, gated: bool) -> h3g
 // This check appends nothing, so an ineligible caller can take the separate path.
 priv fn qkv_fits(g: h3graph.Graph, m: u64, k: u64, name: str, heads: u64, q_norm: h3graph.Buffer,
     k_norm: h3graph.Buffer, angles: Option<h3graph.Buffer>) -> bool fails { h3graph.Problem } {
-    if heads == 0 || heads > 2147483647 / 384 || m < 64 || k == 0 || k % 256 != 0 || k > 2147483647 / 16256 ||
+    if heads == 0 || heads > 2147483647 / 384 || m < 64 || k == 0 || k % 256 != 0 || !int8_fits(k) ||
         m > 2147483647 / k || m > 2147483647 / (heads * 128) || heads * 384 > 2147483647 / k ||
         q_norm.len() != 128 || k_norm.len() != 128 || q_norm.bytes != 512 || k_norm.bytes != 512 { return false }
     if angles is .Some(a) {
@@ -127,7 +127,7 @@ pub fn project(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, precision: Pr
     if kind == "I8" {
         let width = if gated && mode == .Int8 && w.rows % 32 == 0 { w.rows / 2 } else { w.rows }
         if x.len() > 2147483647 || w.len() > 2147483647 || x.rows * width > 2147483647 ||
-            (mode == .Int8 && x.cols > 2147483647 / 16256) { mode = .Fp32 }
+            (mode == .Int8 && !int8_fits(x.cols)) { mode = .Fp32 }
         if mode != .Fp32 {
             let p = pack(mut g, x, mode)?
             return packed_projection(mut g, p, name, w, gated)?
@@ -176,7 +176,7 @@ pub fn linear_fp16(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3grap
 
 pub fn linear_gated(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
     let key = "${name}.weight"
-    if g.kind(key)? == "I8" && x.len() <= 2147483647 && x.cols / 2 <= 2147483647 / 16256 {
+    if g.kind(key)? == "I8" && x.len() <= 2147483647 && int8_fits(x.cols / 2) {
         let w = g.weight(key)?
         if g.shape(key)?.len() < 2 || x.cols != 2 * w.cols {
             fail h3graph.Problem { message: "$name gated input shape mismatch" }

@@ -53,7 +53,7 @@ fn plan_session(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32]
     let ranks = peers.len().to_u32()
     let speeds = Vec.new<Option<h3wire.Speed>>()
     for p in peers { speeds.push(usable_speed(p.welcome.speed)) }
-    let shard = step_shard(speeds,layout.len(),model.heads)?
+    let shard = step_shard(speeds,layout.len(),model.heads,layout.segment(.Text).end)?
     let request = h3wire.OpenSession {
         checkpoint: h3wire.Checkpoint { role: "dit.h3",digest }, ranks,rank: 0,
         video_shape: [24,shape.latent_frames.to_u32(),(shape.height/16).to_u32(),(shape.width/16).to_u32()],
