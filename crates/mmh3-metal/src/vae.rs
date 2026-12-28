@@ -42,10 +42,23 @@ fn project_tiles(
     Array::concat(&parts, true)?.reshape(x.rows, parts[0].cols)
 }
 
-fn video_capacity(tokens: usize, dim: usize, expanded: usize, free: usize) -> usize {
-    // Allow for residuals, QKV and packed inputs alongside the MLP and its output.
-    let per_row = 32 * dim + 8 * expanded;
-    ((free / per_row).min(BATCH_TOKENS) / tokens).clamp(1, MAX_VIDEO_TILES)
+fn video_capacity(
+    tokens: usize,
+    dim: usize,
+    expanded: usize,
+    channels: usize,
+    columns: usize,
+    free: usize,
+) -> usize {
+    // The blend keeps one tile per column while the next row is decoded. A narrow
+    // model can spend more on the separate RGB projections and their concatenation
+    // than on the transformer itself.
+    let rgb = 3 * TEMPORAL_RATIO * SPATIAL_RATIO * SPATIAL_RATIO * size_of::<f32>();
+    let held = columns.saturating_mul(tokens).saturating_mul(rgb);
+    let per_row =
+        (32 * dim + 8 * expanded + 3 * rgb).saturating_add(16usize.saturating_mul(channels));
+    let rows = free.saturating_sub(held) / per_row;
+    (rows.min(BATCH_TOKENS) / tokens).clamp(1, MAX_VIDEO_TILES)
 }
 
 /// What a decode is told when it asks for a chunk: the canvas another machine decoded, nothing
@@ -302,7 +315,7 @@ impl MetalVideoDecoder {
         self.patch_frames == 1
     }
 
-    fn tile_batch(&self, tokens: usize, count: usize) -> Result<usize> {
+    fn tile_batch(&self, tokens: usize, count: usize, columns: usize) -> Result<usize> {
         if self.is_picture() {
             return Ok((BATCH_TOKENS / tokens).max(1));
         }
@@ -321,21 +334,33 @@ impl MetalVideoDecoder {
         {
             return Ok(1);
         }
-        let rows = tokens * count.min(MAX_VIDEO_TILES).min(BATCH_TOKENS / tokens);
+        let mut limit = count.min(MAX_VIDEO_TILES).min(BATCH_TOKENS / tokens);
         let mut expanded = 0;
         for i in 0..self.layers {
             let p = format!("decoder.transformer_blocks.{i}");
-            if w.contains(&format!("{p}.norm1.bias"))
-                || w.contains(&format!("{p}.norm2.bias"))
-                || !["attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2"]
-                    .iter()
-                    .all(|part| w.can_stack_rows(&format!("{p}.{part}"), rows))
-            {
+            if w.contains(&format!("{p}.norm1.bias")) || w.contains(&format!("{p}.norm2.bias")) {
                 return Ok(1);
+            }
+            for part in ["attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2"] {
+                let name = format!("{p}.{part}");
+                while !w.can_stack_rows(&name, tokens * limit) {
+                    limit -= 1;
+                    if limit == 1 {
+                        return Ok(1);
+                    }
+                }
             }
             expanded = expanded.max(w.shape(&format!("{p}.ff.w1.weight"))?[0]);
         }
-        Ok(video_capacity(tokens, self.dim, expanded, crate::free_bytes()?).min(count))
+        Ok(video_capacity(
+            tokens,
+            self.dim,
+            expanded,
+            self.channels,
+            columns,
+            crate::free_bytes()?,
+        )
+        .min(limit))
     }
 
     /// Decodes `tiles` tiles of `frames × height × width` latent tokens together. `latent_rows`
@@ -760,7 +785,11 @@ impl MetalVideoDecoder {
         let mut left_tile: Option<Array> = None;
 
         let tokens = cf * (th / 16) * (tw / 16) + self.registers + 1;
-        let per_batch = self.tile_batch(tokens, rows.starts.len() * columns.starts.len())?;
+        let per_batch = self.tile_batch(
+            tokens,
+            rows.starts.len() * columns.starts.len(),
+            columns.starts.len(),
+        )?;
         let places: Vec<(usize, usize)> = (0..rows.starts.len())
             .flat_map(|row| (0..columns.starts.len()).map(move |column| (row, column)))
             .collect();
@@ -1000,18 +1029,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn output_projections_and_the_previous_tile_row_share_the_budget() {
+        let tokens = 7 * 8 * 8 + 5;
+        let projected = tokens * 3 * TEMPORAL_RATIO * SPATIAL_RATIO * SPATIAL_RATIO * 4;
+        let room = 4 * projected;
+        assert_eq!(video_capacity(tokens, 256, 2048, 24, 0, room), 1);
+        let room = 14 * projected;
+        assert!(video_capacity(tokens, 256, 2048, 24, 2, room) >= 2);
+        assert_eq!(video_capacity(tokens, 256, 2048, 24, 12, room), 1);
+    }
+
+    #[test]
     fn video_batches_fit_the_rows_and_the_available_working_set() {
         let tokens = 7 * 16 * 16 + 5;
-        let bytes = tokens * (32 * 2048 + 8 * 16384);
-        assert_eq!(video_capacity(tokens, 2048, 16384, 0), 1);
-        assert_eq!(video_capacity(tokens, 2048, 16384, 2 * bytes - 1), 1);
-        assert_eq!(video_capacity(tokens, 2048, 16384, 2 * bytes), 2);
+        let bytes = tokens * (32 * 2048 + 8 * 16384 + 3 * 3072 * 4 + 16 * 24);
+        assert_eq!(video_capacity(tokens, 2048, 16384, 24, 0, 0), 1);
+        assert_eq!(video_capacity(tokens, 2048, 16384, 24, 0, 2 * bytes - 1), 1);
+        assert_eq!(video_capacity(tokens, 2048, 16384, 24, 0, 2 * bytes), 2);
         assert_eq!(
-            video_capacity(tokens, 2048, 16384, usize::MAX),
+            video_capacity(tokens, 2048, 16384, 24, 0, usize::MAX),
             MAX_VIDEO_TILES
         );
-        assert_eq!(video_capacity(4096, 2048, 16384, usize::MAX), 4);
-        assert_eq!(video_capacity(BATCH_TOKENS + 1, 2048, 16384, usize::MAX), 1);
+        assert_eq!(video_capacity(4096, 2048, 16384, 24, 0, usize::MAX), 4);
+        assert_eq!(
+            video_capacity(BATCH_TOKENS + 1, 2048, 16384, 24, 0, usize::MAX),
+            1
+        );
     }
 
     #[test]
@@ -1052,7 +1095,7 @@ mod tests {
         let patches = frames * h * w;
         let channels = decoder.channels;
         let n = decoder
-            .tile_batch(patches + decoder.registers + 1, 3)
+            .tile_batch(patches + decoder.registers + 1, 3, 3)
             .unwrap();
         assert!(n > 1);
         let rows = (0..n * patches * channels)
