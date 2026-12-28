@@ -22,6 +22,24 @@ kernel void convert_float(device const uchar *x [[buffer(0)]], device float *y [
         y[i] = load_value(x, i + p[2], p[1]);
 }
 
+kernel void scaled_half_weight(device const uchar *x [[buffer(0)]], device half *y [[buffer(1)]],
+                               constant uint *p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < p[0])
+        y[i] = half(load_value(x, i, p[1]) * as_type<float>(p[2]));
+}
+
+// The product reads [output, tap, input]. The checkpoint stores [output, input, tap].
+kernel void pack_convolution_weight(device const uchar *x [[buffer(0)]],
+                                    device half *y [[buffer(1)]], constant uint *p [[buffer(2)]],
+                                    uint i [[thread_position_in_grid]]) {
+    if (i >= p[0])
+        return;
+    const uint channel = i % p[3], row = i / p[3];
+    const uint tap = p[4] - p[5] + row % p[5];
+    const uint source = (row / p[5] * p[2] + channel) * p[4] + tap;
+    y[i] = channel < p[2] ? half(load_value(x, source, p[1])) : half(0);
+}
+
 kernel void binary_op(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]],
                       device float *y [[buffer(2)]], constant uint *p [[buffer(3)]],
                       uint i [[thread_position_in_grid]]) {
@@ -650,7 +668,8 @@ kernel void pack_linear_input(device const float *x [[buffer(0)]],
             const size_t i = size_t(row) * size_t(cols) + j;
             const float normalized = v[k] / scale;
             if (p[1])
-                ((device char *)packed)[i] = char(rint(clamp(normalized * 127.0f, -127.0f, 127.0f)));
+                ((device char *)packed)[i] =
+                    char(rint(clamp(normalized * 127.0f, -127.0f, 127.0f)));
             else
                 ((device half *)packed)[i] = half(normalized);
         }
@@ -659,7 +678,8 @@ kernel void pack_linear_input(device const float *x [[buffer(0)]],
             const size_t i = size_t(row) * size_t(cols) + j;
             const float normalized = gated_value(in, j, cols, gated) / scale;
             if (p[1])
-                ((device char *)packed)[i] = char(rint(clamp(normalized * 127.0f, -127.0f, 127.0f)));
+                ((device char *)packed)[i] =
+                    char(rint(clamp(normalized * 127.0f, -127.0f, 127.0f)));
             else
                 ((device half *)packed)[i] = half(normalized);
         }
