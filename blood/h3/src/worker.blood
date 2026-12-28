@@ -71,7 +71,7 @@ priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], process: 
         let path = offered(offers,request.checkpoint,h3wire.CAPABILITY_ENCODE_TEXT)?
         let n = request.ids.len()
         if n == 0 || n > 32768 { fail invalid_work("invalid prompt length") }
-        let states = encode_ids(card,path,request.ids) ?? fail invalid_work("prompt encoding failed")
+        let states = encode_ids(card,path,request.ids,true) ?? fail invalid_work("prompt encoding failed")
         let value = h3wire.TextStates { tokens: n, hidden: states.len()/n }
         h3net.Output { value, payload: wire_floats(states) }
     }

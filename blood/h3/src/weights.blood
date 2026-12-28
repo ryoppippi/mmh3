@@ -13,10 +13,10 @@ pub fn index(mut g: h3graph.Graph, header: h3file.Index, file: u64, prefix: str)
     }
 }
 
-pub fn context(mut g: h3graph.Graph, ids: [u32]) -> h3graph.Buffer fails { h3graph.Problem } {
+pub fn context(mut g: h3graph.Graph, ids: [u32], half: bool) -> h3graph.Buffer fails { h3graph.Problem } {
     let pos = Vec.with_capacity<h3qwen.Position>(ids.len())
     for i in 0..ids.len() { pos.push(h3qwen.Position { time: i, height: i, width: i }) }
-    h3qwen.encode_prompt(mut g, ids, pos, [], [], true)?.context
+    h3qwen.encode_prompt(mut g, ids, pos, [], [], half)?.context
 }
 
 pub fn report(g: h3graph.Graph, outputs: [h3graph.Buffer]) needs { std.sys.Stdio } fails { h3graph.Problem } {

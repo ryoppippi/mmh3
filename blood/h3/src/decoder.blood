@@ -127,7 +127,7 @@ fn write_media_using(d: h3gpu.Device, mut media: MediaCache, o: h3cli.Options, s
     fails { h3media.Error, std.sys.IoError, h3graph.Problem, std.Malformed } {
     let start = std.perf.now_ns()
     let path = if o.command == "image" { o.vae.clone() } else if !o.dwd.is_empty() { o.dwd.clone() } else { o.video_vae.clone() }
-    let half = o.attention_precision != "fp32"
+    let half = o.half_attention()
     let native = !o.use_ffmpeg && h3cli.extension(dest, "mp4")
     if remote_video(o,shape,samples)? is .Some(reply) {
         let audio = soundtrack(d,mut media,o,shape.audio_frames,samples.audio)?

@@ -143,10 +143,10 @@ fn multimodal(d: h3gpu.Device, o: h3cli.Options, root: str, media: Media, mut co
             let grid = item.grid
             let x = g.floats(grid.patches(),1536,item.patches.clone())?
             let y = g.floats(grid.patches(),1152,h3picture.position_embeddings(table,grid))?
-            features.push(h3qwen.vision(mut g,x,y,grid.width,p.picture_starts[j],o.attention_precision != "fp32")?)
+            features.push(h3qwen.vision(mut g,x,y,grid.width,p.picture_starts[j],o.half_attention())?)
         }
     }
-    let enc = h3qwen.encode_prompt(mut g,p.ids,positions,features,[],true)?
+    let enc = h3qwen.encode_prompt(mut g,p.ids,positions,features,[],o.half_attention())?
     let context = run_one(d,files,g,Map.new(),enc.context)?
     conditions.modalities = move p.modalities
     std.sys.Stdio.eprintln("encoded ${p.ids.len()} prompt tokens with ${features.len()} vision blocks in ${(std.perf.now_ns()-start)/1000000} ms")

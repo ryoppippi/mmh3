@@ -145,6 +145,8 @@ pub fn device_ids(o: Options, count: u64) -> Vec<u64> fails { Error } {
     cards
 }
 
+pub fn Options.half_attention(o: Options) -> bool { o.attention_precision != "fp32" }
+
 pub fn graph_precision(o: Options, backend: str, tensor_ops: bool) -> Precision fails { Error } {
     if !tensor_ops { fail bad("the graph requires INT8 tensor operations") }
     if backend != "cuda" && backend != "metal" { fail bad("unknown graph backend $backend") }
