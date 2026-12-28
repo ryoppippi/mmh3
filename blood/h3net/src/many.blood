@@ -133,6 +133,9 @@ fn handle(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel<C
     }
 }
 
+// Keep this in step with the accept loops below.
+pub const CONNECTIONS: u64 = 6
+
 fn handlers(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel<Call>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     defer std.sync.Channel.close(queue)
     race {
@@ -200,12 +203,70 @@ pub fn serve_many(listener: std.os.Fd, token: str, limit: u64) needs { std.sys.N
 pub fn serve_resident(listener: std.os.Fd, token: str, limit: u64, idle_ns: u64)
     needs { std.sys.Net, std.tasks.Tasks, Model, Residency } fails { std.sys.IoError, std.Malformed } {
     check(limit > 0 && limit <= BODY_LIMIT)?
-    let queue = std.sync.Channel.new<Call>(6)
+    let queue = std.sync.Channel.new<Call>(CONNECTIONS)
     defer std.sync.Channel.close_drain(move queue) { move call => abandon(move call) }
     scope {
         let sockets = fork { handlers(listener, token, limit, queue)? }
         let cancel = std.tasks.scope_token()
         serve_calls(queue, cancel, idle_ns)
+        std.tasks.Task.join(move sockets)?
+    }
+}
+
+pub linear struct Dispatchers { priv queues: Vec<std.sync.Channel<Call>> }
+
+pub fn Dispatchers.new(count: u64) -> Dispatchers {
+    let queues = Vec.new_linear<std.sync.Channel<Call>>()
+    for _ in 0..count { queues.push_linear(std.sync.Channel.new<Call>(CONNECTIONS)) }
+    Dispatchers { queues: move queues }
+}
+
+pub fn Dispatchers.release(move d: Dispatchers) {
+    let Dispatchers { queues } = move d
+    queues.drain_with({ move queue => std.sync.Channel.close_drain(move queue) { move call => abandon(move call) } })
+}
+
+@derive(Copy)
+pub struct Dispatcher { priv queue: view std.sync.Channel<Call> }
+
+pub fn Dispatchers.at(d: Dispatchers, index: u64) -> Dispatcher from { d } {
+    Dispatcher { queue: d.queues[index] }
+}
+
+pub fn Dispatcher.run(d: Dispatcher, idle: u64, cancel: std.tasks.CancelToken) needs { Model, Residency, std.tasks.Tasks } {
+    serve_calls(d.queue,cancel,idle)
+}
+
+// Each handler serialises one connection and starts the next with a fresh Select.
+// A queue can hold one outstanding call from every handler, even during a peer exchange.
+fn route_calls(d: Dispatchers, incoming: std.sync.Channel<Call>) {
+    defer { for i in 0..d.queues.len_linear() { std.sync.Channel.close(d.queues[i]) } }
+    let selected = Vec.filled<u64>(CONNECTIONS,0)
+    loop {
+        let call = incoming.recv() ?? break
+        let i = call.slot - 1
+        if call.op is .Select { device, .. } {
+            if device.to_u64() >= d.queues.len_linear() {
+                let _ = call.reply.send(.Error(Remote { message: "no such device slot" }))
+                abandon(move call)
+                continue
+            }
+            selected[i] = device.to_u64()
+        }
+        if d.queues[selected[i]].send(move call) is .Err(e) {
+            match move e { .Closed { item } => abandon(move item), .Full { item } => abandon(move item) }
+        }
+    }
+}
+
+pub fn Dispatchers.listen(d: Dispatchers, listener: std.os.Fd, token: str, limit: u64)
+    needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    check(limit > 0 && limit <= BODY_LIMIT)?
+    let incoming = std.sync.Channel.new<Call>(CONNECTIONS)
+    defer std.sync.Channel.close_drain(move incoming) { move call => abandon(move call) }
+    scope {
+        let sockets = fork { handlers(listener,token,limit,incoming)? }
+        route_calls(d,incoming)
         std.tasks.Task.join(move sockets)?
     }
 }

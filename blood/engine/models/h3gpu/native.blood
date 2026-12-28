@@ -1,17 +1,20 @@
 namespace h3gpu
 
-pub extern service Gpu {
+// Separate contexts can run concurrently. Each context and its buffers have one dispatcher.
+pub shareable extern service Gpu {
     fn backend() -> u32 = "mmh3_gpu_backend"
     fn mma_peak(kind: i32, iterations: i32, @ptr mut result: [f32], @ptr mut error: [u8], capacity: u64) -> i32 = "mmh3_bench_mma_peak"
     fn memory_copy(bytes: u64, iterations: i32, @ptr mut kernel: [f32], @ptr mut memcpy: [f32], @ptr mut error: [u8], capacity: u64) -> i32 = "mmh3_bench_memory_copy"
-    fn create(@ptr ops: [u8], @ptr matmul: [u8]) -> u64 = "mmh3_gpu_create"
+    fn count() -> u32 = "mmh3_gpu_count"
+    fn name(index: u32, @ptr mut bytes: [u8], capacity: u64) -> i32 = "mmh3_gpu_name"
+    fn create(index: u32, @ptr ops: [u8], @ptr matmul: [u8]) -> u64 = "mmh3_gpu_create"
     fn destroy(ctx: u64) = "mmh3_gpu_destroy"
     fn supports(ctx: u64) -> bool = "mmh3_gpu_supports_tensor_ops"
     fn storage(buf: u64, size: u64) -> u64 = "mmh3_gpu_storage"
     fn mark_weight(buf: u64) = "mmh3_gpu_mark_weight"
     fn submit(ctx: u64) -> i32 = "mmh3_gpu_submit"
     fn sync(ctx: u64) -> i32 = "mmh3_gpu_synchronize"
-    fn memory(@ptr mut counts: [u64]) -> i32 = "mmh3_gpu_memory_info"
+    fn memory(index: u32, @ptr mut counts: [u64]) -> i32 = "mmh3_gpu_memory_info"
     fn pool_limits(ctx: u64, @ptr mut counts: [u64]) = "mmh3_gpu_pool_limits"
     fn stats(ctx: u64, @ptr mut counts: [u64]) = "mmh3_gpu_stats"
     fn scratch(ctx: u64, size: u64, flexible: bool, limit: u64) -> u64 = "mmh3_gpu_scratch"
@@ -28,6 +31,7 @@ pub extern service Gpu {
 
 pub linear struct Device {
     priv ctx: u64,
+    index: u32,
     fast: bool,
     fused_qkv: bool = false,
     budget: u64 = 0,
@@ -47,9 +51,20 @@ priv fn terminated(data: [u8]) -> Vec<u8> fails { h3graph.Problem } {
 }
 
 pub fn Device.open(ops: [u8], matmul: [u8]) -> Device needs { Gpu } fails { h3graph.Problem } {
-    let ctx = Gpu.create(terminated(ops)?, terminated(matmul)?)
+    Device.open_on(0,ops,matmul)?
+}
+
+pub fn Device.name(d: Device) -> str needs { Gpu } fails { h3graph.Problem } {
+    let bytes = Vec.filled<u8>(256,0)
+    let n = Gpu.name(d.index,mut bytes,256)
+    if n <= 0 || n >= 256 { fail h3graph.Problem { message: "cannot query GPU name" } }
+    std.text.from_utf8_slice(bytes[0..n.to_u64()]) ?? fail h3graph.Problem { message: "invalid GPU name" }
+}
+
+pub fn Device.open_on(index: u32, ops: [u8], matmul: [u8]) -> Device needs { Gpu } fails { h3graph.Problem } {
+    let ctx = Gpu.create(index,terminated(ops)?, terminated(matmul)?)
     if ctx == 0 { fail h3graph.Problem { message: "could not initialise GPU" } }
-    Device { ctx, fast: Gpu.supports(ctx) }
+    Device { ctx, index, fast: Gpu.supports(ctx) }
 }
 
 pub fn Device.close(move d: Device) needs { Gpu } { let Device { ctx, .. } = move d
@@ -79,8 +94,16 @@ fn checked_memory(status: i32, data: [u64; 2]) -> [u64; 2] fails { h3graph.Probl
 }
 
 pub fn memory_info() -> [u64; 2] needs { Gpu } fails { h3graph.Problem } {
+    memory_on(0)?
+}
+
+pub fn Device.memory(d: Device) -> [u64; 2] needs { Gpu } fails { h3graph.Problem } {
+    memory_on(d.index)?
+}
+
+priv fn memory_on(index: u32) -> [u64; 2] needs { Gpu } fails { h3graph.Problem } {
     let data: [u64; 2] = [0,0]
-    let status = Gpu.memory(mut data)
+    let status = Gpu.memory(index,mut data)
     checked_memory(status, data)?
 }
 
@@ -89,7 +112,7 @@ priv fn room(d: Device, plan: h3graph.Schedule, cached: u64) -> u64 needs { Gpu 
     if d.budget != 0 && peak > d.budget {
         fail h3graph.Problem { message: "graph needs $peak live bytes, above budget ${d.budget}" }
     }
-    let data = memory_info() ?? return 0
+    let data = d.memory() ?? return 0
     plan.cache_limit(data[0],data[1],cached,d.budget)
 }
 

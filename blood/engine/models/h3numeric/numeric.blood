@@ -2,7 +2,7 @@ namespace h3numeric
 
 // Rounding differences in the platform FP32 exponential can change a half-precision
 // posterior sample or survive seven stages of SnakeBeta upsampling.
-pub extern service HostMath {
+pub shareable extern service HostMath {
     fn exponential(x: f32) -> f32 = "expf"
 }
 

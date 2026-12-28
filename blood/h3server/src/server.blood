@@ -67,7 +67,7 @@ fn config(args: [str]) -> Config needs { std.sys.Env } fails { Error } {
         } else {
             if !among(k, ["--models","--dit","--text-encoder","--video-vae","--audio-vae","--devices","--vram-budget","--worker","--worker-units","--token"]) { fail bad("unknown server option $k") }
             if k == "--models" { c.models = v.clone() }
-            if among(k, ["--models","--text-encoder","--vram-budget"]) {
+            if among(k, ["--models","--text-encoder","--vram-budget","--devices"]) {
                 c.image.push(k.clone())
                 c.image.push(v.clone())
             }

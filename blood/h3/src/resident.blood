@@ -208,7 +208,7 @@ fn remaining_memory(usable: u64, budget: u64, held: u64) -> u64 {
 fn ResidentDevice.confine(mut r: ResidentDevice) -> bool needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Stdio } {
     let held = r.held_bytes()
     if held == 0 { return false }
-    let counts = h3gpu.memory_info() ?? [0u64,0u64]
+    let counts = r.card.memory() ?? [0u64,0u64]
     let usable = counts[0]/4*3
     let left = remaining_memory(usable,r.card.budget,held)
     if left == 0 {
@@ -306,7 +306,7 @@ fn ResidentDevice.generate(mut r: ResidentDevice, root: str, mut o: h3cli.Option
     let shape = dimensions(o)?
     if !r.holds(model_identity(o)?) { r.evict() }
     let conditions = r.inputs(o,root,media,mut kept)?
-    report_memory()
+    report_memory(r.card)
     let prompt = kept.entries[0]
     if shared_sample(r.card,o,shape,prompt.context,conditions)? is .Some(samples) {
         r.write(o,shape,samples,h3cli.output_path(o,o.seed))?
@@ -319,7 +319,7 @@ fn ResidentDevice.generate(mut r: ResidentDevice, root: str, mut o: h3cli.Option
         let count = std.num.min(seeds.len()-begin,std.num.max(o.batch_size,1u64))
         r.ready(o,shape,conditions,prompt)?
         let paths = r.sample(o,shape,prompt,seeds[begin..begin+count])?
-        report_memory()
+        report_memory(r.card)
         begin += count
         for tr in paths {
             let out = h3cli.output_path(o,tr.seed)
@@ -329,8 +329,8 @@ fn ResidentDevice.generate(mut r: ResidentDevice, root: str, mut o: h3cli.Option
     }
 }
 
-fn report_memory() needs { h3server.Status, h3gpu.Gpu } {
-    let counts = h3gpu.memory_info() ?? [0u64,0u64]
+fn report_memory(card: h3gpu.Device) needs { h3server.Status, h3gpu.Gpu } {
+    let counts = card.memory() ?? [0u64,0u64]
     h3server.Status.memory(if counts[0] > 0 {
         .Some(h3server.Memory { free: counts[0]-std.num.min(counts[0],counts[1]), total: counts[0] })
     } else { .None })
@@ -339,7 +339,7 @@ fn report_memory() needs { h3server.Status, h3gpu.Gpu } {
 fn Resident.report(held: Resident) needs { h3server.Status, h3gpu.Gpu } {
     let bytes = match held.device { .Some(r) => r.held_bytes(), .None => 0 }
     h3server.Status.models(.Some(if bytes > 0 { [.Dit] } else { [] }))
-    report_memory()
+    if held.device is .Some(r) { report_memory(r.card) } else { h3server.Status.memory(.None) }
 }
 
 // The cache key and the encoder must see the same bytes even if the file is replaced.
@@ -354,10 +354,12 @@ fn Resident.generate(mut held: Resident, root: str, args: [str])
     needs { h3net.Route, h3server.Status, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
     fails { h3cli.Error, h3media.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
     let o = generation_options(args)?
-    validate(o)?
+    let index = local_card(o,h3gpu.Gpu.count())?
     resolve_prompt(mut o)?
+    let changed = match held.device { .Some(r) => r.card.index != index, .None => false }
+    if changed { held.unload() }
     if held.device.is_none() {
-        close_device(std.mem.replace(mut held.device,.Some(ResidentDevice { card: device(root)? })))
+        close_device(std.mem.replace(mut held.device,.Some(ResidentDevice { card: device_on(root,index)? })))
     }
     let .Some(r) = held.device.take() else { fail h3graph.Problem { message: "no resident device" } }
     defer close_device(std.mem.replace(mut held.device,.Some(move r)))

@@ -1,7 +1,11 @@
 namespace h3
 
 pub fn device(root: str) -> h3gpu.Device needs { std.sys.Fs, h3gpu.Gpu } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
-    if h3gpu.Gpu.backend() == 2 { return h3gpu.Device.open([], [])? }
+    device_on(root,0)?
+}
+
+fn device_on(root: str, index: u32) -> h3gpu.Device needs { std.sys.Fs, h3gpu.Gpu } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    if h3gpu.Gpu.backend() == 2 { return h3gpu.Device.open_on(index,[], [])? }
     let ops = std.sys.Fs.read_text("$root/crates/mmh3-metal/kernels/ops.metal")?
     ops.push("\n")
     ops.push(std.sys.Fs.read_text("$root/blood/engine/models/h3audio/prepare.metal")?)
@@ -10,7 +14,7 @@ pub fn device(root: str) -> h3gpu.Device needs { std.sys.Fs, h3gpu.Gpu } fails {
     ops.push("\n")
     ops.push(std.sys.Fs.read_text("$root/blood/engine/models/h3upscale/layout.metal")?)
     let matmul = std.sys.Fs.read_text("$root/crates/mmh3-metal/kernels/matmul.metal")?
-    let d = h3gpu.Device.open(ops, matmul)?
+    let d = h3gpu.Device.open_on(index,ops, matmul)?
     d.fused_qkv = d.fast
     move d
 }
@@ -21,16 +25,19 @@ pub fn configure(mut d: h3gpu.Device, o: h3cli.Options) needs { h3gpu.Gpu } fail
     let _ = h3cli.graph_precision(o, backend, d.fast)?
 }
 
-fn validate(o: h3cli.Options) fails { h3graph.Problem, h3cli.Error } {
-    let devices = h3cli.device_ids(o, 1)?
-    if devices.len() != 1 { fail h3graph.Problem { message: "this path requires one local device" } }
+fn local_card(o: h3cli.Options, count: u32) -> u32 fails { h3cli.Error } {
+    // A remote-only coordinator still uses a local context for supporting stages.
+    if !o.workers.is_empty() && !o.raw.contains("local-worker") && count > 0 { return 0 }
+    let devices = h3cli.device_ids(o, count.to_u64())?
+    if devices.len() != 1 { fail h3cli.Error { message: "local generation requires one GPU, select it with --devices CARD" } }
+    devices[0].to_u32()
 }
 
 pub fn render(root: str, move o: h3cli.Options) needs { h3net.Route, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
     fails { h3cli.Error, h3media.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
-    validate(o)?
+    let index = local_card(o,h3gpu.Gpu.count())?
     let start = std.perf.now_ns()
-    let d = device(root)?
+    let d = device_on(root,index)?
     defer h3gpu.Device.close(move d)
     configure(mut d, o)?
     let (shape,prompt,conditions) = conditioning(d,mut o,root)?
@@ -72,7 +79,7 @@ pub fn render(root: str, move o: h3cli.Options) needs { h3net.Route, std.sys.Net
 pub fn dispatch(args: [str]) needs { h3codec.Media, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, h3gpu.Reader, std.tasks.Tasks, std.os.Libc, h3net.Route, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
     fails { h3cli.Error, h3media.Error, h3server.Error, h3net.Remote, std.sys.IoError, std.Malformed, h3graph.Problem } {
     if args.is_empty() || args[0] == "--help" {
-        std.sys.Stdio.eprintln("Usage: mmh3-blood image|generate (--prompt TEXT | --context FILE) --out PATH --models DIR [options]\n       mmh3-blood server [options]\n       mmh3-blood worker [--listen ADDRESS] --models DIR [--token FILE] | --probe ADDRESS\n       mmh3-blood encode plan|run REPO MODEL PROMPT OUT")
+        std.sys.Stdio.eprintln("Usage: mmh3-blood image|generate (--prompt TEXT | --context FILE) --out PATH --models DIR [--devices CARD] [options]\n       mmh3-blood server [--devices CARD] [options]\n       mmh3-blood worker [--listen ADDRESS] --models DIR [--token FILE] [--devices CARD,CARD...] | --probe ADDRESS\n       mmh3-blood encode plan|run REPO MODEL PROMPT OUT")
         return
     }
     if args[0] == "encode" { encode_cli(args[1..])?; return }

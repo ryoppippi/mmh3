@@ -619,3 +619,37 @@ test "a remote caller cannot receive a table pointing at a loopback-only listene
         assert workers[0].phase == .Table && workers[1].phase == .Table
     }
 }
+
+test "device topology routes interleaved calls and resets a reused connection" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let d = Dispatchers.new(2)
+        defer Dispatchers.release(move d)
+        let incoming = std.sync.Channel.new<Call>(6)
+        defer std.sync.Channel.close_drain(move incoming) { move call => abandon(move call) }
+        let replies = std.sync.Channel.new<Answer>(1)
+        defer std.sync.Channel.release(move replies)
+        for (slot,op) in [(1u64,Operation.Select { device: 1, consistent: false }),
+            (2,.Select { device: 0, consistent: true }), (1,.Close), (2,.Close),
+            (1,.Select { device: 0, consistent: false }), (3,.Select { device: 2, consistent: false })] {
+            let call = Call { slot,op: op.clone(),reply: replies.sink() }
+            if incoming.send(move call) is .Err(e) {
+                match move e { .Closed { item } => abandon(move item), .Full { item } => abandon(move item) }
+                assert false
+            }
+        }
+        std.sync.Channel.close(incoming)
+        route_calls(d,incoming)
+        assert replies.recv()? is .Error(_)
+        for (i,expected) in [(0u64,2u64),(1,1)] {
+            let first = d.queues[i].recv()?
+            defer abandon(move first)
+            assert first.slot == expected && first.op is .Select { .. }
+            let second = d.queues[i].recv()?
+            defer abandon(move second)
+            assert second.slot == expected && second.op is .Close
+        }
+        let reused = d.queues[0].recv()?
+        defer abandon(move reused)
+        assert reused.slot == 1 && reused.op is .Select { .. }
+    }
+}

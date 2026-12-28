@@ -132,10 +132,6 @@ priv fn video_settings(mut o: Options, keyframe: bool, refs: bool) fails { Error
         if o.steps == 0 { fail bad("--steps must be positive") }
     }
     if o.draft_steps >= o.steps { fail bad("leave at least one full-size step") }
-    if o.raw.lookup("devices") is .Some(cards) {
-        if o.raw.contains("worker") && !o.raw.contains("local-worker") { fail bad("--devices with --worker needs --local-worker") }
-        for card in cards.split(",") { o.devices.push(integer(card.trim(), "devices")?) }
-    }
     if o.raw.contains("dwd") {
         if o.raw.contains("patch") || !o.workers.is_empty() || o.devices.len() > 1 { fail bad("--dwd needs one local device and applies its own patch") }
         if refs || o.sampler != "euler" || o.schedule != "pih3" || o.attention == "vsa" { fail bad("--dwd needs pi-H3 Euler and FL2VA without VSA") }
@@ -179,6 +175,10 @@ pub fn parse(command: str, args: [str]) -> Options fails { Error } {
     if refs && keyframe { fail bad("keyframes conflict with references") }
     if (refs || keyframe) && (m.contains("context") || m.contains("save-context") || o.draft_steps > 0) { fail bad("media needs a prompt without context saving or draft steps") }
     if o.draft_steps == 0 && m.contains("latent-upscaler") { fail bad("--latent-upscaler needs --draft-steps") }
+    if m.lookup("devices") is .Some(cards) {
+        if m.contains("worker") && !m.contains("local-worker") { fail bad("--devices with --worker needs --local-worker") }
+        o.devices = parse_devices(cards)?
+    }
     batch(mut o, refs || keyframe)?
     o.attention = choice(m, "attention", if image { "dense" } else { "" }, ["dense","sol","vsa","veda"])?
     o.attention_precision = choice(m, "attention-precision", "", ["fp32","fp16","int8-fp16","bf16","int8-fp8"])?
@@ -195,4 +195,10 @@ pub fn parse(command: str, args: [str]) -> Options fails { Error } {
     if image { image_settings(mut o)? } else { video_settings(mut o, keyframe, refs)? }
     if o.draft_steps > 0 && (o.canvas_width % 64 != 0 || o.canvas_height % 64 != 0) { fail bad("--draft-steps needs canvas sides divisible by 64") }
     o
+}
+
+pub fn parse_devices(cards: str) -> Vec<u64> fails { Error } {
+    let result = Vec.new<u64>()
+    for card in cards.split(",") { result.push(integer(card.trim(), "devices")?) }
+    result
 }
