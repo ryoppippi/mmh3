@@ -1,0 +1,30 @@
+{
+  "base": "63594b5070ac7a83403418362c759aab006e207f",
+  "rust": "94062a690ededf2a2dc7d3b0feac3daa6924a890",
+  "blood": "492c5ec135e4338f5c22c1f0517a0ca3e34110f5",
+  "note": "The final Rust-only follow-up did not change Blood sources or shared Metal kernels. All binaries ran on one Apple M5 Max. Addresses in the CSV indicate the control socket family in worker order. Workers ran as separate processes on loopback. There was no physical RDMA traffic.",
+  "host": "Apple M5 Max, 128 GiB",
+  "comparison": "Each configuration is compared with the upstream build on the same input with the same number of workers. The two-worker upstream controls used IPv4. Worker partitioning can affect numerical rounding. These are correctness tests and contain no timing claim.",
+  "seed": 1,
+  "prompt": "A small bright red wooden boat drifts down a calm river under a stone bridge. The camera slowly tracks the boat from the bank. Sunlight glitters on the ripples. Only splashing water and birds chirping are audible.",
+  "settings": {
+    "22": {
+      "width": 320,
+      "height": 192,
+      "steps": 1,
+      "schedule": "uniform",
+      "adapter": null
+    },
+    "73": {
+      "width": 640,
+      "height": 384,
+      "steps": 2,
+      "schedule": "pih3",
+      "attention": "dense",
+      "patch": "minimax_h3_pih3_2step_dwd.safetensors",
+      "pixel_refiner": false
+    }
+  },
+  "streams": "FFmpeg streamhash SHA-256 over decoded YUV420p and decoded stereo 32 kHz float32 PCM. NUT outputs are uncompressed.",
+  "download": "The lossless clip is the 73-frame Blood leader with a Rust worker on IPv4 and a Blood worker on IPv6. Its H.264/AAC preview is for viewing only."
+}
