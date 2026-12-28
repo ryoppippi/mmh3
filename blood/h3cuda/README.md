@@ -43,7 +43,9 @@ export LD_LIBRARY_PATH="$lib:$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
 The two GPU cases upload little-endian bytes, run BF16 conversion for
 [1, −2, 0.5] and FP32 X Wᵀ for [1, 2] and [[3, 4], [2, −2]], then compare
 the downloaded bytes with the expected results. They require a compatible GPU.
-Linux compilation, library discovery and GPU execution remain unverified.
+The standalone bindings passed the host fixture. The kernel archive and shared
+library compiled and linked for `sm_89` on Linux ARM64 with CUDA 12.8. Runtime
+library discovery and results on NVIDIA hardware remain unverified.
 
 ## Calling from a model
 
