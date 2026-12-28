@@ -41,6 +41,10 @@ fn identify(path: str) -> (u64, std.sys.Stat) needs { std.sys.Fs } fails { std.s
     (hash, before)
 }
 
+fn unit_supported(unit: u32, tensor_ops: bool) -> bool {
+    tensor_ops || unit != h3wire.CAPABILITY_ENCODE_TEXT
+}
+
 fn catalogue(dir: str, tensor_ops: bool) -> Vec<Offer> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let offers = Vec.new<Offer>()
     for (role, name, unit) in [
@@ -49,7 +53,7 @@ fn catalogue(dir: str, tensor_ops: bool) -> Vec<Offer> needs { std.sys.Fs } fail
         ("video_vae.h3.fp16",h3cli.VIDEO_VAE_FILE,h3wire.CAPABILITY_DECODE_VIDEO),
         ("audio_vae.h3.fp32",h3cli.AUDIO_VAE_FILE,h3wire.CAPABILITY_DECODE_AUDIO)
     ] {
-        if unit == h3wire.CAPABILITY_ENCODE_TEXT && !tensor_ops { continue }
+        if !unit_supported(unit,tensor_ops) { continue }
         let path = std.path.join(dir,name)
         if !std.sys.Fs.exists(path)? { continue }
         let (digest, version) = identify(path)?
@@ -57,6 +61,14 @@ fn catalogue(dir: str, tensor_ops: bool) -> Vec<Offer> needs { std.sys.Fs } fail
         offers.push(Offer { checkpoint, path, version, unit })
     }
     offers
+}
+
+fn slot_offers(offers: [Offer], tensor_ops: bool) -> Vec<Offer> {
+    let available = Vec.new<Offer>()
+    for offer in offers {
+        if unit_supported(offer.unit,tensor_ops) { available.push(offer.clone()) }
+    }
+    available
 }
 
 fn select_offer(offers: [Offer], request: h3wire.Checkpoint, unit: u32) -> Offer fails { h3net.Remote } {

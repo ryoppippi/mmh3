@@ -80,13 +80,13 @@ fn worker_cli(root: str, args: [str])
             if move held is .Some(s) { WorkerSlot.close(move s) }
         })
     })
-    let fast = true
+    let any_fast = false
     let diffusion = std.sys.Fs.exists(std.path.join(models,"diffusion_models")) ?? false
     for index in ids {
         let card = device_on(root,index.to_u32())?
         errdefer h3gpu.Device.close(move card)
         card.limit(budget)?
-        fast = fast && card.fast
+        any_fast = any_fast || card.fast
         let steps = card.fast && diffusion
         let speed = if steps { worker_speed(card)? } else { Option<h3wire.Speed>.None }
         if speed is .Some(s) {
@@ -96,7 +96,7 @@ fn worker_cli(root: str, args: [str])
         let state = std.sync.Shared.new_mutex<StepState>(StepState { prompt: move prompt })
         slots.push_linear(std.sync.Shared.new_mutex<Option<WorkerSlot>>(.Some(WorkerSlot { card: move card, steps, speed, state: move state })))
     }
-    let offers = catalogue(models,fast)?
+    let offers = catalogue(models,any_fast)?
     let listener = h3net.listen(address)?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Stdio.eprintln("worker listening on ${address.ip().text()}:${std.sys.Net.local_port(listener)?}")
@@ -157,7 +157,8 @@ fn run_slot(shared: std.sync.Shared<std.sync.Mutex<Option<WorkerSlot>>>, i: u64,
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader, h3numeric.HostMath } {
     let .Some(slot) = std.sync.Shared.with_mutex(shared,{ mut s => s.take() }) else { return }
     defer WorkerSlot.close(move slot)
-    provide { Inference(i.to_u32(),count.to_u32(),slot.card,models,offers,slot.steps,slot.speed,process,token,address,slot.state), WorkerResidency(slot.state) } {
+    let available = slot_offers(offers,slot.card.fast)
+    provide { Inference(i.to_u32(),count.to_u32(),slot.card,models,available,slot.steps,slot.speed,process,token,address,slot.state), WorkerResidency(slot.state) } {
         queue.run(idle,cancel)
     }
 }

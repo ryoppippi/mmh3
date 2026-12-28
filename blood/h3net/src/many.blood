@@ -124,27 +124,45 @@ fn check_owner(owner: u64, slot: u64) fails { Remote } {
     if owner != slot { fail Remote { message: "no active shard session" } }
 }
 
-// A slot serves one connection through its deferred close before accepting another.
-fn handle(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel<Call>, slot: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+fn handle(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel<Call>, free: std.sync.Channel<u64>)
+    needs { std.sys.Net } fails { std.sys.IoError } {
     while true {
         let fd = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move fd)
+        let .Ok(slot) = free.try_recv() else { continue }
+        defer { let _ = free.try_send(slot) }
         provide { Proxy(queue, slot) } { serve(fd, token, limit) ?? continue }
     }
 }
 
-// Keep this in step with the accept loops below.
 pub const CONNECTIONS: u64 = 6
 
 fn handlers(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel<Call>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     defer std.sync.Channel.close(queue)
+    let free = std.sync.Channel.new<u64>(CONNECTIONS)
+    defer std.sync.Channel.release(move free)
+    for i in 0..CONNECTIONS {
+        let sent = free.try_send(i+1)
+        assert sent.is_ok()
+    }
+    // One extra accept loop must decline connections when every slot is taken.
+    // Otherwise two leaders can each wait indefinitely for the rest of their ranks.
     race {
-        handle(listener, token, limit, queue, 1)?,
-        handle(listener, token, limit, queue, 2)?,
-        handle(listener, token, limit, queue, 3)?,
-        handle(listener, token, limit, queue, 4)?,
-        handle(listener, token, limit, queue, 5)?,
-        handle(listener, token, limit, queue, 6)?
+        handle(listener,token,limit,queue,free)?,
+        accept_group(listener,token,limit,queue,free)?
+    }
+}
+
+// This group has one accept loop per connection slot.
+fn accept_group(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel<Call>, free: std.sync.Channel<u64>)
+    needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    race {
+        handle(listener,token,limit,queue,free)?,
+        handle(listener,token,limit,queue,free)?,
+        handle(listener,token,limit,queue,free)?,
+        handle(listener,token,limit,queue,free)?,
+        handle(listener,token,limit,queue,free)?,
+        handle(listener,token,limit,queue,free)?
     }
 }
 
@@ -189,10 +207,14 @@ fn serve_calls(queue: std.sync.Channel<Call>, cancel: std.tasks.CancelToken, idl
         }
         let _ = reply.send(move result)
     }
-    std.sync.Channel.close(queue)
-    // A deferred shard close waits even under cancellation. Release its reply before joining.
-    while queue.try_recv() is .Ok(call) { abandon(move call) }
+    stop_calls(queue)
     if owner != 0 { Model.close() }
+}
+
+// A deferred shard close waits even under cancellation. Release its reply before joining.
+fn stop_calls(queue: std.sync.Channel<Call>) {
+    std.sync.Channel.close(queue)
+    while queue.try_recv() is .Ok(call) { abandon(move call) }
 }
 
 pub fn serve_many(listener: std.os.Fd, token: str, limit: u64) needs { std.sys.Net, std.tasks.Tasks, Model } fails { std.sys.IoError, std.Malformed } {
@@ -240,7 +262,7 @@ pub fn Dispatcher.run(d: Dispatcher, idle: u64, cancel: std.tasks.CancelToken) n
 // Each handler serialises one connection and starts the next with a fresh Select.
 // A queue can hold one outstanding call from every handler, even during a peer exchange.
 fn route_calls(d: Dispatchers, incoming: std.sync.Channel<Call>) {
-    defer { for i in 0..d.queues.len_linear() { std.sync.Channel.close(d.queues[i]) } }
+    defer stop_calls(incoming)
     let selected = Vec.filled<u64>(CONNECTIONS,0)
     loop {
         let call = incoming.recv() ?? break
@@ -261,6 +283,7 @@ fn route_calls(d: Dispatchers, incoming: std.sync.Channel<Call>) {
 
 pub fn Dispatchers.listen(d: Dispatchers, listener: std.os.Fd, token: str, limit: u64)
     needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    defer { for i in 0..d.queues.len_linear() { std.sync.Channel.close(d.queues[i]) } }
     check(limit > 0 && limit <= BODY_LIMIT)?
     let incoming = std.sync.Channel.new<Call>(CONNECTIONS)
     defer std.sync.Channel.close_drain(move incoming) { move call => abandon(move call) }

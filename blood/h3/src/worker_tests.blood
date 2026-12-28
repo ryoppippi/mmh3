@@ -107,3 +107,20 @@ test "an intervening worker request promotes recent hits and a stale offer inval
         assert saved.entries.is_empty()
     }
 }
+
+test "only slots with tensor operations offer the text encoder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("model")?
+        put(path,"one")?
+        let text = text_offer(path)?
+        let audio = text.clone()
+        audio.unit = h3wire.CAPABILITY_DECODE_AUDIO
+        let all = [text.clone(),audio]
+        assert slot_offers(all,true).len() == 2
+        let slow = slot_offers(all,false)
+        assert slow.len() == 1 && slow[0].unit == h3wire.CAPABILITY_DECODE_AUDIO
+        assert (try select_offer(slow,text.checkpoint,h3wire.CAPABILITY_ENCODE_TEXT)).is_err()
+    }
+}
