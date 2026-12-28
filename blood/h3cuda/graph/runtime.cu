@@ -221,8 +221,8 @@ int mmh3_gpu_dispatch(Context *ctx, const char *name, Buffer *const *buffers, si
             size_t sizes[32];
             for (size_t i = 0; i < n; ++i)
                 sizes[i] = buffers[i]->bytes;
-            return status(launch_bf16(name, b, sizes, n, p, words, count, group, groups, ctx->stream),
-                          name);
+            return status(
+                launch_bf16(name, b, sizes, n, p, words, count, group, groups, ctx->stream), name);
         }
         if (std::strstr(name, "attention"))
             return status(launch_attention(name, b, n, p, words, count, group, groups, ctx->stream),

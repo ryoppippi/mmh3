@@ -37,5 +37,10 @@ template <class T> T __shfl_xor_sync(unsigned, T, unsigned) { std::abort(); }
 inline unsigned __shfl_up_sync(unsigned, unsigned, unsigned) { std::abort(); }
 inline unsigned atomicAdd(unsigned *, unsigned) { std::abort(); }
 using cudaStream_t = void *;
-enum cudaError_t { cudaSuccess, cudaErrorInvalidValue, cudaErrorLaunchFailure, cudaErrorInvalidDevice };
+enum cudaError_t {
+    cudaSuccess,
+    cudaErrorInvalidValue,
+    cudaErrorLaunchFailure,
+    cudaErrorInvalidDevice
+};
 cudaError_t cudaLaunchKernel(const void *, unsigned, unsigned, void **, size_t, cudaStream_t);

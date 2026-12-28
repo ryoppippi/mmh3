@@ -11,8 +11,8 @@
 
 extern "C" int mmh3_qk_norm_rope(__nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *,
                                  const float *, int, int, int, int, float, cudaStream_t);
-extern "C" int mmh3_attention(int, int, const void *, const void *, const void *, void *, int,
-                              int, int, const Mmh3AttentionLayout *, float, cudaStream_t);
+extern "C" int mmh3_attention(int, int, const void *, const void *, const void *, void *, int, int,
+                              int, const Mmh3AttentionLayout *, float, cudaStream_t);
 
 cudaError_t launch_bf16(const char *name, void *const *b, const size_t *sizes, size_t n,
                         const uint32_t *p, size_t words, uint64_t count, unsigned group,
@@ -61,11 +61,13 @@ cudaError_t launch_bf16(const char *name, void *const *b, const size_t *sizes, s
     const int64_t tokens = rows / windows;
     if (tokens > INT_MAX - 127 || count != uint64_t(windows) * heads * ((tokens + 127) / 128))
         return cudaErrorInvalidValue;
-    const Mmh3AttentionLayout layout = {{stride, stride, stride, width},
-                                        {128, 128, 128, 128},
-                                        {tokens * stride, tokens * stride, tokens * stride, tokens * width},
-                                        1, 0};
-    return static_cast<cudaError_t>(mmh3_attention(
-        0, 128, qkv, qkv + width, qkv + 2 * width, b[1], tokens, heads, windows, &layout,
-        1.0f / std::sqrt(128.0f), stream));
+    const Mmh3AttentionLayout layout = {
+        {stride, stride, stride, width},
+        {128, 128, 128, 128},
+        {tokens * stride, tokens * stride, tokens * stride, tokens * width},
+        1,
+        0};
+    return static_cast<cudaError_t>(mmh3_attention(0, 128, qkv, qkv + width, qkv + 2 * width, b[1],
+                                                   tokens, heads, windows, &layout,
+                                                   1.0f / std::sqrt(128.0f), stream));
 }

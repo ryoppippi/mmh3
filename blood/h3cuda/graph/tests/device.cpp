@@ -3,15 +3,19 @@
 
 static int current, calls;
 static cudaError_t result;
-enum { cudaFuncAttributeMaxDynamicSharedMemorySize, cudaDevAttrComputeCapabilityMajor,
-       cudaDevAttrMultiProcessorCount };
+enum {
+    cudaFuncAttributeMaxDynamicSharedMemorySize,
+    cudaDevAttrComputeCapabilityMajor,
+    cudaDevAttrMultiProcessorCount
+};
 
 cudaError_t cudaGetDevice(int *p) {
     *p = current;
     return current < 0 ? cudaErrorInvalidDevice : cudaSuccess;
 }
 cudaError_t cudaFuncSetAttribute(int kernel, int attribute, int bytes) {
-    assert(kernel == 7 && attribute == cudaFuncAttributeMaxDynamicSharedMemorySize && bytes == 65536);
+    assert(kernel == 7 && attribute == cudaFuncAttributeMaxDynamicSharedMemorySize &&
+           bytes == 65536);
     ++calls;
     return result;
 }
