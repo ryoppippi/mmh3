@@ -23,7 +23,8 @@ blood/build/mmh3-blood server --models models
 ```
 
 Set `MMH3_ROOT` to the repository to start the program from another directory. `MMH3_READ_WORKERS`
-sets the number of checkpoint readers, from 1 to 64. Options and HTTP routes follow the Rust
+sets the number of checkpoint readers, from 1 to 64. On macOS, a non-empty `MMH3_NOCACHE` keeps
+checkpoint reads out of the page cache. Options and HTTP routes follow the Rust
 program. See [the documentation](../docs/README.md) for what they mean.
 
 ## Tests

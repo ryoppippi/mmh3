@@ -20,7 +20,10 @@ private enum StorageLifetime {
             var result: UInt32 = 0
             precondition(gpuRead(handle, &result, MemoryLayout<UInt32>.stride) == 0)
             precondition(result == 137)
+            gpuMarkWeight(handle)
             gpuFree(device, handle)
+            // Weight buffers must not stay in the activation pool after release.
+            precondition(buffer == nil, "Weight allocation lingered in activation pool")
             gpuDestroy(device)
             if buffer != nil {
                 print("The Metal allocation outlived its device and its last owner")

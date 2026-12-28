@@ -1,3 +1,4 @@
+import Foundation
 import Metal
 
 @_cdecl("mmh3_gpu_backend")
@@ -47,6 +48,18 @@ public func gpuStorage(_ pointer: UnsafeMutableRawPointer, _ length: Int) -> Uns
     }
 }
 
+// Mark checkpoint weight allocations so runtime.swift returns them to Metal instead of
+// crowding the activation buffer pool.
+@_cdecl("mmh3_gpu_mark_weight")
+public func gpuMarkWeight(_ pointer: UnsafeMutableRawPointer) {
+    autoreleasepool {
+        let object = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
+        if let buffer = object as? MTLBuffer {
+            buffer.label = "weights"
+        }
+    }
+}
+
 @_cdecl("mmh3_gpu_free")
 public func gpuFree(_ ctx: UnsafeMutableRawPointer, _ buf: UnsafeMutableRawPointer) { metalFree(ctx, buf) }
 
@@ -70,6 +83,15 @@ public func gpuDispatch(
     _ parameters: UnsafeRawPointer, _ bytes: Int, _ threads: Int, _ groupSize: Int, _ groups: Bool
 ) -> Int32 {
     metalDispatch(ctx, name, buffers, count, parameters, bytes, threads, groupSize, groups)
+}
+
+// Opt-in: cached checkpoint pages occupy unified memory next to their copy on the GPU.
+@_cdecl("mmh3_gpu_set_nocache")
+public func gpuSetNoCache(_ fd: Int32) {
+    guard let raw = getenv("MMH3_NOCACHE") else { return }
+    let value = String(cString: raw)
+    guard !value.isEmpty, value != "0" else { return }
+    _ = fcntl(fd, F_NOCACHE, 1)
 }
 
 @_cdecl("mmh3_gpu_matmul")

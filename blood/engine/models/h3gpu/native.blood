@@ -6,6 +6,7 @@ pub extern service Gpu {
     fn destroy(ctx: u64) = "mmh3_gpu_destroy"
     fn supports(ctx: u64) -> bool = "mmh3_gpu_supports_tensor_ops"
     fn storage(buf: u64, size: u64) -> u64 = "mmh3_gpu_storage"
+    fn mark_weight(buf: u64) = "mmh3_gpu_mark_weight"
     fn sync(ctx: u64) -> i32 = "mmh3_gpu_synchronize"
     fn memory(@ptr mut counts: [u64]) -> i32 = "mmh3_gpu_memory_info"
     fn stats(ctx: u64, @ptr mut counts: [u64]) = "mmh3_gpu_stats"
@@ -20,7 +21,7 @@ pub extern service Gpu {
     fn product(ctx: u64, a: u64, b: u64, c: u64, m: u64, n: u64, k: u64, stride: u64, offset: u64, half: bool) -> i32 = "mmh3_gpu_matmul"
 }
 
-pub linear struct Device { priv ctx: u64, fast: bool, budget: u64 = 0 }
+pub linear struct Device { priv ctx: u64, fast: bool, fused_qkv: bool = false, budget: u64 = 0 }
 
 priv fn terminated(data: [u8]) -> Vec<u8> fails { h3graph.Problem } {
     let bytes = Vec.with_capacity<u8>(data.len() + 1)

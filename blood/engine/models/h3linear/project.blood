@@ -47,10 +47,7 @@ fn addend(mut g: h3graph.Graph, x: h3graph.Buffer, down: str, up: str, mode: Pre
     lora_half(mut g, mid, u)?
 }
 
-fn packed_projection(mut g: h3graph.Graph, p: Packed, name: str, w: h3graph.Buffer, gated: bool) -> h3graph.Buffer fails { h3graph.Problem } {
-    if w.bytes != w.len() || g.kind("${name}.weight")? != "I8" || (p.precision == .Int8 && w.cols > 2147483647 / 16256) {
-        fail h3graph.Problem { message: "invalid packed INT8 layer $name" }
-    }
+fn packed_finish(mut g: h3graph.Graph, p: Packed, name: str, w: h3graph.Buffer) -> Finish fails { h3graph.Problem } {
     let f = finish(mut g, name, w)?
     if adapter(mut g, name, w)? is .Some((down, up)) {
         if p.precision == .MpsFp16 {
@@ -63,6 +60,14 @@ fn packed_projection(mut g: h3graph.Graph, p: Packed, name: str, w: h3graph.Buff
             f.up = .Some(half_weight(mut g, up)?)
         }
     }
+    f
+}
+
+fn packed_projection(mut g: h3graph.Graph, p: Packed, name: str, w: h3graph.Buffer, gated: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    if w.bytes != w.len() || g.kind("${name}.weight")? != "I8" || (p.precision == .Int8 && w.cols > 2147483647 / 16256) {
+        fail h3graph.Problem { message: "invalid packed INT8 layer $name" }
+    }
+    let f = packed_finish(mut g, p, name, w)?
     f.gated = gated && p.precision == .Int8 && w.rows % 32 == 0
     let out = product(mut g, p, w, f)?
     if gated && !f.gated { return gate(mut g, out)? }
@@ -75,6 +80,43 @@ pub fn prepacked(mut g: h3graph.Graph, p: Packed, name: str, gated: bool) -> h3g
         fail h3graph.Problem { message: "mismatched packed projection $name" }
     }
     packed_projection(mut g, p, name, w, gated)?
+}
+
+// The fused kernel loads whole tiles without bounds checks and only has 128-wide heads.
+// This check appends nothing, so an ineligible caller can take the separate path.
+priv fn qkv_fits(g: h3graph.Graph, m: u64, k: u64, name: str, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, angles: Option<h3graph.Buffer>) -> bool fails { h3graph.Problem } {
+    if heads == 0 || heads > 2147483647 / 384 || m < 64 || k == 0 || k % 256 != 0 || k > 2147483647 / 16256 ||
+        m > 2147483647 / k || m > 2147483647 / (heads * 128) || heads * 384 > 2147483647 / k ||
+        q_norm.len() != 128 || k_norm.len() != 128 || q_norm.bytes != 512 || k_norm.bytes != 512 { return false }
+    if angles is .Some(a) {
+        if a.rows != m || a.cols * 2 > 128 || a.bytes != a.len() * 4 { return false }
+    }
+    let key = "${name}.weight"
+    if g.kind(key)? != "I8" { return false }
+    let shape = g.shape(key)?
+    shape.len() == 2 && shape[0] == heads * 384 && shape[1] == k && g.spec(key)?.bytes == heads * 384 * k
+}
+
+/// Q, K and V as normalised and rotated [rows, heads * 128] FP16 matrices from one dispatch, or
+/// .None with nothing appended when the shapes or precision do not allow it. Call only where the
+/// device library has `mpp_int8_qkv_inside`.
+pub fn prepacked_qkv(mut g: h3graph.Graph, p: Packed, name: str, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
+    -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
+    if p.precision != .Int8 || !qkv_fits(g, p.values.rows, p.values.cols, name, heads, q_norm, k_norm, angles)? { return .None }
+    let w = g.weight("${name}.weight")?
+    let f = packed_finish(mut g, p, name, w)?
+    .Some(qkv_product(mut g, p, w, f, heads, q_norm, k_norm, epsilon, angles)?)
+}
+
+/// `prepacked_qkv` for rows that have not been packed yet.
+pub fn project_qkv(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
+    -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
+    if x.bytes != x.len() * 4 || !qkv_fits(g, x.rows, x.cols, name, heads, q_norm, k_norm, angles)? { return .None }
+    let p = pack(mut g, x, .Int8)?
+    prepacked_qkv(mut g, p, name, heads, q_norm, k_norm, epsilon, angles)?
 }
 
 pub fn project(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, precision: Precision, gated: bool) -> h3graph.Buffer fails { h3graph.Problem } {

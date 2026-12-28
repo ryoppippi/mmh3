@@ -12,6 +12,10 @@ The functions below append operations to a single h3graph.Graph. Each projection
 | `linear_fp16(mut g, x, name)` | MPP product for plain rank-two F16 weights with optional bias and no adapter |
 | `pack(mut g, x, precision)` | Reusable Packed rows for ConvRot projections in the same graph |
 | `prepacked(mut g, p, name, gated)` | Project Packed rows with an I8 weight and optional output SwiGLU |
+| `prepacked_qkv(mut g, p, name, heads, q_norm, k_norm, epsilon, angles)` | Normalised, rotated FP16 Q, K and V from Int8 rows in one dispatch, or `.None` |
+| `project_qkv(mut g, x, name, heads, q_norm, k_norm, epsilon, angles)` | `prepacked_qkv` for unpacked rows |
+
+The QKV calls need the `mpp_int8_qkv_inside` kernel, which the caller checks for. They take at least 64 rows, a plain rank-two I8 weight of 3 × heads × 128 outputs and 128-wide norms. A `.None` result appends nothing.
 
 I8 weights require ConvRot in blocks of 256 features and one `.weight_scale` value per output. The caller validates checkpoint metadata and selects a supported Precision. The default is Int8 on MPP. Fp16 uses MPP with half activations, MpsFp16 uses MPS with half operands, and Fp32 uses separate rotation, conversion and MPS products. Fp32 has no packed representation. Oversized automatic products use the FP32 path when signed indexing or accumulation would overflow. Plain F16 and BF16 weights use FP32 conversion in 32 MiB slabs by default.
 

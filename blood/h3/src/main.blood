@@ -10,10 +10,12 @@ pub fn device(root: str) -> h3gpu.Device needs { std.sys.Fs, h3gpu.Gpu } fails {
     ops.push("\n")
     ops.push(std.sys.Fs.read_text("$root/blood/engine/models/h3upscale/layout.metal")?)
     let matmul = std.sys.Fs.read_text("$root/crates/mmh3-metal/kernels/matmul.metal")?
-    if !matmul.contains("mpp_attention_unmasked_128") {
+    if !matmul.contains("ATTENTION(unmasked_128") && !matmul.contains("mpp_attention_unmasked_128") {
         matmul.push("\n[[kernel, max_total_threads_per_threadgroup(128)]] void mpp_attention_unmasked_128(device half *q [[buffer(0)]], device half *k [[buffer(1)]], device half *v [[buffer(2)]], device float *o [[buffer(3)]], constant uint *p [[buffer(4)]], uint g [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { flash_attention<128, false>(q, k, v, o, nullptr, nullptr, nullptr, p, g, simd, lane); }\n")
     }
-    h3gpu.Device.open(ops, matmul)?
+    let d = h3gpu.Device.open(ops, matmul)?
+    d.fused_qkv = d.fast && matmul.contains("void mpp_int8_qkv_inside(")
+    move d
 }
 
 pub fn configure(mut d: h3gpu.Device, o: h3cli.Options) needs { h3gpu.Gpu } fails { h3graph.Problem, h3cli.Error } {

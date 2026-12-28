@@ -15,6 +15,13 @@ pub fn inputs(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q_norm: h3g
     let half = !(precision is .Float)
     let int8 = precision is .Int8
     let original = h3attn.inputs(mut g, qkv, heads, q_norm, k_norm, epsilon, angles, half, per_head, int8)?
+    Inputs.wrap(move original)?
+}
+
+pub fn Inputs.wrap(move original: h3attn.Inputs) -> Inputs fails { h3graph.Problem } {
+    let (heads, dim, half) = original.layout()
+    if dim != 128 { fail h3graph.Problem { message: "Veda requires heads of 128" } }
+    let int8 = original.quantised().is_some()
     let (q, k, v) = original.tensors()
     let (q8, k8, scales) = original.quantised() ?? (v, v, v)
     Inputs { original: move original, q, k, v, q8, k8, scales, heads, half, int8 }

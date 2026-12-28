@@ -30,15 +30,21 @@ pub fn attention(mut g: h3graph.Graph, q: h3graph.Buffer, k: h3graph.Buffer, v: 
 pub fn fused(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q_norm: h3graph.Buffer, k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>, half: bool, per_head: bool, int8: bool, windows: u64) -> h3graph.Buffer fails { h3graph.Problem } {
     if windows == 0 || qkv.rows % windows != 0 { fail h3graph.Problem { message: "invalid dense attention windows" } }
     let x = inputs(mut g, qkv, heads, q_norm, k_norm, epsilon, angles, half, per_head, int8)?
+    attend_inputs(mut g, x, windows)?
+}
+
+/// Dense attention over prepared inputs, within equal contiguous windows.
+pub fn attend_inputs(mut g: h3graph.Graph, x: Inputs, windows: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    if windows == 0 || x.q.rows % windows != 0 { fail h3graph.Problem { message: "invalid dense attention windows" } }
     if x.quant is .Some(i) {
         let out = g.empty(x.q.rows, x.q.cols)?
-        let rows = qkv.rows / windows
+        let rows = x.q.rows / windows
         g.run("mpp_attention_int8_128", [x.q, x.k, x.v, out, i.q, i.k, i.scales],
-            [rows.to_u32(), heads.to_u32(), heads.to_u32(), 128, 0, rows.to_u32(), qkv.rows.to_u32()],
-            ((rows + 63) / 64) * heads * windows, true)?
+            [rows.to_u32(), x.heads.to_u32(), x.heads.to_u32(), 128, 0, rows.to_u32(), x.q.rows.to_u32()],
+            ((rows + 63) / 64) * x.heads * windows, true)?
         return out
     }
-    dispatch(mut g, x.q, x.k, x.v, heads, heads, x.dim, false, half, windows)?
+    dispatch(mut g, x.q, x.k, x.v, x.heads, x.heads, x.dim, false, x.half, windows)?
 }
 
 priv fn flag(value: bool) -> u32 { if value { 1 } else { 0 } }
@@ -76,6 +82,19 @@ pub struct Inputs {
     priv q: h3graph.Buffer, priv k: h3graph.Buffer, priv v: h3graph.Buffer
     priv heads: u64, priv dim: u64, priv half: bool, priv quant: Option<Quant>
 }
+
+/// Wraps already normalised and rotated [rows, heads * dim] FP16 matrices.
+pub fn Inputs.from_half(q: h3graph.Buffer, k: h3graph.Buffer, v: h3graph.Buffer, heads: u64, dim: u64) -> Inputs fails { h3graph.Problem } {
+    if heads == 0 || (dim != 64 && dim != 96 && dim != 128) || q.cols % heads != 0 || q.cols / heads != dim ||
+        k.rows != q.rows || v.rows != q.rows || k.cols != q.cols || v.cols != q.cols ||
+        q.bytes != q.len() * 2 || k.bytes != k.len() * 2 || v.bytes != v.len() * 2 {
+        fail h3graph.Problem { message: "invalid prepared attention inputs" }
+    }
+    Inputs { q, k, v, heads, dim, half: true, quant: .None }
+}
+
+/// Heads, head width and whether the matrices are FP16.
+pub fn Inputs.layout(x: Inputs) -> (u64, u64, bool) { (x.heads, x.dim, x.half) }
 
 pub fn Inputs.tensors(x: Inputs) -> (h3graph.Buffer, h3graph.Buffer, h3graph.Buffer) { (x.q, x.k, x.v) }
 

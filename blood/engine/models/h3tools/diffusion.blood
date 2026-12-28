@@ -139,7 +139,7 @@ fn diffusion(root: str, mut r: Request)
     }
     let prep = base.clone()
     let x = prep.floats(tags.len(),model.text_cols,move context.data)?
-    let y = h3.refine(mut prep,model,x,h3.Attention { half: o.attention_precision != "fp32", int8: o.attention_precision == "int8-fp16" })?
+    let y = h3.refine(mut prep,model,x,h3.Attention { half: o.attention_precision != "fp32", int8: o.attention_precision == "int8-fp16", fused_qkv: d.fused_qkv })?
     let projection = h3.run_one(d,weights.files,prep,Map.new(),y)?
     if !sample { line("comparing final velocities only, the graph does not expose intermediate DiT blocks")? }
     for i in begin..end {
@@ -147,7 +147,7 @@ fn diffusion(root: str, mut r: Request)
         let cfg = h3.setting(o,grid,i,layout.len(),base.has("blocks.0.attn.to_gate_compress.weight"))?
         let g = base.clone()
         let embedding = g.floats(tags.len(),model.width,projection.clone())?
-        let result = h3.step(mut g,model,layout,cfg,embedding)?
+        let result = h3.step(mut g,model,layout,h3.Step { fused_qkv: d.fused_qkv, ..cfg },embedding)?
         let rows = h3.video_rows(video.data,video.shape[3],24)?
         if result.vsa is .Some(plan) { rows = plan.reorder_video(rows,96) }
         inputs.insert("video.0",move rows)

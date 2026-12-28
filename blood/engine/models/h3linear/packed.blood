@@ -44,6 +44,53 @@ struct Finish {
 
 fn tiles(n: u64, side: u64) -> u64 { (n + side - 1) / side }
 
+// The product kernels' optional operands. Absent ones bind the row scales, which are never read.
+priv struct Slots {
+    flags: u32, scales: h3graph.Buffer, bias: h3graph.Buffer, mid: h3graph.Buffer, up: h3graph.Buffer, rank: u32
+}
+
+priv fn slots(p: Packed, f: Finish) -> Slots {
+    let s = Slots { flags: 0, scales: p.scales, bias: p.scales, mid: p.scales, up: p.scales, rank: 0 }
+    if f.scales is .Some(b) {
+        s.scales = b
+        s.flags += 1
+    }
+    if f.bias is .Some(b) {
+        s.bias = b
+        s.flags += 2
+    }
+    if f.addend is .Some(_) { s.flags += 4 }
+    if f.mid is .Some(a) {
+        s.mid = a
+        s.flags += 8
+        s.rank = a.cols.to_u32()
+    }
+    if f.up is .Some(b) { s.up = b }
+    if f.gated { s.flags += 16 }
+    s
+}
+
+fn qkv_product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
+    -> (h3graph.Buffer, h3graph.Buffer, h3graph.Buffer) fails { h3graph.Problem } {
+    let Slots { flags, scales, bias, mid, up, rank } = slots(p, f)
+    let m = p.values.rows
+    let width = heads * 128
+    let pairs: u64 = 0
+    let rotation = q_norm
+    if angles is .Some(a) {
+        pairs = a.cols
+        rotation = a
+    }
+    let q = g.bind(m, width, m * width * 2, .Empty)?
+    let k = g.bind(m, width, m * width * 2, .Empty)?
+    let v = g.bind(m, width, m * width * 2, .Empty)?
+    g.run("mpp_int8_qkv_inside", [p.values, w, p.scales, scales, bias, mid, up, q_norm, k_norm, rotation, q, k, v],
+        [m.to_u32(), heads.to_u32(), p.values.cols.to_u32(), flags, rank, 4, pairs.to_u32(), epsilon.to_bits()],
+        tiles(m, 128) * 3 * heads, true)?
+    (q, k, v)
+}
+
 fn product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish) -> h3graph.Buffer fails { h3graph.Problem } {
     let x = p.values
     let m = x.rows
@@ -53,28 +100,7 @@ fn product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish) -> h3g
     if x.cols != w.cols || x.len() > 2147483647 || w.len() > 2147483647 || m * width > 2147483647 {
         fail h3graph.Problem { message: "packed product exceeds signed matrix extents" }
     }
-    let flags: u32 = 0
-    let scales = p.scales
-    let bias = p.scales
-    let mid = p.scales
-    let up = p.scales
-    let rank: u32 = 0
-    if f.scales is .Some(s) {
-        scales = s
-        flags += 1
-    }
-    if f.bias is .Some(b) {
-        bias = b
-        flags += 2
-    }
-    if f.addend is .Some(_) { flags += 4 }
-    if f.mid is .Some(a) {
-        mid = a
-        flags += 8
-        rank = a.cols.to_u32()
-    }
-    if f.up is .Some(b) { up = b }
-    if f.gated { flags += 16 }
+    let Slots { flags, scales, bias, mid, up, rank } = slots(p, f)
     if p.precision == .MpsFp16 {
         let out = slabs(mut g, x, w, 3, true)?
         let extra = if f.addend is .Some(a) { a } else { out }

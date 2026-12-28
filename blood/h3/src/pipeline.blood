@@ -191,7 +191,7 @@ fn Denoiser.read_prompt(mut dit: Denoiser, d: h3gpu.Device, files: h3gpu.Files, 
     let tokens = prompt.len() / dit.model.text_cols
     let g = dit.base.clone()
     let raw = g.floats(tokens, dit.model.text_cols, prompt.clone())?
-    let refined = refine(mut g, dit.model, raw, Attention { half: o.attention_precision != "fp32", int8: o.attention_precision == "int8-fp16" })?
+    let refined = refine(mut g, dit.model, raw, Attention { half: o.attention_precision != "fp32", int8: o.attention_precision == "int8-fp16", fused_qkv: d.fused_qkv })?
     dit.text = run_one(d, files, g, Map.new(), refined)?
     dit.tokens = tokens
 }
@@ -209,7 +209,7 @@ fn Denoiser.predict(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, 
     needs { h3gpu.Collective, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
     let g = dit.base.clone()
     let projection = g.floats(dit.tokens, dit.model.width, dit.text.clone())?
-    let result = step(mut g, dit.model, layout, cfg, projection)?
+    let result = step(mut g, dit.model, layout, Step { fused_qkv: d.fused_qkv, ..cfg }, projection)?
     let inputs = Map.new<str,Vec<f32>>()
     for j in 0..paths.len() {
         let data = video_rows(paths[j].samples.video, shape.width / 16, 24)?

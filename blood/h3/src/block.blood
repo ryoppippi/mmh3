@@ -100,6 +100,7 @@ pub struct Attention {
     sparse: Option<h3attn.SparsePass> = .None
     windows: u64 = 1
     rank: Option<h3wire.ShardSpan> = .None
+    fused_qkv: bool = false
 }
 
 fn rotated_slice(mut g: h3graph.Graph, x: h3graph.Buffer, w: h3graph.Buffer, count: u64, col: u64,
@@ -108,6 +109,20 @@ fn rotated_slice(mut g: h3graph.Graph, x: h3graph.Buffer, w: h3graph.Buffer, cou
     let part = g.slice(x,0,x.rows,col,width)?.reshape(x.rows*count,h3shard.HEAD_DIM)?
     let n = g.norm(part,w,0.00001,false)?.reshape(x.rows,width)?
     g.rope(n,count,rotation)?
+}
+
+fn attention_inputs(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Option<h3graph.Buffer>, mode: Attention)
+    -> h3attn.Inputs fails { h3graph.Problem } {
+    let q = g.vector("${p}.attn.q_norm.weight")?
+    let k = g.vector("${p}.attn.k_norm.weight")?
+    let name = "${p}.attn.qkv_proj"
+    if mode.fused_qkv && mode.half && !mode.int8 {
+        if x.qkv(mut g, name, heads, q, k, 0.00001, angles)? is .Some((query, key, value)) {
+            return h3attn.Inputs.from_half(query, key, value, heads, 128)?
+        }
+    }
+    let qkv = x.project(mut g, name)?
+    h3attn.inputs(mut g, qkv, heads, q, k, 0.00001, angles, mode.half, false, mode.int8)?
 }
 
 fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Option<h3graph.Buffer>, mode: Attention, layer: u64) -> h3graph.Buffer fails { h3graph.Problem } {
@@ -128,20 +143,16 @@ fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Opt
         let whole = g.scatter(result,span.tokens[0].to_u64(),local.rows,first*h3shard.HEAD_DIM,heads*h3shard.HEAD_DIM)?
         return h3linear.linear(mut g,whole,"${p}.attn.out_proj")?
     }
-    let qkv = x.project(mut g, "${p}.attn.qkv_proj")?
-    let q = g.vector("${p}.attn.q_norm.weight")?
-    let k = g.vector("${p}.attn.k_norm.weight")?
+    let prepared = attention_inputs(mut g, x, p, heads, angles, mode)?
     let attended = if mode.veda is .Some(pass) {
-        let precision: h3veda.Precision = if mode.int8 { .Int8 } else if mode.half { .Half } else { .Float }
-        let inputs = h3veda.inputs(mut g, qkv, heads, q, k, 0.00001, angles, precision, false)?
+        let inputs = h3veda.Inputs.wrap(move prepared)?
         h3veda.attend(mut g, pass, inputs, layer)?
     } else if mode.sparse is .Some(pass) {
-        let inputs = h3attn.inputs(mut g, qkv, heads, q, k, 0.00001, angles, mode.half, false, mode.int8)?
         let gate = "${p}.attn.to_gate_compress"
         let scores: Option<h3graph.Buffer> = if mode.vsa && g.has("${gate}.weight") { .Some(x.project(mut g, gate)?) } else { .None }
-        h3attn.sparse(mut g, pass, inputs, scores)?
+        h3attn.sparse(mut g, pass, prepared, scores)?
     } else {
-        h3attn.fused(mut g, qkv, heads, q, k, 0.00001, angles, mode.half, false, mode.int8, mode.windows)?
+        h3attn.attend_inputs(mut g, prepared, mode.windows)?
     }
     h3linear.linear(mut g, attended, "${p}.attn.out_proj")?
 }
@@ -174,6 +185,14 @@ fn Rows.project(x: Rows, mut g: h3graph.Graph, name: str) -> h3graph.Buffer fail
     match x {
         .Plain(data) => h3linear.linear(mut g, data, name)?
         .Packed(data) => h3linear.prepacked(mut g, data, name, false)?
+    }
+}
+
+fn Rows.qkv(x: Rows, mut g: h3graph.Graph, name: str, heads: u64, q_norm: h3graph.Buffer, k_norm: h3graph.Buffer,
+    epsilon: f32, angles: Option<h3graph.Buffer>) -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
+    match x {
+        .Plain(data) => h3linear.project_qkv(mut g, data, name, heads, q_norm, k_norm, epsilon, angles)?
+        .Packed(data) => h3linear.prepacked_qkv(mut g, data, name, heads, q_norm, k_norm, epsilon, angles)?
     }
 }
 

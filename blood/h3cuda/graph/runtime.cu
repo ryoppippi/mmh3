@@ -61,6 +61,8 @@ bool fits(const Buffer *b, uint64_t rows, uint64_t cols, uint64_t size) {
 extern "C" {
 uint32_t mmh3_gpu_backend() { return 2; }
 
+void mmh3_gpu_set_nocache(int) {}
+
 Context *mmh3_gpu_create(const char *, const char *) {
     int gpu = 0, pools = 0;
     if (status(cudaGetDevice(&gpu), "cudaGetDevice") ||
@@ -130,6 +132,8 @@ void *mmh3_gpu_storage(Buffer *b, size_t bytes) {
     b->staging = std::malloc(bytes);
     return b->staging;
 }
+
+void mmh3_gpu_mark_weight(Buffer *) {}
 
 void mmh3_gpu_free(Context *, Buffer *b) { delete b; }
 

@@ -4,6 +4,8 @@ pub shareable extern service Disk {
     fn open(@ptr path: [u8], flags: i32) -> i32 = "open"
     fn pread(fd: i32, address: u64, bytes: u64, at: i64) -> i64 = "pread"
     fn close(fd: i32) -> i32 = "close"
+    // fcntl is variadic, so the native runtime makes the call.
+    fn set_nocache(fd: i32) = "mmh3_gpu_set_nocache"
 }
 
 pub linear struct Files { priv fds: Vec<i32> }
@@ -13,6 +15,7 @@ pub fn Files.new() -> Files { Files { fds: [] } }
 pub fn Files.add(mut files: Files, path: str) -> u64 needs { Disk } fails { h3graph.Problem } {
     let fd = Disk.open(terminated(path)?, 0)
     if fd < 0 { fail h3graph.Problem { message: "cannot open $path" } }
+    Disk.set_nocache(fd)
     let id = files.fds.len()
     files.fds.push(fd)
     id
@@ -86,6 +89,7 @@ priv fn load(d: Device, files: Files, id: u64, offset: u64, size: u64, key: str)
     let buf = Gpu.alloc(d.ctx, size, .None)
     if buf == 0 { fail h3graph.Problem { message: "cannot allocate $size bytes for $key" } }
     errdefer Gpu.release(d.ctx, buf)
+    Gpu.mark_weight(buf)
     let base = Gpu.storage(buf, size)
     if base == 0 { fail h3graph.Problem { message: "no shared storage for $key" } }
     if !Reader.read(files.fds[id], base, offset, size) {

@@ -22,6 +22,9 @@ The caller sets `half` only when the device supports matrix units.
   nk per window. Queries across batches must cover each output row once.
   Keys can repeat. Indexed windows require a 16-byte aligned row stride
   and do not support INT8.
+- `attend_inputs(mut g, x, windows)?` runs the dense attention of `fused`
+  over prepared inputs. `Inputs.from_half(q, k, v, heads, dim)?` prepares
+  them from FP16 matrices that are already normalised and rotated.
 
 ## Sparse DiT blocks
 

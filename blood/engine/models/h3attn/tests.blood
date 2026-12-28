@@ -145,3 +145,21 @@ test "invalid shapes fail before dispatch" {
     } catch { h3graph.Problem { .. } => true }
     assert causal && overlap && bad_windows && g.ops.len() == 2
 }
+
+test "prepared half inputs attend without another preparation" {
+    let g = h3graph.Graph.new()
+    let q = g.bind(130, 256, 130 * 256 * 2, .Empty)?
+    let k = g.bind(130, 256, 130 * 256 * 2, .Empty)?
+    let v = g.bind(130, 256, 130 * 256 * 2, .Empty)?
+    let x = Inputs.from_half(q, k, v, 2, 128)?
+    assert x.quantised().is_none()
+    let out = attend_inputs(mut g, x, 2)?
+    let a = kernel(g, "mpp_attention_unmasked_128", [65, 2, 2, 128, 0, 65], 8, true)
+    assert a[0] == q && a[1] == k && a[2] == v && a[3] == out
+    let floats = g.empty(130, 256)?
+    let wrong = try {
+        let _ = Inputs.from_half(floats, k, v, 2, 128)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    assert wrong
+}

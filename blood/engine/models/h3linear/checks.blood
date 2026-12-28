@@ -195,3 +195,62 @@ test "vision patches use plain half products even for BF16 convolution weights" 
     assert dispatch(g,"float_to_half",[n.to_u32()],n,false)
     assert dispatch(g,"mpp_fp16_weights",[2,96,1536,2,0,4],2,true)
 }
+
+priv fn qkv_layer(mut g: h3graph.Graph) {
+    conv(mut g, "qkv", 768, 256)
+    tensor(mut g, "qkv.bias", "F32", 768, 1)
+}
+
+test "fused QKV replaces the projection and attention preparation" {
+    let g = h3graph.Graph.new()
+    qkv_layer(mut g)
+    let x = g.input("tokens", 129, 256)?
+    let norm = g.empty(1, 128)?
+    let angles = g.empty(129, 24)?
+    let p = pack(mut g, x, .Int8)?
+    let .Some((q, k, v)) = prepacked_qkv(mut g, p, "qkv", 2, norm, norm, 1e-5, .Some(angles))? else { assert false; return }
+    assert dispatch(g, "mpp_int8_qkv_inside", [129, 2, 256, 3, 0, 4, 24, 925353388], 12, true)
+    assert q.rows == 129 && q.cols == 256 && q.bytes == 129 * 256 * 2
+    let .Kernel { args, .. } = g.ops[g.ops.len() - 1] else { assert false; return }
+    assert args.len() == 13 && args[7] == norm && args[8] == norm && args[9] == angles
+    assert args[10] == q && args[11] == k && args[12] == v
+    assert args[5] == args[2] && args[6] == args[2]
+}
+
+test "fused QKV packs plain rows and keeps the LoRA product" {
+    let g = h3graph.Graph.new()
+    qkv_layer(mut g)
+    tensor(mut g, "lora.qkv.down", "BF16", 8, 256)
+    tensor(mut g, "lora.qkv.up", "BF16", 768, 8)
+    let x = g.input("tokens", 129, 256)?
+    let norm = g.empty(1, 128)?
+    let result = project_qkv(mut g, x, "qkv", 2, norm, norm, 1e-5, .None)?
+    assert result.is_some()
+    assert dispatch(g, "rotate_pack_linear_input", [256, 1, 0], 129, true)
+    assert dispatch(g, "mpp_int8", [129, 8, 256, 1, 0, 4], 2, true)
+    assert dispatch(g, "mpp_int8_qkv_inside", [129, 2, 256, 11, 8, 4, 0, 925353388], 12, true)
+    let .Kernel { args, .. } = g.ops[g.ops.len() - 1] else { assert false; return }
+    assert args[9] == norm && args[5] != args[2] && args[6] != args[2]
+}
+
+test "ineligible QKV appends nothing" {
+    let g = h3graph.Graph.new()
+    qkv_layer(mut g)
+    tensor(mut g, "float.weight", "BF16", 768, 256)
+    let few = g.input("few", 63, 256)?
+    let x = g.input("tokens", 64, 256)?
+    let norm = g.empty(1, 128)?
+    let narrow = g.empty(1, 64)?
+    let angles = g.empty(63, 24)?
+    let before = g.ops.len()
+    assert project_qkv(mut g, few, "qkv", 2, norm, norm, 1e-5, .None)?.is_none()
+    assert project_qkv(mut g, x, "float", 2, norm, norm, 1e-5, .None)?.is_none()
+    assert project_qkv(mut g, x, "qkv", 4, norm, norm, 1e-5, .None)?.is_none()
+    assert project_qkv(mut g, x, "qkv", 2, narrow, norm, 1e-5, .None)?.is_none()
+    assert project_qkv(mut g, x, "qkv", 2, norm, norm, 1e-5, .Some(angles))?.is_none()
+    assert g.ops.len() == before
+    let p = pack(mut g, x, .Fp16)?
+    let packed = g.ops.len()
+    assert prepacked_qkv(mut g, p, "qkv", 2, norm, norm, 1e-5, .None)?.is_none()
+    assert g.ops.len() == packed
+}
