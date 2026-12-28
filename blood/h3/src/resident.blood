@@ -242,11 +242,13 @@ fn ResidentDevice.inputs(mut r: ResidentDevice, o: h3cli.Options, root: str, med
     fails { std.sys.IoError, std.Malformed, h3graph.Problem, h3cli.Error } {
     let budget = r.card.budget
     if r.confine() {
-        let first = try { Option.Some(encode_inputs(r.card,o,root,media,mut kept)?) } catch {
+        let first = try {
+            defer { r.card.budget = budget }
+            Option.Some(encode_inputs(r.card,o,root,media,mut kept)?)
+        } catch {
             h3graph.Problem { .. } => .None
             _ => ?
         }
-        r.card.budget = budget
         if move first is .Some(conditions) { return conditions }
         r.evict()
         r.media.unload()
@@ -302,7 +304,7 @@ fn ResidentDevice.generate(mut r: ResidentDevice, root: str, mut o: h3cli.Option
     let conditions = r.inputs(o,root,media,mut kept)?
     report_memory(r.card)
     let prompt = kept.entries[0]
-    if shared_sample(r.card,o,shape,prompt.context,conditions)? is .Some(samples) {
+    if shared_sample(r.card,mut r.media.weights,o,shape,prompt.context,conditions)? is .Some(samples) {
         r.write(o,shape,samples,h3cli.output_path(o,o.seed))?
         return
     }

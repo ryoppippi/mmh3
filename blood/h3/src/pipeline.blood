@@ -140,7 +140,7 @@ fn Trajectory.start(seed: u64, shape: h3layout.GenerationShape) -> Trajectory {
     Trajectory { seed, rng, samples: Samples { video: move video, audio: move audio, features: [] } }
 }
 
-fn Trajectory.advance(mut tr: Trajectory, d: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationShape,
+fn Trajectory.advance(mut tr: Trajectory, d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, shape: h3layout.GenerationShape,
     cfg: Step, grid: h3sampler.Schedule, i: u64, result: ResultRows, outputs: [Vec<f32>])
     needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     let video = if cfg.dwd {
@@ -148,10 +148,10 @@ fn Trajectory.advance(mut tr: Trajectory, d: h3gpu.Device, o: h3cli.Options, sha
         Vec.new<f32>()
     } else { velocities(result, outputs, 96, shape.width / 16)? }
     let audio = if shape.audio_frames > 0 { audio_velocity(outputs[outputs.len()-1], 32)? } else { [] }
-    tr.apply_velocity(d,o,shape,cfg,grid,i,video,audio)?
+    tr.apply_velocity(d,mut weights,o,shape,cfg,grid,i,video,audio)?
 }
 
-fn Trajectory.apply_velocity(mut tr: Trajectory, d: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationShape,
+fn Trajectory.apply_velocity(mut tr: Trajectory, d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, shape: h3layout.GenerationShape,
     cfg: Step, grid: h3sampler.Schedule, i: u64, video: [f32], audio: [f32])
     needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     let rule: h3sampler.Sampler = if o.sampler == "renoise" { .Renoise } else { .Euler }
@@ -160,7 +160,7 @@ fn Trajectory.apply_velocity(mut tr: Trajectory, d: h3gpu.Device, o: h3cli.Optio
     }
     if !cfg.dwd {
         if i + 1 == o.draft_steps {
-            tr.samples.video = redraw(d,o,shape,cfg,tr.samples.video,video,mut tr.rng)?
+            tr.samples.video = redraw(d,mut weights,o,shape,cfg,tr.samples.video,video,mut tr.rng)?
         } else {
             h3sampler.advance(rule,i,grid.video,mut tr.samples.video,video,mut tr.rng)
         }
@@ -247,7 +247,7 @@ fn Denoiser.forward(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, 
     if outputs.len() % paths.len() != 0 { fail h3graph.Problem { message: "uneven output count" } }
     let stride = outputs.len() / paths.len()
     for j in 0..paths.len() {
-        paths[j].advance(d, o, shape, cfg, dit.grid, i, result, outputs[j*stride..(j+1)*stride])?
+        paths[j].advance(d, mut weights, o, shape, cfg, dit.grid, i, result, outputs[j*stride..(j+1)*stride])?
     }
 }
 

@@ -192,6 +192,11 @@ priv fn check_adjacent_graphs(mut d: h3gpu.Device)
     assert kept.files.add(left)? > decoder
     assert kept.decode(d,decoder,video,Map.new(),pixel)?[0] == 2.0
     assert kept.decoder_stats().1 == 2 && kept.decoder_stats().2 == 8
+    d.budget = 4
+    assert kept.alongside(d,other,g,Map.new(),[out])?[0][0] == 2.0
+    assert kept.held() == 0 && !kept.retained(decoder)
+    d.budget = 16
+    assert kept.decode(d,decoder,video,Map.new(),pixel)?[0] == 2.0
     kept.forget(decoder,decoder+1)
     assert kept.held() == 0 && !kept.retained(decoder)
     assert (try kept.decode(d,decoder,video,Map.new(),pixel)).is_err()
