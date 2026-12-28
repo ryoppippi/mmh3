@@ -25,6 +25,10 @@ blocks on the device and reading the rest as they run` reports that choice. The 
 the DiT excludes the block reads during sampling. A 24 GB Mac generates the clip of `make generate`
 this way within 18 GB.
 
+Metal workers also read blocks during the first step, after applying the session's
+patches. This avoids reading tensors that a patch replaces. Keep the checkpoint
+and its patches available while the worker is running.
+
 A worker or [server](server.md) can keep several models for subsequent runs. It lets go of
 the model used least recently when the device needs more memory. `--vram-budget GB` holds it to
 less than the device would give, and `--idle-unload SECONDS` gives the memory back when nothing

@@ -164,9 +164,7 @@ pub struct DitOutput {
 }
 
 impl MetalDit {
-    /// Loads the whole DiT, or fails as out of memory when it does not fit in the GPU's share,
-    /// which Metal would fill past by paging rather than refuse.
-    pub fn load(file: &SafeTensors, prefix: &str) -> Result<Self> {
+    fn check_room(file: &SafeTensors, prefix: &str) -> Result<()> {
         let bytes = file
             .tensors()
             .iter()
@@ -178,8 +176,22 @@ impl MetalDit {
                 "the DiT's {bytes} bytes do not fit in the GPU's share of memory"
             )));
         }
+        Ok(())
+    }
+
+    /// Loads the whole DiT, or fails as out of memory when it does not fit in the GPU's share,
+    /// which Metal would fill past by paging rather than refuse.
+    pub fn load(file: &SafeTensors, prefix: &str) -> Result<Self> {
+        Self::check_room(file, prefix)?;
         let config = DitConfig::of(file, prefix)?;
         Self::from_weights(Weights::load(file, prefix)?, config, None)
+    }
+
+    /// Checks room for the whole checkpoint so a worker can evict idle models first.
+    /// Reads blocks as in `load_fitting`, once patches have selected their tensors.
+    pub fn load_resident(file: &SafeTensors, prefix: &str) -> Result<Self> {
+        Self::check_room(file, prefix)?;
+        Self::load_fitting(file, prefix)
     }
 
     /// Reads blocks as the first step runs, keeping those that fit beside its working memory.
