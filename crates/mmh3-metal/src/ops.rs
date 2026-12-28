@@ -219,7 +219,7 @@ impl Array {
 
     pub(crate) fn empty(device: &Device, rows: usize, cols: usize) -> Result<Self> {
         Ok(Self {
-            buffer: device.alloc(size(rows, cols)?, None)?,
+            buffer: device.scratch(size(rows, cols)?)?,
             rows,
             cols,
         })
@@ -488,7 +488,7 @@ impl Array {
             let packed = if precision == LinearPrecision::Int8 {
                 input.clone()
             } else {
-                let halves = device.alloc(values * 2, None)?;
+                let halves = device.scratch(values * 2)?;
                 device.run(
                     "int8_to_half",
                     &[input, &halves],
@@ -575,7 +575,7 @@ impl Array {
         if precision == LinearPrecision::MpsFp16 {
             let out = Self::empty(device, rows, outputs)?;
             let slab_rows = (32 * 1024 * 1024 / 2 / cols).max(1);
-            let scratch = device.alloc(slab_rows.min(outputs) * cols * 2, None)?;
+            let scratch = device.scratch(slab_rows.min(outputs) * cols * 2)?;
             for first in (0..outputs).step_by(slab_rows) {
                 let count = slab_rows.min(outputs - first);
                 device.run(
@@ -1018,7 +1018,7 @@ impl Array {
     /// `padded` and multiplied by `scale`.
     fn pad_heads(&self, dim: usize, padded: usize, scale: f32) -> Result<Buffer> {
         let values = self.len() / dim * padded;
-        let copy = self.device().alloc(values * 2, None)?;
+        let copy = self.device().scratch(values * 2)?;
         self.device().run(
             "pad_heads_to_half",
             &[&self.buffer, &copy],
@@ -1063,16 +1063,16 @@ impl Array {
         let device = self.device();
         let bytes = self.rows * inner * if half { 2 } else { 4 };
         let (query, key, value) = (
-            device.alloc(bytes, None)?,
-            device.alloc(bytes, None)?,
-            device.alloc(bytes, None)?,
+            device.scratch(bytes)?,
+            device.scratch(bytes)?,
+            device.scratch(bytes)?,
         );
         let quantized = int8
             .then(|| -> Result<QuantizedQueryKeys> {
                 Ok(QuantizedQueryKeys {
-                    query: device.alloc(self.rows * inner, None)?,
-                    key: device.alloc(self.rows * inner, None)?,
-                    scales: device.alloc(2 * self.rows * heads * 4, None)?,
+                    query: device.scratch(self.rows * inner)?,
+                    key: device.scratch(self.rows * inner)?,
+                    scales: device.scratch(2 * self.rows * heads * 4)?,
                 })
             })
             .transpose()?;
@@ -1117,7 +1117,7 @@ impl Array {
 
     /// The FP16 copy of an input that the attention on the matrix units reads.
     pub(crate) fn to_half(&self) -> Result<Buffer> {
-        let copy = self.device().alloc(self.len() * 2, None)?;
+        let copy = self.device().scratch(self.len() * 2)?;
         self.device().run(
             "float_to_half",
             &[&self.buffer, &copy],
@@ -1204,7 +1204,7 @@ impl Array {
         let normed = keep
             .then(|| Self::empty(device, self.rows, self.cols))
             .transpose()?;
-        let packed = device.alloc(self.len() * if int8 { 1 } else { 2 }, None)?;
+        let packed = device.scratch(self.len() * if int8 { 1 } else { 2 })?;
         let scales = Self::empty(device, self.rows, 1)?;
         let (delta_buffer, gates, gate) = match delta {
             Some((delta, gates, gate)) => (&delta.buffer, gates, gate),
@@ -1269,7 +1269,7 @@ impl Array {
         let int8 = precision == LinearPrecision::Int8;
         let packed = self
             .device()
-            .alloc(self.rows * cols * if int8 { 1 } else { 2 }, None)?;
+            .scratch(self.rows * cols * if int8 { 1 } else { 2 })?;
         let scales = Self::empty(self.device(), self.rows, 1)?;
         self.device().run(
             if rotated {
@@ -1565,9 +1565,9 @@ impl PackedRows {
         let device = self.scales.device();
         let bytes = self.rows * inner * 2;
         let (query, key, value) = (
-            device.alloc(bytes, None)?,
-            device.alloc(bytes, None)?,
-            device.alloc(bytes, None)?,
+            device.scratch(bytes)?,
+            device.scratch(bytes)?,
+            device.scratch(bytes)?,
         );
         let unused = &self.scales.buffer;
         let (mid, up, rank) = match &finish.lora {
@@ -1895,7 +1895,7 @@ impl AttentionInputs {
         let device = output.device();
         let gather = |input, indices: &RowMap| -> Result<Buffer> {
             size(indices.len, width)?;
-            let packed = device.alloc(indices.len * stride, None)?;
+            let packed = device.scratch(indices.len * stride)?;
             let vectors = stride / 16;
             device.run(
                 "gather_indexed_rows",

@@ -36,11 +36,15 @@ private final class Context {
     var startingBatch = true
     var allocatedSinceSync = 0
     var products: [String: MPSMatrixMultiplication] = [:]
-    var reusable: [MTLBuffer] = []
-    var retired: [MTLBuffer] = []
-    /// Committed batches not known to be done, oldest first, each with the buffers let go of while
-    /// it or one before it could still read them, which are free once it completes.
-    var inFlight: [(command: MTLCommandBuffer, retired: [MTLBuffer])] = []
+    private struct Released {
+        let buffer: MTLBuffer
+        let bytes: Int
+        let readyAfter: UInt64
+    }
+
+    private var pool: [Released] = []
+    private var lastSync: UInt64 = 0
+    var inFlight: [MTLCommandBuffer] = []
     let inFlightLimit = 3
     var pooledBytes = 0 {
         didSet { pooled(pooledBytes - oldValue) }
@@ -174,45 +178,32 @@ private final class Context {
             allocatedSinceSync = 0
             submissions += 1
             command.commit()
-            inFlight.append((command, retired))
-            retired.removeAll(keepingCapacity: true)
+            inFlight.append(command)
         }
 
         while inFlight.count > limit {
-            let (command, freed) = inFlight.removeFirst()
-            do {
-                try complete(command)
-            } catch {
-                executionError = error
-                throw error
-            }
-
-            reusable.append(contentsOf: freed)
+            try finishOldest()
         }
     }
 
     func synchronize() throws {
         try flush(leaving: 0)
+        lastSync = submissions
         startingBatch = true
-        // Buffers let go of with nothing pending were read by nothing after the last batch.
-        reusable.append(contentsOf: retired)
-        retired.removeAll(keepingCapacity: true)
     }
 
-    /// Reclaims any already-completed leading in-flight batches without blocking, returning their
-    /// retired buffers to the pool immediately and surfacing any asynchronous GPU failure.
+    private func finishOldest() throws {
+        do {
+            try complete(inFlight.removeFirst())
+        } catch {
+            executionError = error
+            throw error
+        }
+    }
+
     func reapCompleted() throws {
-        while let first = inFlight.first,
-              first.command.status == .completed || first.command.status == .error
-        {
-            let (command, freed) = inFlight.removeFirst()
-            do {
-                try complete(command)
-            } catch {
-                executionError = error
-                throw error
-            }
-            reusable.append(contentsOf: freed)
+        while let first = inFlight.first, first.status == .completed || first.status == .error {
+            try finishOldest()
         }
     }
 
@@ -228,28 +219,87 @@ private final class Context {
     }
 
     func recycle(_ buffer: MTLBuffer) {
-        guard buffer.length <= poolLimit, buffer.label != weightsLabel, executionError == nil else {
+        let bytes = buffer.length
+        guard bytes <= poolLimit, buffer.label != weightsLabel, executionError == nil else {
             return
         }
-        // The oldest free buffers make room in bytes and in number, so a text encoder's many small
-        // outputs cannot crowd out the DiT's. Retired buffers stay, since the GPU may still read
-        // them.
-        while pooledBytes + buffer.length > poolLimit || reusable.count + retired.count >= 256,
-              !reusable.isEmpty
-        {
-            pooledBytes -= reusable.removeFirst().length
+        while pooledBytes + bytes > poolLimit || pool.count >= 256 {
+            // Keep large scratch buffers across neighbouring blocks, but let a new
+            // workload replace them after a sync.
+            guard let index = pool.firstIndex(where: { $0.readyAfter <= lastSync || $0.bytes < syncBudget / 2 }) else {
+                return
+            }
+            pooledBytes -= pool.remove(at: index).bytes
         }
-        guard pooledBytes + buffer.length <= poolLimit, reusable.count + retired.count < 256
-        else {
-            return
+        // Pending work will be the next submission. Even evicted buffers stay alive until
+        // the last command using them completes.
+        let readyAfter = submissions + (pending == nil ? 0 : 1)
+        pool.append(Released(buffer: buffer, bytes: bytes, readyAfter: readyAfter))
+        pooledBytes += bytes
+    }
+
+    private func take(_ bytes: Int, access: Access) -> MTLBuffer? {
+        // Device allocations are hazard tracked on one serial queue. Another GPU command can
+        // follow a queued read immediately. A host write must wait for that submission.
+        let completed = submissions - UInt64(inFlight.count)
+        // Large misses can force a submission. Choose the smallest fit and never
+        // use more than twice the requested space. Host buffers need the exact length.
+        var ceiling = bytes
+        if access == .flexible, bytes >= syncBudget / 2, bytes < poolLimit {
+            ceiling = min(poolLimit, 2 * bytes)
+        }
+        var best: Int?
+        for index in pool.indices.reversed() {
+            let entry = pool[index]
+            if access == .host, entry.readyAfter > completed { continue }
+            if entry.bytes < bytes || entry.bytes > ceiling { continue }
+            best = index
+            if entry.bytes == bytes { break }
+            ceiling = entry.bytes - 1
+        }
+        guard let index = best else {
+            return nil
+        }
+        pooledBytes -= pool[index].bytes
+        reuses += 1
+        return pool.remove(at: index).buffer
+    }
+
+    func allocate(_ bytes: Int, access: Access) throws -> MTLBuffer? {
+        if let executionError { throw executionError }
+        try reapCompleted()
+        guard bytes > 0, bytes <= device.maxBufferLength else {
+            return nil
+        }
+        if let hit = take(bytes, access: access) { return hit }
+
+        if pending != nil || !inFlight.isEmpty, allocatedSinceSync + bytes > syncBudget {
+            try flush(leaving: 1)
+            if let hit = take(bytes, access: access) { return hit }
         }
 
-        pooledBytes += buffer.length
-        if pending == nil, inFlight.isEmpty {
-            reusable.append(buffer)
-        } else {
-            retired.append(buffer)
+        let share = Int(device.recommendedMaxWorkingSetSize)
+        while !pool.isEmpty, device.currentAllocatedSize + bytes > share {
+            pooledBytes -= pool.removeFirst().bytes
         }
+        if device.currentAllocatedSize + bytes > share, pending != nil || !inFlight.isEmpty {
+            try synchronize()
+        }
+        var fresh = device.makeBuffer(length: bytes, options: .storageModeShared)
+        if fresh == nil, pending != nil || !inFlight.isEmpty || !pool.isEmpty {
+            try synchronize()
+            if let hit = take(bytes, access: access) { return hit }
+            pool.removeAll(keepingCapacity: true)
+            pooledBytes = 0
+            fresh = device.makeBuffer(length: bytes, options: .storageModeShared)
+        }
+        guard let fresh else {
+            return nil
+        }
+        allocations += 1
+        allocatedSinceSync += bytes
+        peakBytes = max(peakBytes, UInt64(device.currentAllocatedSize))
+        return fresh
     }
 
     deinit {
@@ -513,106 +563,46 @@ func metalStats(_ pointer: UnsafeMutableRawPointer, _ output: UnsafeMutablePoint
     }
 }
 
+private enum Access {
+    case host
+    case scratch
+    case flexible
+}
+
 @_cdecl("mmh3_metal_alloc")
 func metalAlloc(_ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: UnsafeRawPointer?)
     -> UnsafeMutableRawPointer?
 {
+    allocate(pointer, bytes, data, access: .host, capacity: nil)
+}
+
+@_cdecl("mmh3_metal_scratch")
+func metalScratch(_ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ capacity: UnsafeMutablePointer<Int>?)
+    -> UnsafeMutableRawPointer?
+{
+    allocate(pointer, bytes, nil, access: capacity == nil ? .scratch : .flexible, capacity: capacity)
+}
+
+private func allocate(
+    _ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: UnsafeRawPointer?,
+    access: Access, capacity: UnsafeMutablePointer<Int>?
+) -> UnsafeMutableRawPointer? {
     autoreleasepool {
         locked(pointer) { ctx in
+            let result: MTLBuffer
             do {
-                if let error = ctx.executionError {
-                    throw error
+                guard let allocation = try ctx.allocate(bytes, access: access) else {
+                    _ = fail(
+                        BridgeError.message("Metal buffer allocation failed (\(bytes) bytes)"),
+                        outOfMemory: true
+                    )
+                    return nil
                 }
-                try ctx.reapCompleted()
+                result = allocation
+                capacity?.pointee = allocation.length
             } catch {
                 _ = fail(error)
                 return nil
-            }
-
-            let result: MTLBuffer
-            if let index = ctx.reusable.lastIndex(where: { $0.length == bytes }) {
-                result = ctx.reusable.remove(at: index)
-                ctx.pooledBytes -= bytes
-                ctx.reuses += 1
-            } else {
-                // Only flush on a pool miss when fresh allocations since the last sync exceed the
-                // budget; waiting for older in-flight batches returns retired buffers for reuse.
-                if ctx.pending != nil || !ctx.inFlight.isEmpty,
-                   ctx.allocatedSinceSync + bytes > ctx.syncBudget
-                {
-                    do {
-                        try ctx.flush(leaving: 1)
-                    } catch {
-                        _ = fail(error)
-                        return nil
-                    }
-                }
-                if let index = ctx.reusable.lastIndex(where: { $0.length == bytes }) {
-                    result = ctx.reusable.remove(at: index)
-                    ctx.pooledBytes -= bytes
-                    ctx.reuses += 1
-                } else {
-                    // Pooled buffers count as free, so they go before an allocation takes the
-                    // device past what one process should fill. If in-flight batches still pin
-                    // buffers over the working-set limit, drain them once before allocating.
-                    let share = Int(ctx.device.recommendedMaxWorkingSetSize)
-                    let evictToFit = {
-                        while !ctx.reusable.isEmpty, ctx.device.currentAllocatedSize + bytes > share {
-                            ctx.pooledBytes -= ctx.reusable.removeFirst().length
-                        }
-                    }
-                    evictToFit()
-                    if ctx.device.currentAllocatedSize + bytes > share,
-                       ctx.pending != nil || !ctx.inFlight.isEmpty
-                    {
-                        do {
-                            try ctx.synchronize()
-                        } catch {
-                            _ = fail(error)
-                            return nil
-                        }
-                    }
-                    if let index = ctx.reusable.lastIndex(where: { $0.length == bytes }) {
-                        result = ctx.reusable.remove(at: index)
-                        ctx.pooledBytes -= bytes
-                        ctx.reuses += 1
-                    } else {
-                        evictToFit()
-                        var allocated = ctx.device.makeBuffer(
-                            length: bytes, options: .storageModeShared
-                        )
-                        if allocated == nil, ctx.pending != nil || !ctx.inFlight.isEmpty {
-                            do {
-                                try ctx.synchronize()
-                            } catch {
-                                _ = fail(error)
-                                return nil
-                            }
-                            if let index = ctx.reusable.lastIndex(where: { $0.length == bytes }) {
-                                allocated = ctx.reusable.remove(at: index)
-                                ctx.pooledBytes -= bytes
-                                ctx.reuses += 1
-                            } else {
-                                evictToFit()
-                                allocated = ctx.device.makeBuffer(
-                                    length: bytes, options: .storageModeShared
-                                )
-                            }
-                        }
-                        guard let buffer = allocated else {
-                            _ = fail(
-                                BridgeError.message("Metal buffer allocation failed (\(bytes) bytes)"),
-                                outOfMemory: true
-                            )
-                            return nil
-                        }
-
-                        result = buffer
-                        ctx.allocations += 1
-                        ctx.allocatedSinceSync += bytes
-                        ctx.peakBytes = max(ctx.peakBytes, UInt64(ctx.device.currentAllocatedSize))
-                    }
-                }
             }
 
             if let data {
