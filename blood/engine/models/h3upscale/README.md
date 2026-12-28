@@ -2,7 +2,7 @@
 
 `h3upscale.upscale(mut g, latent, frames, height, width)?` appends the learned 2× network to an h3graph graph. Register the upscaler's unprefixed SafeTensors headers in `g.tensors`. Use an FP32 buffer from the same graph with 24 rows and T×H×W columns, contiguous in W. The result has 24 rows and T×2H×2W columns. Both source spatial axes must be at least two. Discard the graph after a planning error.
 
-The executor must include `layout.metal` and the existing `../h3reference/prepare.metal` after `ops.metal` in its operations library, plus the standard `matmul.metal` library with tensor operations. The reference packer takes all taps here. Use 256 threads per group for convolution and norm partials. Schedule the returned buffer as an output to release intermediates and checkpoint bindings at last use.
+The executor must include `layout.metal` after `ops.metal` in its operations library and the matching `matmul.metal` library with tensor operations. The shared convolution packer takes all taps here. Use 256 threads per group for convolution and norm partials. Schedule the returned buffer as an output to release intermediates and checkpoint bindings at last use.
 
 The graph computes the fixed scale embedding and folds modulation into the second affine using FP32 products. Reduction order can differ from Rust's CPU embedding. Convolutions use packed FP16 weights and activations, with FP32 biases, temporal weights and group statistics. Working memory scales with the enlarged clip, including the residual and current layer buffers. There is no expanded convolution patch matrix or per-frame approximation to clip statistics.
 

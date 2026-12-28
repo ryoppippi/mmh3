@@ -116,15 +116,20 @@ pub fn Graph.weight(mut g: Graph, name: str) -> Buffer fails { Problem } {
     g.bound.insert(name.clone(), b)
     b
 }
-pub fn Graph.array(mut g: Graph, name: str) -> Buffer fails { Problem } {
-    let b = g.weight(name)?
-    let code: u32 = match g.kind(name)? {
-        "F32" => return b
+pub fn Graph.value_code(g: Graph, name: str) -> u32 fails { Problem } {
+    match g.kind(name)? {
+        "F32" => 0
         "F16" => 1
         "BF16" => 2
         "I8" => 3
         _ => fail Problem { message: "cannot convert $name to floats" }
     }
+}
+
+pub fn Graph.array(mut g: Graph, name: str) -> Buffer fails { Problem } {
+    let b = g.weight(name)?
+    let code = g.value_code(name)?
+    if code == 0 { return b }
     let out = g.empty(b.rows, b.cols)?
     g.run("convert_float", [b, out], [b.len().to_u32(), code, 0], b.len(), false)?
     out

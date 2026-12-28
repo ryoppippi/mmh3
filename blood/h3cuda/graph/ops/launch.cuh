@@ -30,7 +30,7 @@ bool valid_shape(const Operation &op, const uint *p) {
     if (k == (const void *)op_video_encoder_norm_statistics ||
         k == (const void *)op_video_encoder_norm_silu)
         return p[2] % VIDEO_GROUPS == 0;
-    if (k == (const void *)op_h3_reference_pack)
+    if (k == (const void *)op_pack_convolution_weight)
         return p[5] <= p[4] && p[2] <= p[3];
     if (k == (const void *)op_rotary)
         return p[3] <= p[2] / 2;

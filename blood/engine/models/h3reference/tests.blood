@@ -88,7 +88,7 @@ test "clip groups use causal strides and only five final input frames" {
                 assert params[6] == expected[downs] && params[10] == 3
                 downs += 1
             }
-            if name == "h3_reference_pack" {
+            if name == "pack_convolution_weight" {
                 assert params[4] == params[5]
                 packs += 1
             }

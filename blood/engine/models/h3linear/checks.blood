@@ -48,7 +48,38 @@ test "LoRA shares packed rows and fuses the up product" {
     assert dispatch(g, "hadamard", [0], 8, true)
     assert dispatch(g, "pack_linear_input", [256, 1, 0], 8, true)
     assert dispatch(g, "mpp_int8", [3, 8, 256, 1, 0, 4], 1, true)
-    assert dispatch(g, "mpp_int8_halves", [3, 64, 256, 27, 8, 4], 1, true)
+    assert dispatch(g, "mpp_int8_halves_short", [3, 64, 256, 27, 8, 4], 1, true)
+}
+
+test "short products use all eight groups across columns before a second row tile fits" {
+    let g = h3graph.Graph.new()
+    conv(mut g, "wide", 288, 256)
+    let x = g.input("short", 63, 256)?
+    let a = linear(mut g, x, "wide")?
+    let b = swiglu(mut g, x, "wide")?
+    assert a.cols == 288 && b.cols == 144
+    assert dispatch(g, "mpp_int8_short", [63, 288, 256, 1, 0, 4], 2, true)
+    assert dispatch(g, "mpp_int8_halves_short", [63, 288, 256, 17, 0, 4], 2, true)
+    let y = g.input("tall", 64, 256)?
+    let c = linear(mut g, y, "wide")?
+    let d = swiglu(mut g, y, "wide")?
+    assert c.cols == 288 && d.cols == 144
+    assert dispatch(g, "mpp_int8_inside", [64, 288, 256, 1, 0, 4], 3, true)
+    assert dispatch(g, "mpp_int8_halves_inside", [64, 288, 256, 17, 0, 4], 3, true)
+}
+
+test "scale and convert directly from checkpoint storage" {
+    let g = h3graph.Graph.new()
+    tensor(mut g, "up", "BF16", 16, 32)
+    g.scales.insert("up", 0.5)
+    let w = half_weight(mut g, "up")?
+    assert w.rows == 16 && w.cols == 32 && w.bytes == 1024
+    assert g.ops.len() == 3
+    assert dispatch(g, "scaled_half_weight", [512, 2, 1056964608], 512, false)
+    tensor(mut g, "unit", "F16", 16, 32)
+    let raw = g.weight("unit")?
+    let unit = half_weight(mut g, "unit")?
+    assert unit == raw && g.ops.len() == 4
 }
 
 test "shared packing and FP16 bands" {
@@ -181,7 +212,7 @@ test "gate before packing a ConvRot down projection" {
     let out = linear_gated(mut g, x, "down")?
     assert out.cols == 5120 && out.rows == 7
     assert dispatch(g, "rotate_pack_linear_input", [25600, 1, 1], 7, true)
-    assert dispatch(g, "mpp_int8", [7, 5120, 25600, 1, 0, 4], 40, true)
+    assert dispatch(g, "mpp_int8_short", [7, 5120, 25600, 1, 0, 4], 20, true)
 }
 
 test "vision patches use plain half products even for BF16 convolution weights" {
@@ -192,7 +223,7 @@ test "vision patches use plain half products even for BF16 convolution weights" 
     let patches = g.input("patches", 2, 1536)?
     let result = linear_fp16(mut g,patches,"proj")?
     assert result.cols == 96
-    assert dispatch(g,"float_to_half",[n.to_u32()],n,false)
+    assert dispatch(g, "scaled_half_weight", [n.to_u32(), 2, 1065353216], n, false)
     assert dispatch(g,"mpp_fp16_weights",[2,96,1536,2,0,4],2,true)
 }
 

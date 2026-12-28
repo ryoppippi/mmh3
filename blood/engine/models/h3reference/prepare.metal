@@ -1,12 +1,3 @@
-kernel void h3_reference_pack(device const uchar *raw [[buffer(0)]],
-                              device half *weight [[buffer(1)]],
-                              constant uint *p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-    if (i >= p[0]) return;
-    const uint input = i % p[3], tap = i / p[3] % p[5], output = i / p[3] / p[5];
-    const uint src = (output * p[2] + input) * p[4] + (p[4] - p[5]) + tap;
-    weight[i] = input < p[2] ? half(load_value(raw, src, p[1])) : half(0);
-}
-
 kernel void h3_reference_blend(device const half *moments [[buffer(0)]],
                                device const uint *mapping [[buffer(1)]],
                                device float *mean [[buffer(2)]], device float *log_scale [[buffer(3)]],

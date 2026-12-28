@@ -15,6 +15,8 @@ The functions below append operations to a single h3graph.Graph. Each projection
 | `prepacked_qkv(mut g, p, name, heads, q_norm, k_norm, epsilon, angles)` | Normalised, rotated FP16 Q, K and V from Int8 rows in one dispatch, or `.None` |
 | `project_qkv(mut g, x, name, heads, q_norm, k_norm, epsilon, angles)` | `prepacked_qkv` for unpacked rows |
 
+For fewer than 64 rows, whole-depth INT8 products with at least 32 outputs split all eight SIMD groups across 256 columns. Both ordinary and split SwiGLU projections use this layout. Casts to FP16 apply any adapter scale in FP32 before rounding once. Use the Metal library from the same revision as the graph.
+
 The QKV calls need the `mpp_int8_qkv_inside` kernel, which the caller checks for. They take at least 64 rows, a plain rank-two I8 weight of 3 × heads × 128 outputs and 128-wide norms. A `.None` result appends nothing.
 
 I8 weights require ConvRot in blocks of 256 features and one `.weight_scale` value per output. The caller validates checkpoint metadata and selects a supported Precision. The default is Int8 on MPP. Fp16 uses MPP with half activations, MpsFp16 uses MPS with half operands, and Fp32 uses separate rotation, conversion and MPS products. Fp32 has no packed representation. Oversized automatic products use the FP32 path when signed indexing or accumulation would overflow. Plain F16 and BF16 weights use FP32 conversion in 32 MiB slabs by default.

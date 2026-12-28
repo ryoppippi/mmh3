@@ -38,7 +38,7 @@ DIMENSIONS = {
     "video_encoder_tile_input": (1, 4, 5, 6, 7), "video_encoder_norm_partials": (0, 1, 2),
     "video_encoder_norm_statistics": (1, 2, 3), "video_encoder_norm_silu": (1, 2),
     "latent_upscaler_temporal": (1, 2), "latent_upscaler_resize": (1, 2, 3, 4, 5),
-    "h3_audio_normalise": (1,), "h3_reference_pack": (3, 5), "h3_reference_blend": (1, 2),
+    "h3_audio_normalise": (1,), "pack_convolution_weight": (3, 5), "h3_reference_blend": (1, 2),
     "hadamard": (),
 }
 

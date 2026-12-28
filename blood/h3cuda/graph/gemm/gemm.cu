@@ -158,8 +158,9 @@ cudaError_t launch_gemm(const char *name, void *const *b, size_t n, const uint32
                         cublasHandle_t blas) {
     if (!name) return cudaErrorInvalidValue;
     auto is = [name](const char *s) { return std::strcmp(name, s) == 0; };
-    bool halves = is("mpp_int8_halves") || is("mpp_int8_halves_inside");
-    bool integer = halves || is("mpp_int8") || is("mpp_int8_inside");
+    bool halves = is("mpp_int8_halves") || is("mpp_int8_halves_inside") || is("mpp_int8_halves_short");
+    bool short_rows = is("mpp_int8_short") || is("mpp_int8_halves_short");
+    bool integer = short_rows || halves || is("mpp_int8") || is("mpp_int8_inside");
     bool lora = is("mpp_lora");
     bool mixed = is("mpp_fp16");
     if (!integer && !lora && !mixed && !is("mpp_fp16_weights")) return cudaErrorNotSupported;
@@ -169,7 +170,7 @@ cudaError_t launch_gemm(const char *name, void *const *b, size_t n, const uint32
     uint64_t m = p[0], cols = p[1], k = p[2];
     unsigned flags = lora ? 0 : p[3], rank = lora ? 0 : p[4];
     bool gated = flags & Gate;
-    unsigned tm = lora ? 64 : 128, tn = integer ? 128 : 64;
+    unsigned tm = lora ? 64 : 128, tn = short_rows ? 256 : integer ? 128 : 64;
     if (!m || !cols || !k || m * k > INT_MAX || cols * k > INT_MAX ||
         m * (gated ? cols / 2 : cols) > INT_MAX ||
         count != ((m + tm - 1) / tm) * ((cols + tn - 1) / tn))

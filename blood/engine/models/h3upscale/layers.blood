@@ -47,7 +47,7 @@ fn conv(mut g: h3graph.Graph, name: str, x: h3graph.Buffer, clip: Clip, inputs: 
     let raw = g.weight(key)?
     let weight = halves(mut g, outputs, x.cols * k * k * k)?
     let taps = (k * k * k).to_u32()
-    g.run("h3_reference_pack", [raw, weight], [weight.len().to_u32(), kind, inputs.to_u32(), x.cols.to_u32(), taps, taps], weight.len(), false)?
+    g.run("pack_convolution_weight", [raw, weight], [weight.len().to_u32(), kind, inputs.to_u32(), x.cols.to_u32(), taps, taps], weight.len(), false)?
     let bias = array(mut g, "$name.bias", [outputs])?
     let y = halves(mut g, x.rows, outputs)?
     let skip = residual ?? y

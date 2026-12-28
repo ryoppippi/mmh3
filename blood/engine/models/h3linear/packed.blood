@@ -112,12 +112,15 @@ fn product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish) -> h3g
     let band: u32 = 4
     let tile: u64 = 64
     if p.precision == .Int8 {
-        tile = 128
-        let inside = m >= 64 && n >= 32 && k % 256 == 0
-        if f.gated {
-            kernel = if inside { "mpp_int8_halves_inside" } else { "mpp_int8_halves" }
+        let whole = n >= 32 && k % 256 == 0
+        let short = whole && m < 64
+        tile = if short { 256 } else { 128 }
+        if short {
+            kernel = if f.gated { "mpp_int8_halves_short" } else { "mpp_int8_short" }
+        } else if f.gated {
+            kernel = if whole { "mpp_int8_halves_inside" } else { "mpp_int8_halves" }
         } else {
-            kernel = if inside { "mpp_int8_inside" } else { "mpp_int8" }
+            kernel = if whole { "mpp_int8_inside" } else { "mpp_int8" }
         }
     } else if m > 4096 {
         band = if n >= 2 * k { 16 } else { 2 }

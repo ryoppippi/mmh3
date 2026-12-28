@@ -40,7 +40,7 @@ fn conv(mut g: h3graph.Graph, name: str, inputs: u64, size: u64, clip: bool) -> 
     let padded = (inputs + 15) / 16 * 16
     let taps = if clip { size } else { 1 }
     let weight = half_buffer(mut g, s[0], taps * size * size * padded)?
-    g.run("h3_reference_pack", [raw, weight], [weight.len().to_u32(), kind, inputs.to_u32(), padded.to_u32(),
+    g.run("pack_convolution_weight", [raw, weight], [weight.len().to_u32(), kind, inputs.to_u32(), padded.to_u32(),
         (size * size * size).to_u32(), (taps * size * size).to_u32()], weight.len(), false)?
     Conv { weight, bias: vector(mut g, "$name.bias", s[0])?, inputs: padded, taps, size }
 }
