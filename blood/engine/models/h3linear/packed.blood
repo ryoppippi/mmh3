@@ -129,3 +129,11 @@ fn product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish) -> h3g
         [m.to_u32(), n.to_u32(), k.to_u32(), flags, rank, band], tiles(m, 128) * tiles(n, tile), true)?
     out
 }
+
+/// Projects plain rows with a signed byte matrix and no output scaling or bias.
+pub fn unscaled(mut g: h3graph.Graph, x: h3graph.Buffer, w: h3graph.Buffer, precision: Precision)
+    -> h3graph.Buffer fails { h3graph.Problem } {
+    if w.len() != w.bytes { fail h3graph.Problem { message: "expected INT8 weights" } }
+    let packed = pack_rows(mut g,x,precision,.Plain)?
+    product(mut g,packed,w,Finish {})?
+}

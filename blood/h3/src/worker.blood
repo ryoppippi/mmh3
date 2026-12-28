@@ -42,15 +42,13 @@ fn worker_video(d: h3gpu.Device, offers: [Offer], r: h3wire.DecodeVideo, data: [
     h3net.Output { value, payload }
 }
 
-priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], process: u64, token: str, address: std.sys.SocketAddr): h3net.Model
+priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], steps: bool, speed: Option<h3wire.Speed>, process: u64, token: str, address: std.sys.SocketAddr): h3net.Model
     needs { std.sys.Net, std.sys.Dns, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader, h3numeric.HostMath } {
     let state: std.sync.Shared<std.sync.Mutex<StepState>> = std.sync.Shared.new_mutex<StepState>(StepState {})
     defer release_sessions(move state)
     fn select(device: u32, consistent: bool) -> h3wire.Welcome fails { h3net.Remote } {
         if device != 0 { fail invalid_work("no such device slot") }
-        let capabilities = if std.sys.Fs.exists(std.path.join(models,"diffusion_models")) ?? false {
-            h3wire.CAPABILITY_DIT_SHARD
-        } else { 0u32 }
+        let capabilities = if steps { h3wire.CAPABILITY_DIT_SHARD } else { 0u32 }
         let checkpoints = Vec.new<h3wire.Checkpoint>()
         for model in offers {
             capabilities = capabilities | model.unit
@@ -63,7 +61,7 @@ priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], process: 
             backend: if cuda { h3wire.BACKEND_CUDA } else { h3wire.BACKEND_METAL },
             device: if cuda { "Blood CUDA" } else { "Blood Metal" },
             memory_bytes: memory[0],capabilities,transports: h3wire.TRANSPORT_TCP,
-            speed: .None,checkpoints,rdma: [],protocol: h3wire.PROTOCOL,devices: 1,card: 0,process
+            speed,checkpoints,rdma: [],protocol: h3wire.PROTOCOL,devices: 1,card: 0,process
         }
     }
     fn prepare(checkpoint: h3wire.Checkpoint) {}

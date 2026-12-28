@@ -70,11 +70,16 @@ fn worker_cli(root: str, args: [str])
     let card = device(root)?
     defer h3gpu.Device.close(move card)
     card.limit(budget)?
+    let steps = std.sys.Fs.exists(std.path.join(models,"diffusion_models")) ?? false
+    let speed = if steps { worker_speed(card) } else { Option<h3wire.Speed>.None }
+    if speed is .Some(s) {
+        std.sys.Stdio.eprintln("worker throughput ${s.gemm_tops} TOPS at the block product, ${s.attention_tops} TOPS at attention and ${s.bandwidth_gbytes} GB/s copying")
+    }
     let listener = h3net.listen(address)?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Stdio.eprintln("worker listening on ${address.ip().text()}:${std.sys.Net.local_port(listener)?}")
     let offers = catalogue(models)?
-    provide { Inference(card,models,offers,process,token,address) } {
+    provide { Inference(card,models,offers,steps,speed,process,token,address) } {
         h3net.serve_many(listener,token,h3net.BODY_LIMIT)?
     }
 }

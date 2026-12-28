@@ -31,6 +31,18 @@ On Metal, the text encoder reuses transient weight buffers after the GPU has fin
 them. Evicting a retained weight returns its storage to Metal. The cache limit accounts for
 the live graph, other allocations reported by the device and any explicit memory budget.
 
+## Worker placement
+
+A worker with a diffusion checkpoint directory reports product and attention throughput in
+its protocol v5 handshake. On Metal, both hosts can read the matching entry from the Rust
+speed cache under `$XDG_CACHE_HOME/mmh3` or `~/.cache/mmh3`. Without a suitable entry,
+Blood measures the card at startup and keeps the result in memory for that process.
+
+The coordinator splits tokens by product throughput and heads by attention throughput.
+When only some workers supply measurements, those workers share the diffusion steps.
+If none supplies a measurement the split is even. Text encoding and decoding remain
+separately assignable. Background load during calibration can change the split.
+
 ## Tests
 
 ```sh
