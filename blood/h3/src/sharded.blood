@@ -18,7 +18,7 @@ linear struct ActiveStep {
 linear struct StepState {
     session: Option<ActiveStep> = .None
     model: Option<ResidentModel> = .None
-    prompt: Option<WorkerPrompt> = .None
+    prompt: PromptCache<WorkerPrompt> = PromptCache<WorkerPrompt> {}
 }
 
 fn dispose_session(move session: Option<ActiveStep>) needs { std.sys.Net } {
@@ -30,7 +30,7 @@ fn dispose_session(move session: Option<ActiveStep>) needs { std.sys.Net } {
 
 fn StepState.unload(mut state: StepState) needs { h3gpu.Gpu, h3gpu.Disk } {
     if state.session.is_some() { return }
-    state.prompt = .None
+    state.prompt.entries.clear()
     close_model(state.model.take())
 }
 

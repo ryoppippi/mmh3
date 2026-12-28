@@ -8,27 +8,25 @@ struct WorkerPrompt {
     output: h3net.Output<h3wire.TextStates>
 }
 
-priv fn verify_encoder(offer: Offer, mut saved: Option<WorkerPrompt>) needs { std.sys.Fs } fails { h3net.Remote } {
+priv fn verify_encoder(offer: Offer, mut saved: PromptCache<WorkerPrompt>) needs { std.sys.Fs } fails { h3net.Remote } {
     errdefer {
-        if saved is .Some(p) {
-            if p.source.path == offer.path { saved = .None }
-        }
+        saved.entries.retain({ p => p.source.path != offer.path })
     }
     offer.verify()?
 }
 
-fn worker_text(mut saved: Option<WorkerPrompt>, offers: [Offer], request: h3wire.EncodeText,
+fn worker_text(mut saved: PromptCache<WorkerPrompt>, offers: [Offer], request: h3wire.EncodeText,
     encode: (str, [u32]) -> Option<Vec<f32>> from { encode })
     -> h3net.Output<h3wire.TextStates> needs { std.sys.Fs } fails { h3net.Remote } {
     let offer = select_offer(offers,request.checkpoint,h3wire.CAPABILITY_ENCODE_TEXT)?
     verify_encoder(offer,mut saved)?
     let n = request.ids.len()
     if n == 0 || n > 32768 { fail invalid_work("invalid prompt length") }
-    if saved is .Some(p) {
-        if p.source.checkpoint.role == offer.checkpoint.role && p.source.checkpoint.digest == offer.checkpoint.digest &&
-            p.source.path == offer.path && same_version(p.source.version,offer.version) && p.ids == request.ids {
-            return p.output.clone()
-        }
+    if saved.hit({ p =>
+        p.source.checkpoint.role == offer.checkpoint.role && p.source.checkpoint.digest == offer.checkpoint.digest &&
+        p.source.path == offer.path && same_version(p.source.version,offer.version) && p.ids == request.ids
+    }) {
+        return saved.entries[0].output.clone()
     }
     let encoded = encode(offer.path,request.ids)
     verify_encoder(offer,mut saved)?
@@ -40,9 +38,9 @@ fn worker_text(mut saved: Option<WorkerPrompt>, offers: [Offer], request: h3wire
     let value = h3wire.TextStates { tokens: n, hidden: CONTEXT_WIDTH }
     let output = h3net.Output { value, payload: wire_floats(states) }
     if n <= 4096 {
-        saved = .Some(WorkerPrompt { source: move offer, ids: request.ids.clone(), output: output.clone() })
+        saved.keep(WorkerPrompt { source: move offer, ids: request.ids.clone(), output: output.clone() }, { p => p.ids.len() })
     } else {
-        saved = .None
+        saved.entries.clear()
     }
     move output
 }
@@ -66,7 +64,7 @@ priv fn worker_encode(mut model: Option<ResidentModel>, d: h3gpu.Device, path: s
 
 priv fn StepState.encode(mut state: StepState, card: h3gpu.Device, offers: [Offer], request: h3wire.EncodeText)
     -> h3net.Output<h3wire.TextStates> needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3net.Remote } {
-    let saved = state.prompt.take()
+    let saved = std.mem.replace(mut state.prompt,PromptCache<WorkerPrompt> {})
     defer { state.prompt = move saved }
     worker_text(mut saved,offers,request,{ path, ids => try worker_encode(mut state.model,card,path,ids) })?
 }

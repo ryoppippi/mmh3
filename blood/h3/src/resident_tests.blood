@@ -108,3 +108,21 @@ test "a stage beside the DiT gets what the budget or the device leaves" {
     assert remaining_memory(100,20,30) == 0
     assert remaining_memory(0,0,30) == 0
 }
+
+test "the resident encoder and the cache see the same prompt file contents" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("prompt")?
+        let raw = h3cli.Options { command: "image", out: "", prompt_file: path.clone() }
+        raw.raw.insert("prompt-file",path.clone())
+        let o = raw.clone()
+        assert (try resolve_prompt(mut o)).is_err()
+        put(path,"before")?
+        resolve_prompt(mut o)?
+        put(path,"after")?
+        assert h3cli.read_prompt(o)? == "before"
+        resolve_prompt(mut raw)?
+        assert h3cli.read_prompt(raw)? == "after"
+    }
+}

@@ -46,8 +46,9 @@ is asking.
 When several Metal processes share one Mac, each sees its own working-set allowance.
 Together the text encoders and DiTs can force macOS to compress or swap memory.
 Start a Rust worker or server with `MMH3_STREAM_TEXT_ENCODER=1` to release each
-encoder layer after use. The last encoded prompt remains cached. Changing only the
-seed reuses it, while changing the prompt reads the layers again. Leave this unset
+encoder layer after use. A [cached prompt](server.md) skips those reads even if
+the seed changes. Set `MMH3_PROMPT_CACHE_ENTRIES=2` to alternate two prompts.
+Leave `MMH3_STREAM_TEXT_ENCODER` unset
 when the models fit together and prompts change frequently. One-off `image` and
 `generate` commands already stream the encoder.
 

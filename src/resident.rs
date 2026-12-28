@@ -178,6 +178,13 @@ impl ContextKey {
 
 type Prompt = (Tensor, Vec<Modality>);
 
+fn prompt_limit(value: &str) -> usize {
+    match value.as_bytes() {
+        [digit @ b'1'..=b'8'] => usize::from(digit - b'0'),
+        _ => 1,
+    }
+}
+
 #[cfg(feature = "metal")]
 fn single_use_encoder(
     file: &SafeTensors,
@@ -355,7 +362,8 @@ pub struct Models {
     dwd_decoder: Slot<DwdKey, mmh3_metal::vae::dwd::MetalDwdDecoder>,
     latent_upscaler: Slot<u64, LatentUpscaler>,
     dit: Slot<DitKey, Dit>,
-    context: Option<(ContextKey, Tensor, Vec<Modality>)>,
+    contexts: Vec<(ContextKey, Prompt)>,
+    prompt_limit: usize,
     pictures: Option<Pictures>,
     /// Counts the uses, so that the least recent one is the smallest.
     tick: u64,
@@ -379,7 +387,8 @@ impl Models {
             dwd_decoder: Slot::new(),
             latent_upscaler: Slot::new(),
             dit: Slot::new(),
-            context: None,
+            contexts: Vec::new(),
+            prompt_limit: 1,
             pictures: None,
             tick: 0,
             touched: None,
@@ -450,20 +459,28 @@ impl Models {
         Ok(encoder)
     }
 
-    /// The encoded prompt kept under `key`, when the last one was.
-    pub fn context(&mut self, key: &ContextKey) -> Option<(Tensor, Vec<Modality>)> {
-        let (kept, context, modalities) = self.context.as_ref()?;
-        if kept != key {
-            return None;
-        }
-        let states = (context.clone(), modalities.clone());
+    pub fn context(&mut self, key: &ContextKey) -> Option<Prompt> {
+        let i = self.contexts.iter().position(|(kept, _)| kept == key)?;
+        self.contexts[i..].rotate_left(1);
         self.touch();
-        Some(states)
+        self.contexts.last().map(|(_, prompt)| prompt.clone())
     }
 
-    /// Keeps an encoded prompt in place of the last one.
     pub fn keep_context(&mut self, key: ContextKey, context: Tensor, modalities: Vec<Modality>) {
-        self.context = Some((key, context, modalities));
+        // A long prompt may still be the sole entry, as on a device without history.
+        self.contexts.retain(|(kept, _)| kept != &key);
+        self.contexts.push((key, (context, modalities)));
+        while self.contexts.len() > 1
+            && (self.contexts.len() > self.prompt_limit
+                || self
+                    .contexts
+                    .iter()
+                    .map(|(_, (states, _))| states.shape[0])
+                    .sum::<usize>()
+                    > 4096)
+        {
+            self.contexts.remove(0);
+        }
         self.touch();
     }
 
@@ -701,7 +718,7 @@ impl Models {
         while self.release_oldest().is_some() {
             released += 1;
         }
-        self.context = None;
+        self.contexts.clear();
         self.pictures = None;
         self.touched = None;
         released
@@ -1089,11 +1106,13 @@ static MODELS: [OnceLock<Mutex<Models>>; DEVICES] = [const { OnceLock::new() }; 
 
 fn shared(device: usize) -> &'static Mutex<Models> {
     MODELS[device].get_or_init(|| {
-        let models = Models::new(device);
-        #[cfg(feature = "metal")]
         let models = Models {
+            prompt_limit: prompt_limit(
+                &std::env::var("MMH3_PROMPT_CACHE_ENTRIES").unwrap_or_default(),
+            ),
+            #[cfg(feature = "metal")]
             stream_text: std::env::var_os("MMH3_STREAM_TEXT_ENCODER").is_some_and(|v| v == "1"),
-            ..models
+            ..Models::new(device)
         };
         Mutex::new(models)
     })
@@ -1357,6 +1376,74 @@ mod tests {
 
     use super::{DEVICES, Table, cards, device_count, kept, shared};
     use std::collections::HashMap;
+
+    #[test]
+    fn extra_prompts_require_an_explicit_limit() {
+        for value in ["", "0", "9", "01", " 2", "+4", "34", "-1", "true"] {
+            assert_eq!(super::prompt_limit(value), 1);
+        }
+        for limit in 1..=8 {
+            assert_eq!(super::prompt_limit(&limit.to_string()), limit);
+        }
+    }
+
+    #[test]
+    fn a_hit_keeps_the_prompt_and_its_modalities_ahead_of_the_next_eviction() {
+        use super::{ContextKey, Modality, Models, Tensor};
+
+        let mut models = Models::new(0);
+        let first = ContextKey::text(1, vec![3]);
+        let second = ContextKey::text(1, vec![2]);
+        let third = ContextKey::text(2, vec![3]);
+        let context = Tensor::new(vec![1, 1], vec![0.25]);
+        models.keep_context(first.clone(), context.clone(), Vec::new());
+        models.keep_context(second.clone(), context.clone(), Vec::new());
+        assert!(models.context(&first).is_none());
+
+        models.prompt_limit = 2;
+        let picture = vec![Modality::Video];
+        models.keep_context(first.clone(), context.clone(), picture.clone());
+        assert!(models.context(&second).is_some());
+        assert_eq!(models.context(&first), Some((context.clone(), picture)));
+        models.keep_context(third.clone(), context.clone(), Vec::new());
+        assert!(models.context(&second).is_none());
+        models.keep_context(first.clone(), context.clone(), vec![Modality::Text]);
+        assert!(models.context(&third).is_some());
+        assert_eq!(
+            models.context(&first),
+            Some((context, vec![Modality::Text]))
+        );
+        models.release_if_idle(std::time::Duration::ZERO);
+        assert!(models.context(&first).is_none());
+        assert!(models.context(&third).is_none());
+    }
+
+    #[test]
+    fn the_token_budget_counts_all_recent_prompts() {
+        use super::{ContextKey, Models, Tensor};
+
+        let mut models = Models {
+            prompt_limit: 8,
+            ..Models::new(0)
+        };
+        let key = |n| ContextKey::text(1, vec![1; n]);
+        for n in [1, 2, 4093, 3] {
+            models.keep_context(key(n), Tensor::new(vec![n, 1], vec![0.25; n]), Vec::new());
+            if n == 4093 {
+                assert_eq!(models.contexts.len(), 3);
+            }
+        }
+        assert!(models.context(&key(1)).is_none());
+        assert!(models.context(&key(2)).is_none());
+        assert!(models.context(&key(4093)).is_some());
+        assert!(models.context(&key(3)).is_some());
+        let long = Tensor::new(vec![4097, 1], vec![0.25; 4097]);
+        models.keep_context(key(4097), long.clone(), Vec::new());
+        assert_eq!(models.contexts.len(), 1);
+        assert_eq!(models.context(&key(4097)), Some((long, Vec::new())));
+        models.keep_context(key(1), Tensor::new(vec![1, 1], vec![0.25]), Vec::new());
+        assert!(models.context(&key(4097)).is_none());
+    }
 
     #[test]
     fn a_picture_hit_needs_the_same_input_order_shape_pixels_and_presentation() {

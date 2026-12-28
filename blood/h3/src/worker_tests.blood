@@ -14,7 +14,7 @@ test "a worker only reuses a verified text encoding for the same ordered tokens"
         put(path, "one")?
         let offer = text_offer(path)?
         let req = h3wire.EncodeText { checkpoint: offer.checkpoint.clone(), ids: [3, 2, 7] }
-        let saved: Option<WorkerPrompt> = .None
+        let saved = PromptCache<WorkerPrompt> {}
         let first = worker_text(mut saved, [offer.clone()], req, { _, ids => .Some(Vec.filled<f32>(ids.len()*CONTEXT_WIDTH, 1.0)) })?
         assert first.value.tokens == 3 && first.value.hidden == 5120
         assert first.payload == wire_floats(Vec.filled<f32>(3*CONTEXT_WIDTH, 1.0))
@@ -44,10 +44,10 @@ test "a worker only reuses a verified text encoding for the same ordered tokens"
         let alternative = req.clone()
         alternative.checkpoint = other.checkpoint.clone()
         assert (try worker_text(mut saved, [other], alternative, { _, _ => .None })).is_err()
-        assert saved.is_some()
+        assert !saved.entries.is_empty()
         put(path, "two")?
         assert (try worker_text(mut saved, [offer], req, { _, _ => .None })).is_err()
-        assert saved.is_none()
+        assert saved.entries.is_empty()
         let newer = text_offer(path)?
         assert (try worker_text(mut saved, [newer.clone()], req, { _, _ => .None })).is_err()
         let _ = worker_text(mut saved, [newer.clone()], req, { _, ids => .Some(Vec.filled<f32>(ids.len()*CONTEXT_WIDTH, 3.0)) })?
@@ -57,7 +57,7 @@ test "a worker only reuses a verified text encoding for the same ordered tokens"
             put(name, "changed") ?? return .None
             .Some(Vec.filled<f32>(ids.len()*CONTEXT_WIDTH, 4.0))
         })
-        assert miss.is_err() && saved.is_none()
+        assert miss.is_err() && saved.entries.is_empty()
     }
 }
 
@@ -69,7 +69,7 @@ test "a worker caches one bounded successful result and serves longer requests o
         put(path, "test")?
         let offers = [text_offer(path)?]
         let request = h3wire.EncodeText { checkpoint: offers[0].checkpoint.clone(), ids: [1] }
-        let saved: Option<WorkerPrompt> = .None
+        let saved = PromptCache<WorkerPrompt> {}
         let _ = worker_text(mut saved, offers, request, { _, _ => .Some(Vec.filled<f32>(CONTEXT_WIDTH, 1.0)) })?
         let other = request.clone()
         other.ids = [1, 1]
@@ -77,9 +77,33 @@ test "a worker caches one bounded successful result and serves longer requests o
         assert (try worker_text(mut saved, offers, request, { _, _ => .None })).is_ok()
         let _ = worker_text(mut saved, offers, other, { _, _ => .Some(Vec.filled<f32>(2*CONTEXT_WIDTH, 2.0)) })?
         assert (try worker_text(mut saved, offers, request, { _, _ => .None })).is_err()
-        assert saved.is_some()
+        assert !saved.entries.is_empty()
         other.ids = Vec.filled<u32>(4097, 1)
         let result = worker_text(mut saved, offers, other, { _, ids => .Some(Vec.filled<f32>(ids.len()*CONTEXT_WIDTH, 1.0)) })?
-        assert result.value.tokens == 4097 && saved.is_none()
+        assert result.value.tokens == 4097 && saved.entries.is_empty()
+    }
+}
+
+test "an intervening worker request promotes recent hits and a stale offer invalidates its entries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("encoder")?
+        put(path,"first")?
+        let offer = text_offer(path)?
+        let req = h3wire.EncodeText { checkpoint: offer.checkpoint.clone(), ids: [1] }
+        let other = h3wire.EncodeText { checkpoint: offer.checkpoint.clone(), ids: [2] }
+        let third = h3wire.EncodeText { checkpoint: offer.checkpoint.clone(), ids: [3] }
+        let saved = PromptCache<WorkerPrompt> { limit: 2 }
+        let offers = [offer]
+        let first = worker_text(mut saved,offers,req,{ _,_ => .Some(Vec.filled<f32>(CONTEXT_WIDTH,1.0)) })?
+        let _ = worker_text(mut saved,offers,other,{ _,_ => .Some(Vec.filled<f32>(CONTEXT_WIDTH,2.0)) })?
+        assert worker_text(mut saved,offers,req,{ _,_ => .None })?.payload == first.payload
+        let _ = worker_text(mut saved,offers,third,{ _,_ => .Some(Vec.filled<f32>(CONTEXT_WIDTH,3.0)) })?
+        assert (try worker_text(mut saved,offers,other,{ _,_ => .None })).is_err()
+        assert worker_text(mut saved,offers,req,{ _,_ => .None })?.payload == first.payload
+        put(path,"replaced")?
+        assert (try worker_text(mut saved,offers,req,{ _,_ => .None })).is_err()
+        assert saved.entries.is_empty()
     }
 }

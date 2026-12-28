@@ -99,15 +99,22 @@ An image runs on this machine's card even when the server has workers. It keeps 
 encoder, DiT and image VAE in the local model table. The server takes the DiT and image VAE
 from the models directory or from `--image-dit FILE` and `--image-vae FILE`.
 
-A device keeps one encoded prompt. Changing the seed, size or number of steps can reuse the
+A device keeps one encoded prompt by default. Changing the seed, size or step count can reuse the
 states of the same text. The key includes the encoder, token IDs and encoder attention
 precision. Images and plain-text videos can share an entry when these match. For image
 edits, keyframes and picture references, the prompt also depends on the picture type,
 dimensions and pixels in input order. Video prompts with sound or clips skip this cache.
 
+To alternate prompts, start the server with `MMH3_PROMPT_CACHE_ENTRIES=2`. It accepts a
+single digit from 1 to 8. Other settings keep the default. Each hit moves an entry to
+the front. The device drops the least recently used entries to fit the count and a
+shared budget of 4096 tokens (80 MiB of FP32 states). A longer prompt can still occupy
+the cache alone. Prompt entries are shared across requests on that device, so only
+increase the limit where keeping earlier inputs in memory is appropriate.
+
 The device also keeps the last set of picture distributions by VAE and fitted pixels.
 Changing the prompt can reuse these distributions. Each seed still samples its own noise
-and runs every generation step. Each cache holds one entry and `--idle-unload` clears both.
+and runs every generation step. `--idle-unload` clears both caches.
 
 On a DGX Spark, two 1024×1024 images against a server just started took 16.2 s and then 9.5 s.
 Two 4096×4096 images with the [faster settings](image.md#faster) took 34.0 s and then 26.1 s:
