@@ -129,6 +129,8 @@ impl MetalVideoFrames {
 
     /// Borrowed MTLBuffer object for native adapters. The caller must keep these frames alive,
     /// must not release or mutate the object, and must finish GPU reads before dropping them.
+    /// Read only the FP32 elements described by [Self::shape]. Extra capacity can contain data
+    /// from a previous use of the buffer.
     pub fn as_metal_buffer(&self) -> Result<*mut std::ffi::c_void> {
         self.pixels.device().synchronize()?;
         Ok(self.pixels.buffer.0.pointer.as_ptr())

@@ -223,13 +223,23 @@ private final class Context {
         guard bytes <= poolLimit, buffer.label != weightsLabel, executionError == nil else {
             return
         }
-        while pooledBytes + bytes > poolLimit || pool.count >= 256 {
-            // Keep large scratch buffers across neighbouring blocks, but let a new
-            // workload replace them after a sync.
-            guard let index = pool.firstIndex(where: { $0.readyAfter <= lastSync || $0.bytes < syncBudget / 2 }) else {
+        if bytes > poolLimit - pooledBytes || pool.count >= 256 {
+            // Keep large scratch buffers across neighbouring blocks. Do not evict anything
+            // when the protected entries would keep the incoming buffer out anyway.
+            var victims: [Int] = []
+            var available = poolLimit - pooledBytes
+            for index in pool.indices {
+                let entry = pool[index]
+                if entry.readyAfter > lastSync, entry.bytes >= syncBudget / 2 { continue }
+                victims.append(index)
+                available += entry.bytes
+                if available >= bytes { break }
+            }
+            guard !victims.isEmpty, available >= bytes else {
                 return
             }
-            pooledBytes -= pool.remove(at: index).bytes
+            for index in victims.reversed() { pool.remove(at: index) }
+            pooledBytes = poolLimit - available
         }
         // Pending work will be the next submission. Even evicted buffers stay alive until
         // the last command using them completes.
@@ -238,10 +248,22 @@ private final class Context {
         pooledBytes += bytes
     }
 
+    private var completed: UInt64 {
+        submissions - UInt64(inFlight.count)
+    }
+
+    private func makeRoom(for bytes: Int, within share: Int) {
+        // Queued reads may still pin other entries. A sync can make them useful again.
+        while device.currentAllocatedSize + bytes > share,
+              let index = pool.firstIndex(where: { $0.readyAfter <= completed })
+        {
+            pooledBytes -= pool.remove(at: index).bytes
+        }
+    }
+
     private func take(_ bytes: Int, access: Access) -> MTLBuffer? {
         // Device allocations are hazard tracked on one serial queue. Another GPU command can
         // follow a queued read immediately. A host write must wait for that submission.
-        let completed = submissions - UInt64(inFlight.count)
         // Large misses can force a submission. Choose the smallest fit and never
         // use more than twice the requested space. Host buffers need the exact length.
         var ceiling = bytes
@@ -279,11 +301,11 @@ private final class Context {
         }
 
         let share = Int(device.recommendedMaxWorkingSetSize)
-        while !pool.isEmpty, device.currentAllocatedSize + bytes > share {
-            pooledBytes -= pool.removeFirst().bytes
-        }
+        makeRoom(for: bytes, within: share)
         if device.currentAllocatedSize + bytes > share, pending != nil || !inFlight.isEmpty {
             try synchronize()
+            if let hit = take(bytes, access: access) { return hit }
+            makeRoom(for: bytes, within: share)
         }
         var fresh = device.makeBuffer(length: bytes, options: .storageModeShared)
         if fresh == nil, pending != nil || !inFlight.isEmpty || !pool.isEmpty {
