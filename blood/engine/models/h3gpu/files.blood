@@ -25,9 +25,20 @@ fn Files.close_range(mut files: Files, first: u64, end: u64) needs { Disk } {
 }
 
 pub fn Files.add(mut files: Files, path: str) -> u64 needs { Disk } fails { h3graph.Problem } {
-    if files.next == std.u64.MAX { fail h3graph.Problem { message: "too many checkpoint files" } }
     let fd = Disk.open(terminated(path)?, 0)
     if fd < 0 { fail h3graph.Problem { message: "cannot open $path" } }
+    files.register(fd)?
+}
+
+pub fn Files.adopt(mut files: Files, move opened: std.os.Fd) -> u64 needs { Disk } fails { h3graph.Problem } {
+    files.register(std.os.into_raw(move opened))?
+}
+
+priv fn Files.register(mut files: Files, fd: i32) -> u64 needs { Disk } fails { h3graph.Problem } {
+    if files.next == std.u64.MAX {
+        let _ = Disk.close(fd)
+        fail h3graph.Problem { message: "too many checkpoint files" }
+    }
     Disk.set_nocache(fd)
     let id = files.next
     files.next += 1

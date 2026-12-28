@@ -112,9 +112,11 @@ A full model can occupy about 20 GiB per slot. Use `--vram-budget GIB` to limit 
 working set. The worker reserves room for live buffers before each graph. It keeps
 weights needed on every diffusion step ahead of weights used only to project the prompt.
 The server and workers use spare capacity for video, image, DWD and audio decoder
-weights. They check the file version before reuse and after decoding. Replacing a
-decoder leaves the diffusion weights intact. A worker still requires a restart
-to advertise a different checkpoint. If an allocation fails, the running graph
+weights. They read each decoder header and its weights from the same open file
+and check the version before reuse and after decoding. The draft upscaler shares
+the same memory budget. Replacing a decoder leaves the diffusion weights intact.
+A worker still requires a restart to advertise a different checkpoint.
+If an allocation fails, the running graph
 can release weights from inactive caches. Each worker reports diffusion bytes
 read, bytes retained and weights reused after a successful session.
 

@@ -62,17 +62,27 @@ priv fn StepState.encode(mut state: StepState, card: h3gpu.Device, offers: [Offe
     worker_text(mut saved,offers,request,{ path, ids => try worker_encode(mut state.media.weights,card,path,ids) })?
 }
 
+priv fn verify_decoder(mut media: MediaCache, offer: Offer, role: h3server.Model)
+    needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk } fails { h3net.Remote } {
+    errdefer media.forget(role)
+    offer.verify()?
+    for source in media.sources {
+        if source.role == role && source.file.path == offer.path && !same_version(source.file.version,offer.version) {
+            fail invalid_work("checkpoint changed, reconnect")
+        }
+    }
+}
+
 priv fn worker_audio(mut media: MediaCache, d: h3gpu.Device, offer: Offer, frames: u64, audio: Vec<f32>) -> Vec<f32>
     needs { h3numeric.HostMath, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { h3net.Remote } {
-    errdefer media.forget(.AudioVae)
-    offer.verify()?
-    let samples = media.decode_audio(d,offer.path,frames,audio) ?? fail invalid_work("audio decode failed")
-    offer.verify()?
-    move samples
+    verify_decoder(mut media,offer,.AudioVae)?
+    let samples: Option<Vec<f32>> = try media.decode_audio(d,offer.path,frames,audio)
+    verify_decoder(mut media,offer,.AudioVae)?
+    move samples ?? fail invalid_work("audio decode failed")
 }
 
 fn worker_video(mut media: MediaCache, d: h3gpu.Device, offers: [Offer], r: h3wire.DecodeVideo, data: [u8], whole: bool) -> h3net.Output<h3wire.Frames>
-    needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3net.Remote } {
+    needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3net.Remote } {
     let offer = select_offer(offers,r.checkpoint,h3wire.CAPABILITY_DECODE_VIDEO)?
     let frames = r.shape[1].to_u64()
     let h = r.shape[2].to_u64()
@@ -85,13 +95,13 @@ fn worker_video(mut media: MediaCache, d: h3gpu.Device, offers: [Offer], r: h3wi
     if h > h3net.BODY_LIMIT/256/w/reply { fail invalid_work("video reply too large") }
     let size = if r.tile_size == 0 { 256u64 } else { r.tile_size.to_u64() }
     let overlap = if r.tile_overlap == 0 { 32u64 } else { r.tile_overlap.to_u64() }
-    errdefer media.forget(.VideoVae)
-    offer.verify()?
+    let latent = from_wire(data)?
+    verify_decoder(mut media,offer,.VideoVae)?
     let g = h3graph.Graph.new()
     let pixels = try {
         let i = media.source(offer.path,.VideoVae)?
         index(mut g,media.sources[i].header,media.sources[i].id,"")?
-        let x = g.floats(24,frames*h*w,from_wire(data)?)?
+        let x = g.floats(24,frames*h*w,move latent)?
         let precision = vae_precision(d, d.fast, d.fast)
         let output = if whole {
             h3vae.decode_using(mut g,x,frames,h,w,size,overlap,precision)?
@@ -100,12 +110,14 @@ fn worker_video(mut media: MediaCache, d: h3gpu.Device, offers: [Offer], r: h3wi
         }
         media.run(d,i,g,Map.new(),output)?
     } catch {
-        h3graph.Problem { .. } => fail invalid_work("video decode failed"),
+        h3graph.Problem { .. } => {
+            verify_decoder(mut media,offer,.VideoVae)?
+            fail invalid_work("video decode failed")
+        }
         std.sys.IoError { .. } => fail invalid_work("video checkpoint unavailable"),
         std.Malformed { .. } => fail invalid_work("invalid video checkpoint"),
-        _ => ?,
     }
-    offer.verify()?
+    verify_decoder(mut media,offer,.VideoVae)?
     let value = h3wire.Frames { frames: count.to_u32(),height: (h*16).to_u32(),width: (w*16).to_u32() }
     let payload = if whole {
         h3media.yuv420(pixels,w*16,h*16,count) ?? fail invalid_work("video conversion failed")

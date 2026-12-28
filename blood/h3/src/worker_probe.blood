@@ -94,7 +94,7 @@ priv fn decoder_fixture(value: f32) -> Vec<u8> {
 }
 
 priv fn decoder_lifetime(d: h3gpu.Device, path: str)
-    needs { std.sys.Fs, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     let media = MediaCache.new(d,true)
     defer MediaCache.close(move media)
     let previous = 0u64
@@ -125,14 +125,31 @@ priv fn decoder_lifetime(d: h3gpu.Device, path: str)
     assert media.weights.retained(previous)
     let g = h3graph.Graph.new()
     let out = g.bind(1,1,4,.Checkpoint { file: previous,offset: media.sources[0].header.data_offset,key: "bias" })?
+    let checkpoint = h3wire.Checkpoint { role: "video", digest: 1 }
+    let offer = Offer { path: path.clone(), checkpoint: checkpoint.clone(), version: media.sources[0].file.version, unit: h3wire.CAPABILITY_DECODE_VIDEO }
+    let request = h3wire.DecodeVideo { checkpoint, chunk: 0, tile_size: 0, tile_overlap: 0, shape: [24,1,1,1], hand_over: false }
+    assert (try worker_video(mut media,d,[offer.clone()],request,[0,0,192,127],false)).is_err()
+    assert (try worker_video(mut media,d,[offer],request,Vec.filled<u8>(96,0),false)).is_err()
+    assert media.weights.retained(previous) && media.sources.len() == 1
     std.sys.Fs.write(path,decoder_fixture(4.0))?
+    let replaced = std.sys.Fs.open(path,.Read)?
+    defer std.sys.Fs.close_quiet(move replaced)
+    let mismatch = try {
+        media.sources[0].file.verify_descriptor(replaced)?
+        false
+    } catch {
+        h3graph.Problem { .. } => true
+        _ => ?
+    }
+    assert mismatch
     assert (try media.run(d,0,g,Map.new(),out)).is_err()
+    assert media.sources.is_empty() && !media.weights.retained(previous)
     media.unload()
     assert media.sources.is_empty() && media.loaded().is_empty() && media.weights.held() == 0
 }
 
 pub fn probe_worker_lifetime(d: h3gpu.Device, path: str)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
+    needs { h3numeric.HostMath, std.sys.Fs, std.sys.Stdio, std.sys.Net, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
     fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3net.Remote } {
     decoder_lifetime(d,path)?
     for ending in [Ending.Complete, .Unused, .Failed, .Replaced, .Overwritten, .Different, .Stale] {
