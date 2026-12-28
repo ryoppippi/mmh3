@@ -49,8 +49,15 @@ has been encoded. Checkpoint reads, host inputs, exchange destinations and expor
 outputs retain exact lengths. With a device budget, temporaries also use exact lengths.
 On a miss, the Metal runtime reclaims idle storage against the device budget even
 when a resident model has left a smaller allowance for the current graph.
-Without one, a large temporary can reuse up to twice its logical size if the working
-set has space for the extra capacity after all retained and incoming weights.
+If the weights do not all fit, the graph also estimates the storage needed to
+reuse exact buffer lengths and overlap one checkpoint read. This reduces the
+number of weights it retains and can increase disk traffic. The live graph
+still determines whether the operation fits. The budget is a target for this
+working set. Driver allocations, other contexts and live buffers can exceed it.
+
+With automatic sizing, a large temporary can reuse up to twice its logical size
+if the working set has space for the extra capacity after all retained and
+incoming weights.
 
 ## Worker placement
 
