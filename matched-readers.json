@@ -1,0 +1,82 @@
+{
+  "machine": "Apple M5 Max, 128 GiB, Metal, shared with other work. No competing generation was scheduled by the test. Each row is a fresh process.",
+  "reader_limit": "Rust at 63594b5 and d586828 caps in-place reads at eight by default. Blood at 1d78e02 used MMH3_READ_WORKERS=8. Small transfers and serial work differ between loaders.",
+  "file_cache": "macOS F_NOCACHE requested in all builds via MMH3_USE_PAGE_CACHE=0 for Rust and MMH3_NOCACHE=1 for Blood. This does not flush the system cache.",
+  "timing": "Wall time from launching the process to exit, including model load and output. Decoding for comparison is outside the interval. The three builds rotate starting position per workload and seed.",
+  "activity": "Other CPU is the share of total CPU time busy after subtracting process CPU time. Other GPU is the observed time for other processes relative to elapsed time, where available. Swap change is system-wide.",
+  "comparison": "FFmpeg streamhash SHA256 over RGB24 for PNG, YUV420p and float32 PCM for NUT. Compare only within one workload and seed. No AAC conversion. All nine groups matched.",
+  "common": [
+    "--models",
+    "models",
+    "--seed",
+    "<seed>",
+    "--out",
+    "<output>"
+  ],
+  "video_output": [
+    "--ffmpeg",
+    "-loglevel",
+    "error",
+    "-c:v",
+    "rawvideo",
+    "-threads",
+    "1",
+    "-c:a",
+    "pcm_f32le",
+    "-f",
+    "nut"
+  ],
+  "commands": {
+    "video": [
+      "generate",
+      "--width",
+      "640",
+      "--height",
+      "384",
+      "--frames",
+      "73",
+      "--steps",
+      "2",
+      "--schedule",
+      "pih3",
+      "--attention",
+      "sol",
+      "--sparse-start",
+      "0",
+      "--dwd",
+      "minimax_h3_pih3_2step_dwd.safetensors",
+      "--prompt",
+      "A small bright red wooden boat drifts down a calm river under a stone bridge. The camera slowly tracks the boat from the bank. Sunlight glitters on the ripples. Only splashing water and birds chirping are audible."
+    ],
+    "image": [
+      "image",
+      "--width",
+      "2048",
+      "--height",
+      "2048",
+      "--prompt",
+      "A small bright red wooden boat is tied to a weathered oak jetty on a quiet river by a stone bridge. The bow bears the neatly painted word ALBA in white. The soft early morning sun lights the ropes and the rippling reflections of the arches. A realistic colour photograph, detailed wood grain, calm composition."
+    ],
+    "pdmd": [
+      "image",
+      "--width",
+      "2048",
+      "--height",
+      "2048",
+      "--steps",
+      "3",
+      "--lora",
+      "minimax_h3_pdmd_2step_lora_rank128_bf16.safetensors",
+      "--draft-steps",
+      "3",
+      "--renoise-sigma",
+      "0.5",
+      "--latent-upscaler",
+      "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
+      "--attention",
+      "sol",
+      "--prompt",
+      "A small bright red wooden boat is tied to a weathered oak jetty on a quiet river by a stone bridge. The bow bears the neatly painted word ALBA in white. The soft early morning sun lights the ropes and the rippling reflections of the arches. A realistic colour photograph, detailed wood grain, calm composition."
+    ]
+  }
+}
