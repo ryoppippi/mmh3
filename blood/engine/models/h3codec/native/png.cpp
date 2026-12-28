@@ -4,7 +4,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <sys/stat.h>
 #include <unistd.h>
 
 extern "C" {
@@ -157,7 +156,6 @@ extern "C" int32_t h3codec_write_png(const char *path, const float *planes, uint
         return 4;
     }
     const bool ok = write_all(fd, png, pos);
-    (void)fchmod(fd, 0644);
     const int closed = close(fd);
     std::free(png);
     if (!ok || closed != 0 || rename(tmp, path) != 0) {

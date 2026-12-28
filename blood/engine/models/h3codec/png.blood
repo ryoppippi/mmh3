@@ -32,6 +32,7 @@ test "PNG preserves truncated RGB codes across rows and channels" {
         defer tmp.close()?
         let path = std.path.join(tmp.path(), "odd name.png")
         image(path,[0.5,1.1,0.0,1.0, 0.0,-0.1,1.0,0.5, 1.0,0.25,0.5,1.0],2,2)?
+        assert (std.sys.Fs.stat(path)?.mode & 63u16) == 0
         let expected: Vec<u8> = [127,0,255,255,0,63,0,255,127,255,127,255]
         let pic = h3media.still(path)?
         assert pic.width == 2 && pic.height == 2
