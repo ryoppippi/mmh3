@@ -1559,57 +1559,58 @@ mod tests {
         }
     }
 
-    /// How far apart two ordinary steps land when their inputs differ by a part in a million.
-    /// This is here to stop anyone, including me, reading a whole step's output as a check on a
-    /// path: at this sensitivity such a comparison measures the model and not the code. It asserts
-    /// that the sensitivity is large, so if the model ever stops behaving this way, the reasoning
-    /// the test beside it rests on stops being true and this says so.
+    /// A step can amplify one rounding change enough to conceal a much smaller error in a block.
     #[test]
     #[ignore = "loads a 20 GB checkpoint; run with --ignored when the models are present"]
-    fn sensitivity_makes_a_whole_step_useless_as_a_comparison() {
+    fn a_rounding_boundary_can_move_a_whole_step() {
         let Some(mut dit) = checkpoint(true) else {
             return;
         };
         dit.set_linear_precision(crate::LinearPrecision::Int8)
             .unwrap();
-        let c = dit.config.clone();
-        let inputs = sample_inputs(&c);
-        let first = dit.forward(&inputs, &[], None).unwrap();
-        let largest = first.video.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-
-        let moved = |nudge: f32| -> f32 {
-            let mut inputs = sample_inputs(&c);
-            inputs.video.data[0] += nudge * inputs.video.data[0].abs().max(1e-3);
-            let second = dit.forward(&inputs, &[], None).unwrap();
-            second
-                .video
-                .iter()
-                .zip(first.video.iter())
-                .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()))
+        let mut inputs = sample_inputs(&dit.config);
+        let mut lo = inputs.video.data[0];
+        let mut hi = lo + 1e-4 * lo.abs();
+        let mut at = |value: f32| {
+            inputs.video.data[0] = value;
+            let video = dit.forward(&inputs, &[], None).unwrap().video;
+            assert!(video.iter().all(|x| x.is_finite()));
+            video
+        };
+        let distance = |a: &[f32], b: &[f32]| {
+            assert_eq!(a.len(), b.len());
+            a.iter()
+                .zip(b)
+                .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
         };
 
-        let (small, large) = (moved(1e-6), moved(1e-4));
-        eprintln!(
-            "of a largest of {largest:.6}: a part in a million moves {small:.6} ({:.2}%), a \
-             hundred times that moves {large:.6} ({:.2}%)",
-            100.0 * small / largest,
-            100.0 * large / largest
-        );
+        // The exact location of an INT8 rounding edge depends on the checkpoint and device.
+        // Narrow the original interval by following the larger change at each split.
+        let (mut left, mut right) = (at(lo), at(hi));
+        for _ in 0..7 {
+            let mid = lo.midpoint(hi);
+            let centre = at(mid);
+            if distance(&left, &centre) >= distance(&centre, &right) {
+                (hi, right) = (mid, centre);
+            } else {
+                (lo, left) = (mid, centre);
+            }
+        }
+        let delta = hi - lo;
+        assert!(delta > 0.0 && delta <= lo.abs() * 1e-6);
+        assert_eq!(at(lo), left, "repeating the same step changed the output");
+        let largest = left.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let small = distance(&left, &right);
+        let large = distance(&left, &at(lo + 100.0 * delta));
+        eprintln!("input {lo} to {hi}, peak {largest}, changes {small} and {large}");
         assert!(
             small > largest * 0.1,
-            "a part in a million no longer moves the output, so a whole step may be a fair \
-             comparison after all: {small} of {largest}"
+            "a change of at most one part per million moved the output by only {small} of {largest}"
         );
-        // NOTE: the discriminating check. A model that were merely ill-conditioned would answer a
-        // nudge a hundred times larger with a response a hundred times larger. This one saturates,
-        // because what moves is discrete: one INT8 value crosses a rounding edge and fifty blocks
-        // later most of the velocity has changed, and crossing it by more changes no more. Without
-        // this the test would read as "the model is delicate", which is the wrong lesson and would
-        // send the next person looking for conditioning rather than for a boundary.
+        // Smooth amplification would also scale the response to the larger nudge.
         assert!(
             large < small * 10.0,
-            "the response scales with the nudge, so this is conditioning and not a boundary: \
-             {small} against {large}"
+            "the response scales with the nudge: {small} against {large}"
         );
     }
 
