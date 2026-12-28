@@ -8,15 +8,13 @@
 #include "attention_workspace.cuh"
 #include "convrot.cuh"
 #include "nvfp4.cuh"
+#include "qk_norm.cuh"
 
 // Elementwise and row-wise kernels of the DiT blocks. The residual stream is FP32 and the inputs of
 // the linear layers are BF16. Modulation tables are FP32 `[rows, chunks, hidden]`, and every token
 // picks its row.
 
 namespace {
-
-constexpr int ROW_THREADS = 256;
-constexpr int HEAD_DIM = 128;
 
 __device__ __forceinline__ float block_sum(float value, float *scratch) {
     for (int offset = 16; offset > 0; offset /= 2) {
@@ -92,74 +90,6 @@ __global__ void gated_residual_add_kernel(float *__restrict__ residual,
                                 column];
         }
         residual[index] += value;
-    }
-}
-
-// RMSNorm of one head of 128 values from `source` with its weight, then the split-half rotary
-// embedding of the first 2 × pairs dimensions when angles are given. One warp works on the head,
-// which it leaves in FP32 in `values`.
-//
-// NOTE: the _rn intrinsics spell out the multiply-adds that the compiler forms from the plain
-// expressions, so that every kernel normalizing heads rounds the same way.
-__device__ __forceinline__ void normalize_rotate_head(const __nv_bfloat16 *source, float *values,
-                                                      const __nv_bfloat16 *__restrict__ weight,
-                                                      const float *__restrict__ token_angles,
-                                                      int pairs, float epsilon) {
-    const int lane = threadIdx.x % 32;
-    float squares = 0.0f;
-    for (int index = lane; index < HEAD_DIM; index += 32) {
-        const float value = __bfloat162float(source[index]);
-        values[index] = value;
-        squares = __fmaf_rn(value, value, squares);
-    }
-    for (int offset = 16; offset > 0; offset /= 2) {
-        squares += __shfl_xor_sync(0xffffffff, squares, offset);
-    }
-    const float inverse = rsqrtf(__fmaf_rn(squares, 1.0f / HEAD_DIM, epsilon));
-    for (int index = lane; index < HEAD_DIM; index += 32) {
-        values[index] =
-            __fmul_rn(values[index], __fmul_rn(inverse, __bfloat162float(weight[index])));
-    }
-    __syncwarp();
-    if (token_angles != nullptr) {
-        for (int pair = lane; pair < pairs; pair += 32) {
-            float sine, cosine;
-            sincosf(token_angles[pair], &sine, &cosine);
-            const float first = values[pair];
-            const float second = values[pair + pairs];
-            values[pair] = __fmaf_rn(cosine, first, -__fmul_rn(sine, second));
-            values[pair + pairs] = __fmaf_rn(sine, first, __fmul_rn(cosine, second));
-        }
-        __syncwarp();
-    }
-}
-
-// Per-head RMSNorm of q and k in rows of [q (query_heads × 128) | k (key_heads × 128) | v
-// (key_heads × 128)], then the split-half rotary embedding on the first 2 × pairs dimensions when
-// angles are given. One warp handles one head of q or k.
-__global__ void qk_norm_rope_kernel(__nv_bfloat16 *qkv,
-                                    const __nv_bfloat16 *__restrict__ query_weight,
-                                    const __nv_bfloat16 *__restrict__ key_weight,
-                                    const float *__restrict__ angles, int pairs, int tokens,
-                                    int query_heads, int key_heads, float epsilon) {
-    __shared__ float values[ROW_THREADS / 32][HEAD_DIM];
-    const int warp_in_block = threadIdx.x / 32;
-    const int lane = threadIdx.x % 32;
-    const int heads_per_token = query_heads + key_heads;
-    const int64_t item = static_cast<int64_t>(blockIdx.x) * (blockDim.x / 32) + warp_in_block;
-    if (item >= static_cast<int64_t>(tokens) * heads_per_token) {
-        return;
-    }
-    const int head = static_cast<int>(item % heads_per_token);
-    const int64_t token = item / heads_per_token;
-    const bool is_key = head >= query_heads;
-    __nv_bfloat16 *vector =
-        qkv + token * (query_heads + 2 * key_heads) * HEAD_DIM + head * HEAD_DIM;
-    float *shared = values[warp_in_block];
-    normalize_rotate_head(vector, shared, is_key ? key_weight : query_weight,
-                          angles != nullptr ? angles + token * pairs : nullptr, pairs, epsilon);
-    for (int index = lane; index < HEAD_DIM; index += 32) {
-        vector[index] = __float2bfloat16_rn(shared[index]);
     }
 }
 
@@ -754,18 +684,6 @@ extern "C" int mmh3_gated_residual_add(float *residual, const __nv_bfloat16 *del
     const size_t count = static_cast<size_t>(tokens) * hidden;
     gated_residual_add_kernel<<<grid_for(count), ROW_THREADS, 0, stream>>>(
         residual, delta, modulation, rows, chunks, gate_chunk, count, hidden);
-    return static_cast<int>(cudaGetLastError());
-}
-
-extern "C" int mmh3_qk_norm_rope(__nv_bfloat16 *qkv, const __nv_bfloat16 *query_weight,
-                                 const __nv_bfloat16 *key_weight, const float *angles, int pairs,
-                                 int tokens, int query_heads, int key_heads, float epsilon,
-                                 cudaStream_t stream) {
-    const int64_t items = static_cast<int64_t>(tokens) * (query_heads + key_heads);
-    const int warps_per_block = ROW_THREADS / 32;
-    const unsigned blocks = static_cast<unsigned>((items + warps_per_block - 1) / warps_per_block);
-    qk_norm_rope_kernel<<<blocks, ROW_THREADS, 0, stream>>>(
-        qkv, query_weight, key_weight, angles, pairs, tokens, query_heads, key_heads, epsilon);
     return static_cast<int>(cudaGetLastError());
 }
 
