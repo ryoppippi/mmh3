@@ -1,5 +1,7 @@
 namespace h3qwen
 
+const VISION_HEAD: u64 = 72
+
 fn vision_angles(height: u64, width: u64) -> Vec<f32> {
     let theta: f32 = 10000.0
     let frequencies = Vec.with_capacity<f32>(18)
@@ -26,19 +28,36 @@ fn merge(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, deep: bool) -> h3gr
     h3linear.linear_fp16(mut g, activated, "${name}.linear_fc2")?
 }
 
+fn vision_attention(mut g: h3graph.Graph, q: h3graph.Buffer, k: h3graph.Buffer, v: h3graph.Buffer, heads: u64, half: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    if half { return h3attn.attention(mut g, q, k, v, heads, heads, false, true)? }
+    // Match the FP32 vision tower's reduction order without keeping every head's scores live.
+    let scale: f32 = 1.0 / VISION_HEAD.to_f32().sqrt()
+    let attended = Vec.with_capacity<h3graph.Buffer>(heads)
+    for index in 0..heads {
+        let query = g.slice(q, 0, q.rows, VISION_HEAD * index, VISION_HEAD)?
+        let key = g.slice(k, 0, k.rows, VISION_HEAD * index, VISION_HEAD)?
+        let scores = g.matmul(query, key)?
+        let weights = g.softmax(scores, scale)?
+        let values = g.slice(v, 0, v.rows, VISION_HEAD * index, VISION_HEAD)?
+        let transposed = g.transpose(values)?
+        attended.push(g.matmul(weights, transposed)?)
+    }
+    g.concat(attended, true)?
+}
+
 fn vision_block(mut g: h3graph.Graph, states: h3graph.Buffer, rope: h3graph.Buffer, index: u64, half: bool) -> h3graph.Buffer fails { h3graph.Problem } {
     let p = "visual.blocks.$index"
     let y = norm(mut g, states, "${p}.norm1")?
     let qkv = h3linear.linear_fp16(mut g, y, "${p}.attn.qkv")?
     let hidden = states.cols
-    let heads = hidden / 72
+    let heads = hidden / VISION_HEAD
     if qkv.cols != 3 * hidden { fail h3graph.Problem { message: "invalid vision projection width" } }
     let q = g.slice(qkv, 0, states.rows, 0, hidden)?
     let k = g.slice(qkv, 0, states.rows, hidden, hidden)?
     let v = g.slice(qkv, 0, states.rows, 2 * hidden, hidden)?
     q = g.rope(q, heads, rope)?
     k = g.rope(k, heads, rope)?
-    let attended = h3attn.attention(mut g, q, k, v, heads, heads, false, half)?
+    let attended = vision_attention(mut g, q, k, v, heads, half)?
     let projected = h3linear.linear_fp16(mut g, attended, "${p}.attn.proj")?
     let residual = g.add(states, projected)?
     let z = norm(mut g, residual, "${p}.norm2")?
@@ -51,7 +70,7 @@ fn vision_block(mut g: h3graph.Graph, states: h3graph.Buffer, rope: h3graph.Buff
 /// Patches and interpolated position rows follow 2×2 merge order. Width is measured in patches.
 pub fn vision(mut g: h3graph.Graph, patches: h3graph.Buffer, positions: h3graph.Buffer, width: u64, start: u64, half: bool) -> Picture fails { h3graph.Problem } {
     if width == 0 || width % 2 != 0 || patches.rows % width != 0 || (patches.rows / width) % 2 != 0 ||
-        patches.cols != 1536 || positions.rows != patches.rows || positions.cols % 72 != 0 {
+        patches.cols != 1536 || positions.rows != patches.rows || positions.cols % VISION_HEAD != 0 {
         fail h3graph.Problem { message: "invalid vision grid" }
     }
     let projected = h3linear.linear_fp16(mut g, patches, "visual.patch_embed.proj")?
