@@ -37,10 +37,10 @@ pub fn receive_write(fd: std.os.Fd, rank: u32, limit: u64) -> Reply<h3wire.Shard
 pub fn receive_write_into(fd: std.os.Fd, expected: h3wire.ShardWrite, mut out: std.bytes.Bytes)
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
     check(expected.offset == out.len() && expected.bytes <= BODY_LIMIT - h3wire.SHARD_WRITE_BYTES)?
+    validate_write(expected, expected.bytes)?
     let size = h3wire.SHARD_WRITE_BYTES + expected.bytes
     check(expect_length(fd, .ShardWrite, 0, size)? == size)?
     let descriptor = h3wire.decode_shard_write(read_bytes(fd, h3wire.SHARD_WRITE_BYTES, false)?)?
     check(descriptor.position == h3wire.SHARD_WRITE_BYTES && descriptor.value == expected)?
-    validate_write(descriptor.value, expected.bytes)?
     read_into(fd, mut out, expected.bytes, false)?
 }

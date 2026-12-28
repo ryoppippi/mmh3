@@ -205,6 +205,10 @@ test "a mismatched write leaves the destination and payload untouched" {
         std.sys.Net.shutdown_write(sender)?
         let out = std.bytes.Bytes.new()
         out.push_bytes([88,99])
+        let invalid = wanted
+        invalid.last = 2
+        let ignored: Option<()> = try receive_write_into(receiver,invalid,mut out)
+        assert ignored.is_none()
         let rejected = try {
             receive_write_into(receiver,wanted,mut out)?
             false
