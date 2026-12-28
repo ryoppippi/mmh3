@@ -94,3 +94,31 @@ test "a link retains its device" {
         assert addresses(l)?.len() == 2
     }
 }
+
+test "the native boundary rejects oversized names and out of range paths and spans" {
+    provide { Native } {
+        let handle: Option<std.ffi.MutPtr<u8>> = .None
+        let oversized: [u8; 64] = [97; 64]
+        assert Native.open(oversized,64,DEFAULT_GLOBAL_ID,mut handle) < 0
+        assert handle is .None
+        let d = open([],DEFAULT_GLOBAL_ID)?
+        defer close(move d)
+        let l = link(d)?
+        defer unlink(move l)
+        let wire: [u8; 26] = [0; 26]
+        assert Native.address(l.ptr,2,mut wire) != 0
+        assert Native.connect(l.ptr,std.u64.MAX,wire) != 0
+        let all = addresses(l)?
+        connect(mut l,all)?
+        let r = register(d,9000)?
+        defer unregister(move r)
+        let keys = remote_keys(r)
+        assert Native.put(r.ptr,9000,[1],1) != 0
+        assert Native.get(r.ptr,std.u64.MAX,mut wire,1) != 0
+        for count in [0i32,3i32] {
+            assert Native.transfer(l.ptr,r.ptr,0,address(r),keys,count,9000,4096,100,1) != 0
+        }
+        assert Native.transfer(l.ptr,r.ptr,1,address(r),keys,2,9000,4096,100,1) != 0
+        assert Native.transfer(l.ptr,r.ptr,0,address(r),keys,2,9000,std.u64.MAX,100,1) != 0
+    }
+}

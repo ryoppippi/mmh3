@@ -56,6 +56,7 @@ typedef struct {
     Device *device;
     void *path[PATHS];
     char *data;
+    uint64_t size;
 } Region;
 
 static int compare_names(const void *a, const void *b) { return strcmp(a, b); }
@@ -73,6 +74,7 @@ void h3rdma_close(Device *d) {
 }
 
 int h3rdma_open(const char *name, uint64_t length, int gid, Device **out) {
+    if (length >= WIDTH || (length && (!name || memchr(name, 0, length)))) return -1;
     char names[PATHS][WIDTH] = {0};
     int n = 1;
     if (length) memcpy(names[0], name, length);
@@ -121,7 +123,7 @@ int h3rdma_link(Device *d, Link **out) {
 #endif
 
 int h3rdma_address(Link *l, uint64_t i, uint8_t *bytes) {
-    if (!l->path[i]) return -1;
+    if (i >= (uint64_t)l->device->count || !l->path[i]) return -1;
     Mmh3RdmaAddress a = {0};
     int status = mmh3_rdma_link_address(l->path[i], &a);
     memcpy(bytes, &a.queue_pair, 4);
@@ -132,7 +134,7 @@ int h3rdma_address(Link *l, uint64_t i, uint8_t *bytes) {
 }
 
 int h3rdma_connect(Link *l, uint64_t i, const uint8_t *bytes) {
-    if (l->connected) return -1;
+    if (l->connected || i >= (uint64_t)l->device->count || !l->path[i]) return -1;
     Mmh3RdmaAddress a;
     memcpy(&a.queue_pair, bytes, 4);
     memcpy(&a.sequence, bytes + 4, 4);
@@ -153,10 +155,12 @@ void h3rdma_unregister(Region *r) {
 }
 
 int h3rdma_register(Device *d, uint64_t size, Region **out, uint64_t *address, uint32_t *keys) {
+    if (!size) return -1;
     Region *r = calloc(1, sizeof *r);
     if (!r) return -1;
     r->device = d;
     d->refs++;
+    r->size = size;
     r->data = calloc(1, size);
     if (!r->data) { h3rdma_unregister(r); return -1; }
     for (int i = 0; i < d->count; i++) {
@@ -168,18 +172,28 @@ int h3rdma_register(Device *d, uint64_t size, Region **out, uint64_t *address, u
     return 0;
 }
 
-void h3rdma_put(Region *r, uint64_t offset, const void *p, uint64_t n) {
-    if (n) memcpy(r->data + offset, p, n);
+static int contains(const Region *r, uint64_t offset, uint64_t bytes) {
+    return offset <= r->size && bytes <= r->size - offset;
 }
 
-void h3rdma_get(Region *r, uint64_t offset, void *p, uint64_t n) {
+int h3rdma_put(Region *r, uint64_t offset, const void *p, uint64_t n) {
+    if (!contains(r, offset, n)) return -1;
+    if (n) memcpy(r->data + offset, p, n);
+    return 0;
+}
+
+int h3rdma_get(Region *r, uint64_t offset, void *p, uint64_t n) {
+    if (!contains(r, offset, n)) return -1;
     if (n) memcpy(p, r->data + offset, n);
+    return 0;
 }
 
 int h3rdma_transfer(Link *l, Region *r, uint64_t offset, uint64_t address,
                     const uint32_t *keys, int count, uint64_t bytes, uint64_t each,
                     int ms, int writing) {
     if (l->device != r->device || l->connected != 1) return -1;
+    if (count < 1 || count > l->device->count || each > bytes / (uint64_t)count ||
+        !contains(r, offset, bytes) || bytes > UINT64_MAX - address) return -1;
     Mmh3RdmaPart parts[PATHS];
     for (int i = 0; i < count; i++) {
         uint64_t start = i * each;
