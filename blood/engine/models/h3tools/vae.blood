@@ -8,7 +8,7 @@ fn video_decode(d: h3gpu.Device, path: str, latent: Tensor, size: u64, overlap: 
     let files = h3gpu.Files.new()
     defer h3gpu.Files.close(move files)
     let g = h3graph.Graph.new()
-    h3.index(mut g,h3.checkpoint(path)?,files.add(path)?,"")?
+    h3lead.index(mut g,h3lead.checkpoint(path)?,files.add(path)?,"")?
     let x = g.floats(24,latent.data.len()/24,latent.data.clone())?
     let y = h3vae.decode_using(mut g,x,s[1],s[2],s[3],size,overlap,h3.vae_precision(d, true, true))?
     let data = h3.run_one(d,files,g,Map.new(),y)?
@@ -118,7 +118,7 @@ fn references(root: str, r: Request)
     let weights = h3gpu.Weights.new(d,h3gpu.Files.new())
     defer h3gpu.Weights.close(move weights)
     let base = h3graph.Graph.new()
-    h3.index(mut base,h3.checkpoint(r.weights)?,weights.files.add(r.weights)?,"")?
+    h3lead.index(mut base,h3lead.checkpoint(r.weights)?,weights.files.add(r.weights)?,"")?
     let names: Vec<str> = match r.mode {
         "clips" => ["clip"]
         "sounds" => ["sound","soundtrack"]

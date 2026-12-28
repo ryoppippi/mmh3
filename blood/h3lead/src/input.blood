@@ -1,0 +1,15 @@
+namespace h3lead
+
+pub fn prompt_ids(o: h3cli.Options, root: str) -> Vec<u32>
+    needs { std.sys.Fs } fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3cli.Error } {
+    let source = h3cli.read_prompt(o)?
+    let ids = h3tokens.encode(source, std.sys.Fs.read_text("$root/crates/mmh3-core/src/tokenizer/merges.txt")?)?
+    if ids.len() == 0 { fail h3graph.Problem { message: "empty prompt" } }
+    ids
+}
+
+pub fn resize_draft(shape: h3layout.GenerationShape, move latent: Vec<f32>) -> Vec<f32> fails { h3graph.Problem } {
+    let h = shape.height / 16
+    let w = shape.width / 16
+    h3upscale.resize_video(latent,24,shape.latent_frames,h,w,h*2,w*2)?
+}

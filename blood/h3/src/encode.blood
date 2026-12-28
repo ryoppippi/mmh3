@@ -8,7 +8,7 @@ fn encode_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gp
     let ids = h3tokens.encode(args[3], std.sys.Fs.read_text("$root/crates/mmh3-core/src/tokenizer/merges.txt")?)?
     let header = h3file.open(args[2])?
     let g = h3graph.Graph.new()
-    h3.index(mut g, header, 0, "model.")?
+    h3lead.index(mut g, header, 0, "model.")?
     let out = h3.context(mut g, ids, true)?
     h3.report(g, [out])?
     std.sys.Stdio.eprintln("planned ${ids.len()} x ${out.cols} in ${(std.perf.now_ns() - start)/1000000} ms")

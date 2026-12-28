@@ -3,6 +3,7 @@ Package {
     entry: "h3tools.main"
     ffi: Ffi { symbols: ["exit"] }
     deps: [
+        Dep { name: "h3lead" }
         Dep { name: "h3", allow_ffi: true }
         Dep { name: "h3gpu", allow_ffi: true }
         Dep { name: "h3file" }

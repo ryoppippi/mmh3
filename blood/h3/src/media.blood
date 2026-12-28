@@ -1,28 +1,5 @@
 namespace h3
 
-struct Conditions {
-    keyframes: Vec<h3layout.KeyframeShape> = []
-    references: Vec<h3layout.ReferenceShape> = []
-    rows: Vec<Vec<f32>> = []
-    modalities: Vec<h3layout.Modality> = []
-}
-
-fn Conditions.layout(c: Conditions, shape: h3layout.GenerationShape, tokens: u64) -> h3layout.PackedLayout fails { h3graph.Problem } {
-    let layout = h3layout.PackedLayout.new(tokens, shape.latent_frames, shape.height / 16, shape.width / 16,
-        shape.audio_frames, c.keyframes, c.references)
-    if !c.modalities.is_empty() {
-        if c.modalities.len() != tokens { fail h3graph.Problem { message: "prompt modality count mismatch" } }
-        layout.set_text_modalities(c.modalities)
-    }
-    if layout.segments.len() != c.rows.len() + 3 { fail h3graph.Problem { message: "condition count mismatch" } }
-    for i in 0..c.rows.len() {
-        let segment = layout.segments[i+1]
-        let width: u64 = if segment.kind.modality() == .Video { 96 } else { 32 }
-        if c.rows[i].len() != segment.len() * width { fail h3graph.Problem { message: "condition $i shape mismatch" } }
-    }
-    layout
-}
-
 struct VisionInput {
     grid: h3picture.VisionGrid
     patches: Vec<f32>
@@ -104,7 +81,7 @@ fn read_media(mut o: h3cli.Options) -> Media needs { h3codec.Media, std.sys.Proc
     m
 }
 
-fn multimodal(d: h3gpu.Device, o: h3cli.Options, root: str, media: Media, mut conditions: Conditions) -> Vec<f32>
+fn multimodal(d: h3gpu.Device, o: h3cli.Options, root: str, media: Media, mut conditions: h3lead.Conditions) -> Vec<f32>
     needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem, h3cli.Error } {
     if media.order.is_empty() { return embed_text(d,o,root)? }
@@ -127,16 +104,16 @@ fn multimodal(d: h3gpu.Device, o: h3cli.Options, root: str, media: Media, mut co
     defer h3gpu.Files.close(move files)
     let g = h3graph.Graph.new()
     let file = files.add(o.text_encoder)?
-    let header = checkpoint(o.text_encoder)?
-    index(mut g,header,file,"model.")?
+    let header = h3lead.checkpoint(o.text_encoder)?
+    h3lead.index(mut g,header,file,"model.")?
     let features = Vec.new<h3qwen.Picture>()
     if !media.patches.is_empty() {
         for t in header.tensors {
-            if t.name.starts_with("visual.") { register(mut g,t.name,t,file)? }
+            if t.name.starts_with("visual.") { h3lead.register(mut g,t.name,t,file)? }
         }
         let fd = std.sys.Fs.open(o.text_encoder,.Read)?
         defer std.sys.Fs.close_quiet(move fd)
-        let table = tensor_values(fd,header,"visual.pos_embed.weight")?
+        let table = h3lead.tensor_values(fd,header,"visual.pos_embed.weight")?
         if table.len() != 2304*1152 { fail h3graph.Problem { message: "expected 48 by 48 vision positions" } }
         for j in 0..media.patches.len() {
             let item = media.patches[j]

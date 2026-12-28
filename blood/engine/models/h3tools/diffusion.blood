@@ -40,7 +40,7 @@ fn add_audio(f: Golden, i: u64, mut rows: Vec<Vec<f32>>) -> u64
     needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     let t = f.tensor("sound.$i.latent",false)?
     let n = t.audio_frames()?
-    rows.push(h3.audio_rows(t.data,32)?)
+    rows.push(h3lead.audio_rows(t.data,32)?)
     n
 }
 
@@ -56,7 +56,7 @@ fn conditions(f: Golden, dir: str, shape: Vec<u64>, tags: Vec<h3layout.Modality>
             let t = f.tensor("keyframe.$i.augmented",false)?
             if t.shape != [24,1,shape[2],shape[3]] { fail problem("keyframe $i shape mismatch") }
             keys.push(h3layout.KeyframeShape { frame_index: indices[i], latent_frames: 1, audio_frames: 0 })
-            rows.push(h3.video_rows(t.data,shape[3],24)?)
+            rows.push(h3lead.video_rows(t.data,shape[3],24)?)
         }
     }
     for i in 0..f.count("reference_pictures")? {
@@ -64,7 +64,7 @@ fn conditions(f: Golden, dir: str, shape: Vec<u64>, tags: Vec<h3layout.Modality>
         t.video_shape()?
         if t.shape[1] != 1 { fail problem("expected a single picture") }
         refs.push(.Picture { latent_height: t.shape[2], latent_width: t.shape[3] })
-        rows.push(h3.video_rows(t.data,t.shape[3],24)?)
+        rows.push(h3lead.video_rows(t.data,t.shape[3],24)?)
     }
     let tracks = "$dir/soundtracks.safetensors"
     for i in 0..f.count("reference_clips")? {
@@ -72,7 +72,7 @@ fn conditions(f: Golden, dir: str, shape: Vec<u64>, tags: Vec<h3layout.Modality>
         t.video_shape()?
         let n = if std.sys.Fs.exists(tracks) ?? false { add_audio(golden(tracks)?,i,mut rows)? } else { 0 }
         refs.push(.Video { latent_frames: t.shape[1], latent_height: t.shape[2], latent_width: t.shape[3], audio_frames: n })
-        rows.push(h3.video_rows(t.data,t.shape[3],24)?)
+        rows.push(h3lead.video_rows(t.data,t.shape[3],24)?)
     }
     for i in 0..f.count("reference_sounds")? {
         let n = add_audio(f,i,mut rows)?
@@ -139,19 +139,19 @@ fn diffusion(root: str, mut r: Request)
     }
     let prep = base.clone()
     let x = prep.floats(tags.len(),model.text_cols,move context.data)?
-    let y = h3.refine(mut prep,model,x,h3.Attention { precision: h3.denoiser_precision(o)?, fused_qkv: d.fused_qkv })?
+    let y = h3.refine(mut prep,model,x,h3.Attention { precision: h3lead.denoiser_precision(o)?, fused_qkv: d.fused_qkv })?
     let projection = h3.run_one(d,weights.files,prep,Map.new(),y)?
     if !sample { line("comparing final velocities only, the graph does not expose intermediate DiT blocks")? }
     for i in begin..end {
         let start = std.perf.now_ns()
-        let cfg = h3.setting(o,grid,i,layout.len(),base.has("blocks.0.attn.to_gate_compress.weight"))?
+        let cfg = h3lead.setting(o,grid,i,layout.len(),base.has("blocks.0.attn.to_gate_compress.weight"))?
         let g = base.clone()
         let embedding = g.floats(tags.len(),model.width,projection.clone())?
-        let result = h3.step(mut g,model,layout,h3.Step { fused_qkv: d.fused_qkv, ..cfg },embedding)?
-        let rows = h3.video_rows(video.data,video.shape[3],24)?
+        let result = h3.step(mut g,model,layout,h3lead.Step { fused_qkv: d.fused_qkv, ..cfg },embedding)?
+        let rows = h3lead.video_rows(video.data,video.shape[3],24)?
         if result.vsa is .Some(plan) { rows = plan.reorder_video(rows,96) }
         inputs.insert("video.0",move rows)
-        if has_audio { inputs.insert("audio.0",h3.audio_rows(audio.data,32)?) }
+        if has_audio { inputs.insert("audio.0",h3lead.audio_rows(audio.data,32)?) }
         let output = weights.execute(d,g,inputs,result.outputs)?
         let velocity = Vec.filled<f32>(video.data.len(),0.0)
         for j in 0..result.weights.len() {
@@ -159,10 +159,10 @@ fn diffusion(root: str, mut r: Request)
             for k in 0..velocity.len() { velocity[k] += result.weights[j]*output[j][k] }
         }
         if result.vsa is .Some(plan) { velocity = plan.restore_video(velocity,96) }
-        let delta = h3.video_velocity(velocity,video.shape[3],24)?
+        let delta = h3lead.video_velocity(velocity,video.shape[3],24)?
         evaluate(f,i,"video",mut video,move delta,grid.video,sample)?
         if has_audio {
-            let change = h3.audio_velocity(output[output.len()-1],32)?
+            let change = h3lead.audio_velocity(output[output.len()-1],32)?
             evaluate(f,i,"audio",mut audio,move change,grid.audio,sample)?
         }
         line("step $i sigma ${cfg.sigma} in ${(std.perf.now_ns()-start)/1000000} ms")?

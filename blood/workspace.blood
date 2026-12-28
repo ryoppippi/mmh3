@@ -8,6 +8,7 @@ Workspace {
         "h3cuda"
         "h3file"
         "h3layout"
+        "h3lead"
         "h3media"
         "h3net"
         "h3picture"

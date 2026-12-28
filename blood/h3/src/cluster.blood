@@ -1,39 +1,5 @@
 namespace h3
 
-fn endpoint(value: str) -> std.sys.SocketAddr needs { std.sys.Dns } fails { h3graph.Problem } {
-    let address: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(value)?) } catch { std.Malformed { .. } => .None }
-    if address is .Some(a) { return a }
-    let ip: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(value)?) } catch { std.Malformed { .. } => .None }
-    if ip is .Some(i) { return std.sys.SocketAddr.from_ip(i,h3net.DEFAULT_PORT) }
-    let parts = value.split(":")
-    if parts.len() > 2 || parts[0].is_empty() { fail h3graph.Problem { message: "invalid worker address" } }
-    let port = if parts.len() == 2 {
-        std.num.parse_u16(parts[1]) ?? fail h3graph.Problem { message: "invalid worker port" }
-    } else { h3net.DEFAULT_PORT }
-    if parts[0] == "localhost" { return std.sys.SocketAddr.localhost(port) }
-    let ips = std.sys.Dns.resolve(parts[0]) ?? fail h3graph.Problem { message: "cannot resolve worker address" }
-    if ips.len() == 0 { fail h3graph.Problem { message: "worker address has no IP" } }
-    let found = std.sys.IpAddr.parse(ips[0]) ?? fail h3graph.Problem { message: "invalid IP for worker" }
-    std.sys.SocketAddr.from_ip(found,port)
-}
-
-fn connect_worker(value: str, token: str, consistent: bool, slot: u32) -> h3net.Worker
-    needs { std.sys.Dns, std.sys.Net } fails { std.sys.IoError, std.Malformed, h3net.Remote, h3graph.Problem } {
-    let hello = h3wire.Hello { leader: "mmh3-blood", token: token.clone(), rdma: [], protocol: h3wire.PROTOCOL, consistent, device: slot }
-    h3net.connect(endpoint(value)?, hello, h3net.BODY_LIMIT)?
-}
-
-fn probe_worker(value: str, token: str)
-    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError, std.Malformed, h3net.Remote, h3graph.Problem } {
-    let w = connect_worker(value,token,false,0)?
-    defer h3net.disconnect(move w)?
-    let ping = h3net.ping(mut w)?
-    let speed = h3net.bandwidth(mut w,4194304)?
-    std.sys.Stdio.write_out("$value ${w.welcome.device} capabilities ${w.welcome.capabilities}, ping $ping ns, $speed GB/s\n")?
-    for f in w.welcome.checkpoints { std.sys.Stdio.write_out("${f.role} ${f.digest}\n")? }
-}
-
 priv layer WorkerResidency(state: std.sync.Shared<std.sync.Mutex<StepState>>): h3net.Residency
     needs { std.sys.Clock, h3gpu.Gpu, h3gpu.Disk } {
     fn now() -> u64 { std.sys.Clock.now() }
@@ -63,12 +29,12 @@ fn worker_cli(root: str, args: [str])
     let transport = m.get("--transport") ?? "auto"
     if transport != "auto" && transport != "socket" { fail h3graph.Problem { message: "expected auto or socket transport" } }
     std.sys.Process.ignore_sigpipe()
-    if m.lookup("--probe") is .Some(peer) { probe_worker(peer,token)?; return }
+    if m.lookup("--probe") is .Some(peer) { h3lead.probe_worker(peer,token)?; return }
     let ids = worker_cards(m.lookup("--devices"),h3gpu.Gpu.count())?
     let models = m.get("--models") ?? (std.sys.Env.var("MMH3_MODELS") ?? "")
     if models.is_empty() { fail h3graph.Problem { message: "expected --models or MMH3_MODELS" } }
     let listen = m.get("--listen") ?? "127.0.0.1:7833"
-    let address = endpoint(listen)?
+    let address = h3lead.endpoint(listen)?
     let budget = std.num.parse_f32(m.get("--vram-budget") ?? "0") ?? fail h3graph.Problem { message: "invalid memory budget" }
     let idle = h3server.idle_seconds(m.get("--idle-unload") ?? "0") ?? fail h3graph.Problem { message: "invalid idle interval" }
     let pid = std.sys.Random.bytes(8) ?? fail h3graph.Problem { message: "unable to identify worker" }
@@ -160,14 +126,6 @@ fn run_slot(shared: std.sync.Shared<std.sync.Mutex<Option<WorkerSlot>>>, i: u64,
     let available = slot_offers(offers,slot.card.fast)
     provide { Inference(i.to_u32(),count.to_u32(),slot.card,models,available,slot.steps,slot.speed,process,token,address,slot.state), WorkerResidency(slot.state) } {
         queue.run(idle,cancel)
-    }
-}
-
-test "worker addresses preserve explicit ports and local defaults" {
-    provide { std.sys.Host } {
-        assert endpoint("localhost")? == std.sys.SocketAddr.localhost(7833)
-        assert endpoint("127.0.0.1:9812")? == std.sys.SocketAddr.localhost(9812)
-        assert endpoint("::1")? == std.sys.SocketAddr.localhost_v6(7833)
     }
 }
 

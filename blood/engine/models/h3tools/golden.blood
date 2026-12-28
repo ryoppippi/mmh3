@@ -40,7 +40,7 @@ fn Golden.tensor(f: Golden, key: str, batched: bool) -> Tensor needs { std.sys.F
     if batched && (t.shape.is_empty() || t.shape[0] != 1) { fail problem("expected one batch for $key") }
     let shape = Vec.new<u64>()
     for i in (if batched { 1u64 } else { 0u64 })..t.shape.len() { shape.push(t.shape[i]) }
-    if t.length <= 536870912 { return Tensor { shape, data: h3.load_values(f.path,key)? } }
+    if t.length <= 536870912 { return Tensor { shape, data: h3lead.load_values(f.path,key)? } }
     // Decoded videos and input clips can exceed the checkpoint loader's 512 MiB weight limit.
     if t.dtype != "F32" { fail problem("large golden tensor $key must be F32") }
     let fd = std.sys.Fs.open(f.path,.Read)?

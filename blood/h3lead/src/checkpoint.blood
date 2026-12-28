@@ -1,4 +1,17 @@
-namespace h3
+namespace h3lead
+
+pub fn index(mut g: h3graph.Graph, header: h3file.Index, file: u64, prefix: str) fails { h3graph.Problem } {
+    for t in header.tensors {
+        if !t.name.starts_with(prefix) { continue }
+        let name = t.name[prefix.len()..].clone()
+        if t.dtype == "I8" && name.ends_with(".weight") {
+            let stem = t.name[0..t.name.len() - 7]
+            if header.lookup("${stem}.comfy_quant") is .None { fail h3graph.Problem { message: "missing quantisation metadata for ${t.name}" } }
+        }
+        if g.has(name) { fail h3graph.Problem { message: "overlapping tensor name $name" } }
+        g.tensors.insert(move name, h3graph.Tensor { shape: t.shape.clone(), dtype: t.dtype.clone(), file, offset: t.offset, bytes: t.length })
+    }
+}
 
 fn read_range(fd: std.os.Fd, t: h3file.Tensor, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
     if t.length == 0 || t.length > limit { fail h3graph.Problem { message: "unexpected size for ${t.name}" } }
@@ -7,7 +20,7 @@ fn read_range(fd: std.os.Fd, t: h3file.Tensor, limit: u64) -> std.bytes.Bytes ne
     buf
 }
 
-fn values(fd: std.os.Fd, t: h3file.Tensor) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+pub fn values(fd: std.os.Fd, t: h3file.Tensor) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
     let buf = read_range(fd, t, 536870912)?
     let data = buf.view_of()
     let len = t.length / (if t.dtype == "F32" { 4 } else { 2 })
@@ -21,7 +34,7 @@ fn values(fd: std.os.Fd, t: h3file.Tensor) -> Vec<f32> needs { std.sys.Fs } fail
     v
 }
 
-fn tensor_values(fd: std.os.Fd, h: h3file.Index, key: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+pub fn tensor_values(fd: std.os.Fd, h: h3file.Index, key: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
     let .Some(spec) = h.lookup(key) else { fail h3graph.Problem { message: "missing $key" } }
     values(fd, spec)?
 }
@@ -58,7 +71,7 @@ pub fn checkpoint(path: str) -> h3file.Index needs { std.sys.Fs } fails { std.sy
     checkpoint_from(fd)?
 }
 
-fn checkpoint_from(fd: std.os.Fd) -> h3file.Index needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+pub fn checkpoint_from(fd: std.os.Fd) -> h3file.Index needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     let h = h3file.read_header(fd)?
     for t in h.tensors {
         if t.name.ends_with(".comfy_quant") {
@@ -69,7 +82,7 @@ fn checkpoint_from(fd: std.os.Fd) -> h3file.Index needs { std.sys.Fs } fails { s
     h
 }
 
-fn register(mut g: h3graph.Graph, name: str, t: h3file.Tensor, file: u64) fails { h3graph.Problem } {
+pub fn register(mut g: h3graph.Graph, name: str, t: h3file.Tensor, file: u64) fails { h3graph.Problem } {
     if g.has(name) && g.shape(name)? != t.shape { fail h3graph.Problem { message: "patch shape mismatch for $name" } }
     g.tensors.insert(name.clone(), h3graph.Tensor { shape: t.shape.clone(), dtype: t.dtype.clone(), file, offset: t.offset, bytes: t.length })
 }
