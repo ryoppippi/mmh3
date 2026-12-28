@@ -1,0 +1,43 @@
+{
+  "hardware": "Apple M5 Max, 128 GiB, shared with other CPU and GPU workloads, MMH3_READ_WORKERS=2. No filtering. These trials are sequential, so the load can vary by build.",
+  "commands": "Start one new server for each workload and build with server --listen 127.0.0.1:PORT --models models --jobs DIR. Send three sequential multipart requests to each instance, with the prompt and seed shown below.",
+  "requests": "A letter identifies a prompt, the digit is the seed. The second request changes only the seed. The third changes the prompt and resets the seed. The jobs use a different output for every request.",
+  "prompts": {
+    "a": "A small bright red wooden boat drifts down a calm river under a stone bridge. The camera slowly tracks the boat from the bank. Sunlight glitters on the ripples. Only splashing water and birds chirping are audible.",
+    "b": "A wide view of a blue bicycle with silver spokes resting beside a pale plaster wall. Fig leaves rustle in the soft warm wind and the bells of a distant church ring.",
+    "c": "A small bright red wooden boat is tied to a weathered oak jetty on a quiet river by a stone bridge. The bow bears the neatly painted word ALBA in white. The soft early morning sun lights the ropes and the rippling reflections of the arches. A realistic colour photograph, detailed wood grain, calm composition."
+  },
+  "video": {
+    "endpoint": "/v1/generations",
+    "requests": [
+      "a1",
+      "a2",
+      "b1"
+    ],
+    "fields": {
+      "width": 640,
+      "height": 384,
+      "frames": 73,
+      "steps": 2,
+      "attention": "sol",
+      "schedule": "pih3",
+      "dwd": "minimax_h3_pih3_2step_dwd.safetensors",
+      "sparse-start": 0
+    }
+  },
+  "image": {
+    "endpoint": "/v1/images",
+    "requests": [
+      "c1",
+      "c2",
+      "b1"
+    ],
+    "fields": {
+      "width": 2048,
+      "height": 2048
+    }
+  },
+  "response_s": "Time from local submission to terminal server-sent event, excluding download. Job time comes from the service. CPU and GPU counters concern other work observed during the request. Swap is the system-wide change.",
+  "streams": "All video frames decoded from MP4 and hashed as YUV420p, images as RGB24. Audio is the decoded float32 PCM from the AAC track. The Rust builds use rusty_aac and the Blood build uses AVAssetWriter.",
+  "aac": "For host-aac.csv, m = master, r = Rust and b = Blood. Both channels compared with the master NUT float32 PCM for the first 97,333 stereo samples per channel at 32 kHz (the 73-frame clip duration). No alignment search, padding or gain changes. SNR is 10 log10 of original energy divided by squared error. This measures waveform fidelity only."
+}
