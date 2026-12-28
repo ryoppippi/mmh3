@@ -25,6 +25,25 @@ priv fn read_checkpoint(d: h3gpu.Device, files: h3gpu.Files, file: u64, bytes: u
     }
 }
 
+priv fn check_submissions(d: h3gpu.Device, path: str, bytes: u64)
+    needs { std.sys.Fs, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError } {
+    let weights = h3gpu.Weights.new(d,h3gpu.Files.new())
+    defer h3gpu.Weights.close(move weights)
+    let file = weights.files.add(path)?
+    for (size, batches) in [(4u64,1u64), (bytes,2u64), (bytes,1u64)] {
+        let g = h3graph.Graph.new()
+        let x = g.floats(1,1,[3.0])?
+        let y = g.add(x,x)?
+        let _ = g.bind(1,size/4,size,.Checkpoint { file,offset: 0,key: "matrix" })?
+        let z = g.add(y,y)?
+        let before = d.stats()
+        let row = weights.execute(d,g,Map.new(),[z])?
+        assert row[0][0] == 12.0
+        let after = d.stats()
+        assert after[0] == before[0] + batches
+    }
+}
+
 priv fn check_pool(d: h3gpu.Device) needs { std.sys.Fs, std.sys.Env, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
     fails { h3graph.Problem, std.sys.IoError } {
     let tmp = std.r#test.TempDir.with_prefix("mmh3-reads")?
@@ -35,6 +54,7 @@ priv fn check_pool(d: h3gpu.Device) needs { std.sys.Fs, std.sys.Env, h3gpu.Disk,
     std.bytes.store_u32_le_slice(mut data,bytes-4,0x3f800000)
     std.bytes.store_u32_le_slice(mut data,2*bytes-8,0x40000000)
     std.sys.Fs.write(path,data)?
+    check_submissions(d,path,bytes)?
     let files = h3gpu.Files.new()
     let weights = h3gpu.Weights.new(d,move files)
     defer h3gpu.Weights.close(move weights)

@@ -7,6 +7,7 @@ pub extern service Gpu {
     fn supports(ctx: u64) -> bool = "mmh3_gpu_supports_tensor_ops"
     fn storage(buf: u64, size: u64) -> u64 = "mmh3_gpu_storage"
     fn mark_weight(buf: u64) = "mmh3_gpu_mark_weight"
+    fn submit(ctx: u64) -> i32 = "mmh3_gpu_submit"
     fn sync(ctx: u64) -> i32 = "mmh3_gpu_synchronize"
     fn memory(@ptr mut counts: [u64]) -> i32 = "mmh3_gpu_memory_info"
     fn stats(ctx: u64, @ptr mut counts: [u64]) = "mmh3_gpu_stats"

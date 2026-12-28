@@ -17,6 +17,9 @@ public func gpuDestroy(_ ctx: UnsafeMutableRawPointer) { metalDestroy(ctx) }
 @_cdecl("mmh3_gpu_supports_tensor_ops")
 public func gpuFast(_ ctx: UnsafeMutableRawPointer) -> Bool { metalSupportsTensorOps(ctx) }
 
+@_cdecl("mmh3_gpu_submit")
+public func gpuSubmit(_ ctx: UnsafeMutableRawPointer) -> Int32 { metalSubmit(ctx) }
+
 @_cdecl("mmh3_gpu_synchronize")
 public func gpuSync(_ ctx: UnsafeMutableRawPointer) -> Int32 { metalSynchronize(ctx) }
 
