@@ -47,6 +47,7 @@ fn Cache.weight(mut c: Cache, d: Device, files: Files, id: u64, offset: u64, byt
     let h = load(d, files, id, offset, bytes, key)?
     c.reads += bytes
     if c.bytes <= limit && bytes <= limit - c.bytes {
+        Gpu.mark_weight(h)
         c.buffers.insert(span, h)
         c.bytes += bytes
         return (h, true)

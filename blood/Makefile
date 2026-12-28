@@ -54,7 +54,7 @@ $(OUT) $(GPU)/lib:
 
 ifeq ($(shell uname -s),Darwin)
 .PHONY: metal-test
-metal-test: | $(OUT)
+metal-test: probe | $(OUT)
 	xcrun swiftc -target "$(shell uname -m)-apple-macosx15.0" -parse-as-library -O \
 	    $(METAL)/native/runtime.swift $(GPU)/storage.swift $(GPU)/tests/StorageLifetime.swift \
 	    -o "$(OUT)/storage-lifetime"
