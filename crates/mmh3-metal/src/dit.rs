@@ -1051,13 +1051,9 @@ impl MetalDit {
         // MPS may change the reduction order with the number of rows. Keep each
         // seed's original product shape unless every joint projection is packed.
         let packed = || {
-            matches!(
-                w.linear_precision,
-                crate::LinearPrecision::Int8 | crate::LinearPrecision::Fp16
-            ) && (0..c.layers).all(|layer| {
+            (0..c.layers).all(|layer| {
                 let packed = |part: &str| {
-                    let name = format!("blocks.{layer}.{part}");
-                    w.is_int8(&name) && !w.adapter_reads_rows(&name)
+                    w.can_stack_rows(&format!("blocks.{layer}.{part}"), layout.len() * count)
                 };
                 ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"]
                     .into_iter()

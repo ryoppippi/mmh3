@@ -25,6 +25,16 @@ enum Routing {
     Vsa { prefix_tiles: usize, kept: usize },
 }
 
+// The matrix-unit kernels form signed offsets. The FP32 kernel indexes with uint.
+fn fits_rows(tokens: usize, heads: usize, windows: usize, half: bool) -> bool {
+    let limit = if half {
+        i32::MAX as usize
+    } else {
+        u32::MAX as usize
+    };
+    heads != 0 && windows != 0 && tokens != 0 && tokens <= limit / HEAD / heads / windows
+}
+
 struct Window {
     starts: Buffer,
     routed: Buffer,
@@ -132,13 +142,8 @@ impl SparsePass {
         windows: usize,
     ) -> Result<Self> {
         let tiles = starts.len();
-        if tiles == 0 || heads == 0 || windows == 0 || tokens == 0 {
-            return Err(Error::new("sparse attention over nothing".into()));
-        }
-        if tokens > i32::MAX as usize / HEAD / heads / windows {
-            return Err(Error::new(
-                "sparse attention exceeds signed matrix extents".into(),
-            ));
+        if tiles == 0 || !fits_rows(tokens, heads, windows, false) {
+            return Err(Error::new("invalid sparse attention dimensions".into()));
         }
         if tiles > MAX_TILES {
             return Err(Error::new(format!(
@@ -190,6 +195,7 @@ impl SparsePass {
     pub fn attend(&self, inputs: &AttentionInputs, gate: Option<&Array>) -> Result<Array> {
         let width = self.heads * HEAD;
         if inputs.rows != self.tokens * self.windows.len()
+            || !fits_rows(self.tokens, self.heads, self.windows.len(), inputs.half)
             || inputs.heads != self.heads
             || inputs.dim != HEAD
             || gate.is_some_and(|gate| gate.shape() != [inputs.rows, width])
@@ -535,6 +541,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sparse_row_bounds_follow_the_kernel_precision() {
+        let tokens = 1 << 17;
+        assert!(fits_rows(tokens, 128, 1, false));
+        assert!(!fits_rows(tokens, 128, 1, true));
+        assert!(fits_rows(tokens - 1, 64, 2, true));
+        assert!(!fits_rows(tokens, 64, 2, true));
+        assert!(!fits_rows(tokens, 128, 2, false));
     }
 
     #[test]
