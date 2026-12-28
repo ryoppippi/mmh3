@@ -419,7 +419,7 @@ impl Device {
     fn read_weight(&self, file: &SafeTensors, info: &TensorInfo) -> Result<Buffer> {
         let size = info.byte_count();
         let buffer = self.alloc(size, None)?;
-        // SAFETY: this allocation has no other owner and has not been submitted to the GPU.
+        // SAFETY: this allocation has no other owner or pending GPU work, even on a pool hit.
         let storage = unsafe { mmh3_metal_storage(buffer.0.pointer.as_ptr(), size, true) };
         if storage.is_null() {
             return Err(Error::new("Metal weight storage is unavailable".into()));
