@@ -1,0 +1,106 @@
+{
+  "reference": "63594b5070ac7a83403418362c759aab006e207f",
+  "candidate": "9954d0fd5a14663f512aa9ed70bd8aca2a5cdb75",
+  "platform": "Apple M5 Max, release, metal,server, MMH3_READ_WORKERS=2",
+  "PDMD_arguments": [
+    "image",
+    "--width",
+    "2048",
+    "--height",
+    "2048",
+    "--steps",
+    "3",
+    "--lora",
+    "minimax_h3_pdmd_2step_lora_rank128_bf16.safetensors",
+    "--draft-steps",
+    "3",
+    "--renoise-sigma",
+    "0.5",
+    "--latent-upscaler",
+    "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
+    "--attention",
+    "sol",
+    "--models",
+    "models",
+    "--prompt",
+    "A small bright red wooden boat is tied to a weathered oak jetty on a quiet river by a stone bridge. The bow bears the neatly painted word ALBA in white. The soft early morning sun lights the ropes and the rippling reflections of the arches. A realistic colour photograph, detailed wood grain, calm composition.",
+    "--seed",
+    "1",
+    "--out",
+    "out.png"
+  ],
+  "files": "alba-upscaled.png comes from the candidate at seed 1. Other prompts and seed 1 samples use the same decoded data as alba-checks.json.",
+  "cases": {
+    "pd": "PDMD with latent upscaling",
+    "vi": "video in alba-checks.json",
+    "im": "image in alba-checks.json"
+  },
+  "comparisons": "Per case and seed, the following decoded stream SHA-256 values match master and every listed commit.",
+  "matches": [
+    [
+      "pd",
+      1,
+      [
+        "37b8585cc230e7fbc0dc820757dadafd4f703675",
+        "8351e8044e8bc5378e9da6bfb06c31ee7be2d037",
+        "a13263f6933e73e83d440608ac236422410edd66",
+        "9954d0fd5a14663f512aa9ed70bd8aca2a5cdb75"
+      ],
+      [
+        "32049f773983ee8d39af4c41035d006b77652c14d4afce1cfaaf5cb6636c2012"
+      ]
+    ],
+    [
+      "pd",
+      2,
+      [
+        "9954d0fd5a14663f512aa9ed70bd8aca2a5cdb75"
+      ],
+      [
+        "06443ff714f8d7110d86584130ba248cf4c4f86f047db06e34df585317d289a1"
+      ]
+    ],
+    [
+      "im",
+      1,
+      [
+        "9954d0fd5a14663f512aa9ed70bd8aca2a5cdb75"
+      ],
+      [
+        "b722bcffc5cd0106dc4af246b424896a6aa3daabea37d5919e7d86587de2bc5b"
+      ]
+    ],
+    [
+      "im",
+      2,
+      [
+        "9954d0fd5a14663f512aa9ed70bd8aca2a5cdb75"
+      ],
+      [
+        "c2082bdd77b32ff69c2e777cc3dd8626635268dca113f7e9489131510835a81b"
+      ]
+    ],
+    [
+      "vi",
+      1,
+      [
+        "9954d0fd5a14663f512aa9ed70bd8aca2a5cdb75"
+      ],
+      [
+        "5d78b92f496f86f34fd47f7e2c67eb8cdf18c98b6ebb458f7cb3c5b7fe5d9e28",
+        "d572c2d88f35ebe75262287d18143d2f6d4ea4904fbbce0d7bb3c7a60a49d66e"
+      ]
+    ],
+    [
+      "vi",
+      2,
+      [
+        "9954d0fd5a14663f512aa9ed70bd8aca2a5cdb75"
+      ],
+      [
+        "e58d91838ba13166f518ddf911a6361b835520def1059f9dc11d05fa060ea3be",
+        "8ab46757f23b00571a0853a8f078b54c6ca233144e83f6fcce3cb843d0838ad7"
+      ]
+    ]
+  ]
+}
