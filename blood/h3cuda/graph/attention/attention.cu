@@ -1,8 +1,8 @@
-#include <cuda_runtime.h>
-#include <cuda_fp16.h>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
 namespace {
 struct Attention {
@@ -41,8 +41,7 @@ __device__ int dot4(int a, int b) {
 
 // Eight neighbouring queries share the K/V cache lines. Each warp owns a row,
 // so short tiles can retire whole warps without a block barrier.
-template<int D, bool Quant, bool Sparse>
-__global__ void attention_rows(Attention a) {
+template <int D, bool Quant, bool Sparse> __global__ void attention_rows(Attention a) {
     constexpr int parts = D / 32;
     const unsigned lane = threadIdx.x % 32;
     const unsigned local = blockIdx.y * 8 + threadIdx.x / 32;
@@ -51,13 +50,15 @@ __global__ void attention_rows(Attention a) {
     unsigned head, limit = 0;
     if constexpr (Sparse) {
         const unsigned tile = g % a.tiles;
-        if (local >= a.lengths[tile]) return;
+        if (local >= a.lengths[tile])
+            return;
         head = g / a.tiles;
         query = (size_t(a.starts[tile]) + local) * a.heads + head;
     } else {
         const unsigned blocks = 1 + (a.rows - 1) / 64;
         const unsigned row = (g % blocks) * 64 + local;
-        if (row >= a.rows) return;
+        if (row >= a.rows)
+            return;
         head = g / blocks % a.heads;
         const size_t window = g / blocks / a.heads;
         query = (window * a.rows + row) * a.heads + head;
@@ -77,9 +78,11 @@ __global__ void attention_rows(Attention a) {
         for (int i = 0; i < parts; ++i) {
             const unsigned d = i * 32 + lane;
             q[i] = __half2float(a.q[query * D + d]);
-            if (a.sol) offset += q[i] * a.mean[head * D + d];
+            if (a.sol)
+                offset += q[i] * a.mean[head * D + d];
         }
-        if (a.sol) offset = warp_sum(offset) * a.scale;
+        if (a.sol)
+            offset = warp_sum(offset) * a.scale;
     }
 
     float reference = -INFINITY, total = 0;
@@ -95,7 +98,8 @@ __global__ void attention_rows(Attention a) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 scores[j] = -INFINITY;
-                if (base + j >= limit) continue;
+                if (base + j >= limit)
+                    continue;
                 const size_t key = first_key + (base + j) * a.kv_heads;
                 float score = 0;
                 if constexpr (Quant) {
@@ -114,10 +118,12 @@ __global__ void attention_rows(Attention a) {
             reference = maximum;
             total *= correction;
 #pragma unroll
-            for (int i = 0; i < parts; ++i) out[i] *= correction;
+            for (int i = 0; i < parts; ++i)
+                out[i] *= correction;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                if (base + j >= limit) continue;
+                if (base + j >= limit)
+                    continue;
                 const size_t key = first_key + (base + j) * a.kv_heads;
                 const float weight = exp2f(scores[j] - maximum);
                 total += weight;
@@ -144,31 +150,35 @@ __global__ void attention_rows(Attention a) {
         const unsigned d = i * 32 + lane;
         const size_t index = query * D + d;
         float value = out[i] * inverse;
-        if (a.gated) value += a.gate[index] * a.tails[tail + d];
+        if (a.gated)
+            value += a.gate[index] * a.tails[tail + d];
         a.out[index] = value;
     }
 }
-}
+} // namespace
 
 cudaError_t launch_attention(const char *name, void *const *b, size_t n, const uint32_t *p,
                              size_t np, uint64_t count, unsigned group, bool groups,
                              cudaStream_t stream) {
-    if (!name) return cudaErrorInvalidValue;
+    if (!name)
+        return cudaErrorInvalidValue;
     const bool sparse8 = !std::strcmp(name, "mpp_sparse_attention_int8_128");
     const bool sparse = sparse8 || !std::strcmp(name, "mpp_sparse_attention_128");
     const bool quant = sparse8 || !std::strcmp(name, "mpp_attention_int8_128");
     const bool unmasked64 = !std::strcmp(name, "mpp_attention_unmasked_64");
     const bool unmasked = unmasked64 || !std::strcmp(name, "mpp_attention_unmasked_128");
-    const unsigned dim = (unmasked64 || !std::strcmp(name, "mpp_attention_64")) ? 64 :
-                         !std::strcmp(name, "mpp_attention_96") ? 96 : 128;
+    const unsigned dim = (unmasked64 || !std::strcmp(name, "mpp_attention_64")) ? 64
+                         : !std::strcmp(name, "mpp_attention_96")               ? 96
+                                                                                : 128;
     if (dim == 128 && !sparse && !quant && !unmasked && std::strcmp(name, "mpp_attention_128"))
         return cudaErrorNotSupported;
     const size_t buffers = sparse ? 11 : 4;
-    if (!groups || group != 128 || !count || count > 0x7fffffff ||
-        !p || !b || np != (sparse ? 5u : 6u) + quant || n != buffers + 3 * quant ||
-        !p[0] || !p[1]) return cudaErrorInvalidValue;
+    if (!groups || group != 128 || !count || count > 0x7fffffff || !p || !b ||
+        np != (sparse ? 5u : 6u) + quant || n != buffers + 3 * quant || !p[0] || !p[1])
+        return cudaErrorInvalidValue;
     for (size_t i = 0; i < n; ++i)
-        if (!b[i]) return cudaErrorInvalidValue;
+        if (!b[i])
+            return cudaErrorInvalidValue;
 
     Attention a{};
     a.q = static_cast<const half *>(b[0]);
@@ -184,8 +194,8 @@ cudaError_t launch_attention(const char *name, void *const *b, size_t n, const u
     }
     const dim3 grid(unsigned(count), 8);
     if (sparse) {
-        if (count != uint64_t(p[0]) * p[1] || p[2] > 1 || p[3] > p[2] ||
-            (quant && !p[5])) return cudaErrorInvalidValue;
+        if (count != uint64_t(p[0]) * p[1] || p[2] > 1 || p[3] > p[2] || (quant && !p[5]))
+            return cudaErrorInvalidValue;
         a.tiles = p[0];
         a.kv_heads = a.heads;
         a.sol = p[2] == 0;
@@ -198,8 +208,10 @@ cudaError_t launch_attention(const char *name, void *const *b, size_t n, const u
         a.tails = static_cast<const float *>(b[8]);
         a.mean = static_cast<const float *>(b[9]);
         a.gate = static_cast<const float *>(b[10]);
-        if (quant) attention_rows<128, true, true><<<grid, 256, 0, stream>>>(a);
-        else attention_rows<128, false, true><<<grid, 256, 0, stream>>>(a);
+        if (quant)
+            attention_rows<128, true, true><<<grid, 256, 0, stream>>>(a);
+        else
+            attention_rows<128, false, true><<<grid, 256, 0, stream>>>(a);
     } else {
         a.keys = p[0];
         a.kv_heads = p[2];
@@ -211,10 +223,14 @@ cudaError_t launch_attention(const char *name, void *const *b, size_t n, const u
         const uint64_t per_window = uint64_t(a.heads) * (1 + (a.rows - 1) / 64);
         if (count % per_window || (quant && count / per_window * a.rows != p[6]))
             return cudaErrorInvalidValue;
-        if (quant) attention_rows<128, true, false><<<grid, 256, 0, stream>>>(a);
-        else if (dim == 64) attention_rows<64, false, false><<<grid, 256, 0, stream>>>(a);
-        else if (dim == 96) attention_rows<96, false, false><<<grid, 256, 0, stream>>>(a);
-        else attention_rows<128, false, false><<<grid, 256, 0, stream>>>(a);
+        if (quant)
+            attention_rows<128, true, false><<<grid, 256, 0, stream>>>(a);
+        else if (dim == 64)
+            attention_rows<64, false, false><<<grid, 256, 0, stream>>>(a);
+        else if (dim == 96)
+            attention_rows<96, false, false><<<grid, 256, 0, stream>>>(a);
+        else
+            attention_rows<128, false, false><<<grid, 256, 0, stream>>>(a);
     }
     return cudaGetLastError();
 }

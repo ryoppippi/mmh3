@@ -1,9 +1,9 @@
-#include <float.h>
-#include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <float.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
-#include <math.h>
 
 namespace {
 using uchar = unsigned char;
@@ -17,23 +17,16 @@ struct Arguments {
     uint count;
 };
 
-template<class T>
-__device__ T clamp(T x, T lo, T hi) { return min(max(x, lo), hi); }
+template <class T> __device__ T clamp(T x, T lo, T hi) { return min(max(x, lo), hi); }
 
-__device__ float2 operator*(float2 a, float b) {
-    return make_float2(a.x * b, a.y * b);
-}
-__device__ float2 operator+(float2 a, float2 b) {
-    return make_float2(a.x + b.x, a.y + b.y);
-}
+__device__ float2 operator*(float2 a, float b) { return make_float2(a.x * b, a.y * b); }
+__device__ float2 operator+(float2 a, float2 b) { return make_float2(a.x + b.x, a.y + b.y); }
 
-template<class T>
-__device__ T simd_shuffle_xor(T x, uint mask) {
+template <class T> __device__ T simd_shuffle_xor(T x, uint mask) {
     return __shfl_xor_sync(0xffffffffu, x, mask);
 }
 
-template<class T>
-__device__ T simd_sum(T x) {
+template <class T> __device__ T simd_sum(T x) {
     for (int d = 16; d; d >>= 1)
         x += simd_shuffle_xor(x, d);
     return x;

@@ -12,9 +12,9 @@ int main() {
         planar.push_back(uint8_t(i));
     Bytes pitched(6 * 6, 255);
     nv12(planar.data(), 4, 4, 2, 1, 6, pitched);
-    assert(pitched == Bytes({0, 1, 2, 3, 255, 255, 4, 5, 6, 7, 255, 255,
-                             8, 9, 10, 11, 255, 255, 12, 13, 14, 15, 255, 255,
-                             16, 20, 17, 21, 255, 255, 18, 22, 19, 23, 255, 255}));
+    assert(pitched ==
+           Bytes({0,  1,  2,  3,  255, 255, 4,  5,  6,  7,  255, 255, 8,  9,  10, 11, 255, 255,
+                  12, 13, 14, 15, 255, 255, 16, 20, 17, 21, 255, 255, 18, 22, 19, 23, 255, 255}));
     auto clip = new Clip{2, 2, 1, 0, {{63, 63, 63, 63, 102, 240}}, {.3f, -.2f}};
     auto handle = reinterpret_cast<uint64_t>(clip);
     float values[12]{};

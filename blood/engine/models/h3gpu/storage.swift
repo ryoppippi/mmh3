@@ -65,7 +65,9 @@ public func gpuFree(_ ctx: UnsafeMutableRawPointer, _ buf: UnsafeMutableRawPoint
 
 @_cdecl("mmh3_gpu_write")
 public func gpuWrite(_ buffer: UnsafeMutableRawPointer, _ data: UnsafeRawPointer, _ count: Int) -> Int32 {
-    guard let dest = gpuStorage(buffer, count) else { return -1 }
+    guard let dest = gpuStorage(buffer, count) else {
+        return -1
+    }
     dest.copyMemory(from: data, byteCount: count)
     return 0
 }
@@ -88,9 +90,13 @@ public func gpuDispatch(
 // Opt-in: cached checkpoint pages occupy unified memory next to their copy on the GPU.
 @_cdecl("mmh3_gpu_set_nocache")
 public func gpuSetNoCache(_ fd: Int32) {
-    guard let raw = getenv("MMH3_NOCACHE") else { return }
+    guard let raw = getenv("MMH3_NOCACHE") else {
+        return
+    }
     let value = String(cString: raw)
-    guard !value.isEmpty, value != "0" else { return }
+    guard !value.isEmpty, value != "0" else {
+        return
+    }
     _ = fcntl(fd, F_NOCACHE, 1)
 }
 
