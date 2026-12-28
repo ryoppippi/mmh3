@@ -1,0 +1,46 @@
+{
+  "host": "Apple M5 Max, 128 GiB, Metal, shared with other CPU work. Each video was generated in a fresh Rust CLI process.",
+  "workload": [
+    "generate",
+    "--width",
+    "640",
+    "--height",
+    "384",
+    "--frames",
+    "73",
+    "--steps",
+    "2",
+    "--schedule",
+    "pih3",
+    "--attention",
+    "sol",
+    "--sparse-start",
+    "0",
+    "--dwd",
+    "minimax_h3_pih3_2step_dwd.safetensors",
+    "--prompt",
+    "A small bright red wooden boat drifts down a calm river under a stone bridge. The camera slowly tracks the boat from the bank. Sunlight glitters on the ripples. Only splashing water and birds chirping are audible.",
+    "--ffmpeg",
+    "-loglevel",
+    "error",
+    "-c:v",
+    "rawvideo",
+    "-threads",
+    "1",
+    "-c:a",
+    "pcm_f32le",
+    "-f",
+    "nut"
+  ],
+  "reader-sweep.csv": {
+    "timing": "Rotating starting order across five trials. Wall time includes load and output, excluding independent comparison. Process CPU sums user and system time across threads. Other CPU estimates how much of total CPU capacity was busy after subtracting that process.",
+    "cache": "MMH3_USE_PAGE_CACHE=0 requests F_NOCACHE and does not evict the system cache. d586828 has the previous reader limited to eight. c1d3764 sets MMH3_READ_WORKERS for each row.",
+    "comparison": "Every video and audio stream matched the corresponding seed rendered by 63594b5 in matched-readers.csv. Seeds 1 and 2 recur."
+  },
+  "read-tensor.csv": {
+    "input": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+    "previous": "4e62315",
+    "candidate": "c1d3764",
+    "timing": "Compile read-tensor.rs with rustc --edition 2024 -Copt-level=3 and the corresponding mmh3-core libraries as --extern previous and --extern candidate. Set MMH3_USE_PAGE_CACHE=1 and MMH3_READ_WORKERS=8. Pass the input path. Warm one read per revision and size. Alternate order over ten pairs. Divide nanoseconds by reads for time per tensor. Each timed batch checks the final buffer against the source outside timing. This excludes Metal and all model inference."
+  }
+}
