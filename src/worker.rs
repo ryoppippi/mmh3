@@ -3950,6 +3950,42 @@ fn session_dit<'a>(
     Ok(kept.keep_dit(wanted, dit))
 }
 
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn session_shard(
+    rank: usize,
+    ranks: usize,
+    spans: &[worker::ShardSpan],
+    tokens: usize,
+    heads: usize,
+    text: usize,
+) -> Result<Shard, Box<dyn Error>> {
+    if rank >= ranks || ranks > heads {
+        return Err(format!("invalid worker rank {rank} of {ranks}").into());
+    }
+    // Leaders without measurements send an empty table for an even split.
+    let shard = if spans.is_empty() {
+        Shard::even(rank, ranks, tokens, heads, 1)
+    } else {
+        let span = |pair: [u32; 2]| pair[0] as usize..pair[1] as usize;
+        Shard {
+            rank,
+            tokens: spans.iter().map(|part| span(part.tokens)).collect(),
+            heads: spans.iter().map(|part| span(part.heads)).collect(),
+        }
+    };
+    if shard.ranks() != ranks
+        || !shard.covers(tokens, heads)
+        || shard.tokens.iter().any(std::ops::Range::is_empty)
+        || shard.tokens[0].end < text
+    {
+        return Err(format!(
+            "invalid worker partition of {tokens} tokens and {heads} heads across {ranks} ranks"
+        )
+        .into());
+    }
+    Ok(shard)
+}
+
 /// A rank that is not the leader, running its share of every step until the leader closes the
 /// session. It holds the DiT and the registered regions for the whole run.
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -4015,40 +4051,14 @@ fn serve_shard(
     if open.ranks > 1 {
         accept_sparse_attention(dit, sparse.as_ref())?;
     }
-    // The cuts the leader worked out, since it is the only rank that knows what every machine can
-    // do. An empty table is an even share, which is what a leader that measured nothing sends.
-    if open.rank >= open.ranks || open.ranks as usize > dit.config().heads {
-        return Err(format!("invalid worker rank {} of {}", open.rank, open.ranks).into());
-    }
-    let shard = if open.shard.is_empty() {
-        Shard::even(
-            open.rank as usize,
-            open.ranks as usize,
-            tokens,
-            dit.config().heads,
-            1,
-        )
-    } else {
-        let span = |pair: [u32; 2]| pair[0] as usize..pair[1] as usize;
-        let shard = Shard {
-            rank: open.rank as usize,
-            tokens: open.shard.iter().map(|part| span(part.tokens)).collect(),
-            heads: open.shard.iter().map(|part| span(part.heads)).collect(),
-        };
-        if shard.ranks() != open.ranks as usize
-            || shard.tokens.last().map(|part| part.end) != Some(tokens)
-            || shard.heads.last().map(|part| part.end) != Some(dit.config().heads)
-        {
-            return Err(format!(
-                "a leader cut {tokens} tokens and {} heads into {:?} and {:?}",
-                dit.config().heads,
-                shard.tokens,
-                shard.heads
-            )
-            .into());
-        }
-        shard
-    };
+    let shard = session_shard(
+        open.rank as usize,
+        open.ranks as usize,
+        &open.shard,
+        tokens,
+        dit.config().heads,
+        context_tokens,
+    )?;
     let gated = dit.has_vsa_gates();
     // Once the worker sends SessionReady the leader depends on it for every step.
     #[cfg(feature = "metal")]
@@ -4610,6 +4620,39 @@ pub fn describe_timing(
 mod tests {
     use super::{SPEED_HEADER, kept_speed, with_speed};
     use mmh3_core::worker::{PeerLink, RDMA_ADDRESS_BYTES, Speed};
+
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[test]
+    fn a_session_checks_the_partition_before_reading_rank_weights() {
+        use mmh3_core::worker::ShardSpan;
+        let accept = |rank, ranks, spans: &[ShardSpan]| {
+            super::session_shard(rank, ranks, spans, 16, 8, 4).is_ok()
+        };
+        assert!(accept(0, 1, &[]));
+        assert!(accept(1, 2, &[]));
+        assert!(!accept(0, 0, &[]));
+        assert!(!accept(2, 2, &[]));
+        assert!(!accept(0, 9, &[]));
+        let cuts = [
+            ShardSpan {
+                tokens: [0, 6],
+                heads: [0, 5],
+            },
+            ShardSpan {
+                tokens: [6, 16],
+                heads: [5, 8],
+            },
+        ];
+        assert!(accept(1, 2, &cuts));
+        assert!(!accept(0, 1, &cuts));
+        assert!(!accept(0, 1, &cuts[1..]));
+        for end in [0, 2, 16] {
+            let mut invalid = cuts;
+            invalid[0].tokens[1] = end;
+            invalid[1].tokens[0] = end;
+            assert!(!accept(0, 2, &invalid));
+        }
+    }
 
     #[test]
     fn samples_the_checkpoint_that_supplied_the_header() {

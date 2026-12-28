@@ -769,6 +769,14 @@ fn a_worker_reads_its_heads_and_can_switch_to_the_other_half_or_all_heads() {
     };
     let patch = write_checkpoint(
         &[
+            Stored {
+                name: "diffusion_model.blocks.0.attn.qkv_proj.weight".into(),
+                dtype: DType::I8,
+                shape: vec![outputs, cols],
+                bytes: (0..outputs * cols)
+                    .map(|i| ((i * 41 + i / 23) % 251) as u8)
+                    .collect(),
+            },
             tensor("weight_scale", vec![outputs]),
             tensor("bias", vec![outputs]),
             tensor("lora_A.weight", vec![16, cols]),
@@ -798,11 +806,22 @@ fn a_worker_reads_its_heads_and_can_switch_to_the_other_half_or_all_heads() {
             );
         }
         for bad in [0..0, 1..3] {
-            assert!(worker.prepare_rank(tokens, bad, &mut || false).is_err());
+            assert!(
+                worker
+                    .prepare_rank(tokens, bad.clone(), &mut || false)
+                    .is_err()
+            );
+            assert!(whole.prepare_rank(tokens, bad, &mut || false).is_err());
         }
         assert_eq!(
             project(&worker, 0..1).unwrap(),
             project(&whole, 0..1).unwrap()
+        );
+        let inputs = image_inputs(0.75);
+        let local = worker.forward(&inputs, &[], None).unwrap();
+        assert_eq!(
+            local.video,
+            whole.forward(&inputs, &[], None).unwrap().video
         );
         worker.prepare_worker(tokens, &mut || false).unwrap();
         assert_eq!(

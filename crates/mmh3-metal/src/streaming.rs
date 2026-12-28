@@ -115,6 +115,9 @@ impl Drop for Loader {
 struct Projections {
     first: usize,
     full: Vec<Unit>,
+    // A whole block retained from a previous session can supply any range
+    // until eviction. Both parts still refer to the same original region.
+    joined: Vec<bool>,
     rows: Option<[Range<usize>; 3]>,
 }
 
@@ -252,8 +255,6 @@ impl Stream {
         let count = self.give_up.len();
         let full = match &self.projections {
             Some(p) => &p.full[..],
-            // A full model already in memory can gather any rank's rows on the device.
-            None if self.loaded[first..].contains(&true) => return Ok(()),
             None => &self.units[first..],
         };
         let mut extra = Vec::with_capacity(full.len());
@@ -276,7 +277,7 @@ impl Stream {
         }
         if let Some(plan) = &mut self.projections {
             plan.rows = rows;
-            self.kept[count..].fill(false);
+            self.kept[count..].copy_from_slice(&plan.joined);
             self.unload_unkept(weights);
             self.units.truncate(count);
         } else {
@@ -288,11 +289,17 @@ impl Stream {
                 }
                 self.units.push(rest);
             }
-            self.projections = Some(Projections { first, full, rows });
+            let joined = self.loaded[first..].to_vec();
+            self.kept.extend_from_slice(&joined);
+            self.loaded.extend_from_slice(&joined);
+            self.projections = Some(Projections {
+                first,
+                full,
+                joined,
+                rows,
+            });
         }
         self.units.extend(extra);
-        self.kept.resize(self.units.len(), false);
-        self.loaded.resize(self.units.len(), false);
         self.clear_regions();
         self.settled = None;
         Ok(())
@@ -327,6 +334,32 @@ impl Stream {
                 *loaded = false;
             }
         }
+        if let Some(plan) = &mut self.projections {
+            for (joined, &loaded) in plan.joined.iter_mut().zip(&self.loaded[plan.first..]) {
+                *joined &= loaded;
+            }
+        }
+    }
+
+    fn charged(&self, part: usize) -> Option<&Unit> {
+        if let Some(p) = &self.projections {
+            let count = self.give_up.len();
+            if part >= count {
+                if p.joined[part - count] {
+                    return None;
+                }
+            } else if part >= p.first && p.joined[part - p.first] {
+                return Some(&p.full[part - p.first]);
+            }
+        }
+        Some(&self.units[part])
+    }
+
+    fn total(&self) -> usize {
+        (0..self.units.len())
+            .filter_map(|i| self.charged(i))
+            .map(Unit::bytes)
+            .sum()
     }
 
     fn largest(&self) -> usize {
@@ -408,7 +441,9 @@ impl Stream {
         if self.settled.is_some_and(|settled| settled >= work) {
             return Ok(());
         }
-        self.plan(weights, work, &mut || false)
+        self.plan(weights, work, &mut || false)?;
+        self.settled = Some(work);
+        Ok(())
     }
 
     /// A worker can still refuse the session until it announces readiness. If the
@@ -428,6 +463,7 @@ impl Stream {
                 pass.leave(index);
             }
         }
+        self.settled = Some(work);
         Ok(())
     }
 
@@ -437,19 +473,21 @@ impl Stream {
         work: usize,
         release: &mut dyn FnMut() -> bool,
     ) -> Result<()> {
+        self.settled = None;
         weights.device.synchronize()?;
         self.start()?;
         let room = if self.keeps {
             // The allocation limit counts the tensor bytes, excluding the region's page padding.
             let held = self
-                .units
+                .loaded
                 .iter()
-                .zip(&self.loaded)
+                .enumerate()
                 .filter(|&(_, &loaded)| loaded)
-                .flat_map(|(unit, _)| unit.tensors())
+                .filter_map(|(i, _)| self.charged(i))
+                .flat_map(Unit::tensors)
                 .map(|tensor| tensor.bytes())
                 .sum();
-            let total = self.units.iter().map(Unit::bytes).sum::<usize>();
+            let total = self.total();
             loop {
                 let available = free_bytes()?
                     .saturating_add(held)
@@ -472,12 +510,11 @@ impl Stream {
             self.give_up.len(),
             self.what
         );
-        self.settled = Some(work);
         Ok(())
     }
 
     fn keep_fitting(&mut self, weights: &Weights, room: usize) {
-        if self.keeps && self.units.iter().map(Unit::bytes).sum::<usize>() <= room {
+        if self.keeps && self.total() <= room {
             self.kept.fill(true);
             self.clear_regions();
             return;
@@ -488,7 +525,8 @@ impl Stream {
         for &index in self.give_up.iter().rev() {
             let bytes = self
                 .parts(index)
-                .map(|i| self.units[i].bytes())
+                .filter_map(|i| self.charged(i))
+                .map(Unit::bytes)
                 .sum::<usize>();
             if bytes > room {
                 break;
@@ -573,7 +611,10 @@ impl Pass<'_> {
             .loader
             .as_ref()
             .expect("a pass starts the loader");
-        loader.send(&self.stream.units[index], region)?;
+        if let Err(error) = loader.send(&self.stream.units[index], region) {
+            self.take_back(index, None);
+            return Err(error);
+        }
         self.loading.push_back(index);
         self.next += 1;
         Ok(())
@@ -629,12 +670,13 @@ impl Pass<'_> {
             .as_ref()
             .filter(|_| index >= self.stream.give_up.len())
             .and_then(|p| p.rows.clone());
-        let buffers = Stream::buffers(self.weights, &self.stream.units[index], &region, rows)?;
-        if self.stream.kept[index] {
-            self.stream.loaded[index] = true;
-        } else {
+        let buffers = Stream::buffers(self.weights, &self.stream.units[index], &region, rows);
+        // A failed wrap can still leave earlier buffers referencing the region.
+        if !self.stream.kept[index] {
             self.stream.used.push_back(region);
         }
+        let buffers = buffers?;
+        self.stream.loaded[index] = self.stream.kept[index];
         self.weights.load_unit(buffers);
         self.request()
     }
@@ -709,17 +751,37 @@ mod tests {
             let rows = std::array::from_fn(|i| i * 256 + first..i * 256 + first + 128);
             s.select_rows(&weights, 0, Some(rows), |t| t.name.ends_with(".projection"))
         };
+        let last = count - 1;
+        let unsplit = stream.units[last].bytes();
+        stream.kept[last] = true;
+        {
+            let mut pass = stream.pass(&weights, [last]).unwrap();
+            pass.enter(last).unwrap();
+            pass.leave(last);
+        }
         select(&mut stream, 0).unwrap();
+        assert_eq!(stream.units.len(), 2 * count);
+        let split = stream.units[0].bytes() + stream.units[count].bytes();
+        assert_eq!(stream.total(), last * split + unsplit);
+        assert!(weights.array(&format!("{last}.projection")).is_ok());
         stream.prepare_worker(&weights, 1, &mut || false).unwrap();
         assert!(stream.loaded.iter().all(|&loaded| loaded));
         select(&mut stream, 0).unwrap();
         assert!(stream.loaded.iter().all(|&loaded| loaded));
         select(&mut stream, 128).unwrap();
         assert!(stream.loaded[..count].iter().all(|&loaded| loaded));
-        assert!(stream.loaded[count..].iter().all(|&loaded| !loaded));
+        assert!(
+            stream.loaded[count..count + last]
+                .iter()
+                .all(|&loaded| !loaded)
+        );
+        assert!(stream.loaded[count + last]);
+        assert!(weights.array(&format!("{last}.projection")).is_ok());
         assert!(select(&mut stream, 129).is_err());
         assert_eq!(stream.units[count].tensors()[0].shape, [384, 192]);
         stream.keep_fitting(&weights, 0);
+        assert!(split < unsplit);
+        assert_eq!(stream.total(), count * split);
         for _ in 0..2 {
             let mut pass = stream.pass(&weights, 0..count).unwrap();
             for i in 0..count {
@@ -734,6 +796,54 @@ mod tests {
         }
         stream.prepare_worker(&weights, 1, &mut || false).unwrap();
         assert!(stream.loaded.iter().all(|&loaded| loaded));
+    }
+
+    #[test]
+    fn a_failed_second_buffer_wrap_does_not_exhaust_the_region_pool() {
+        let file = SafeTensors::open(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/dit_tiny.safetensors"
+        )))
+        .unwrap();
+        let weights = Weights::load(&file, "weight.").unwrap();
+        let mut files = Files::default();
+        let info = file.get("weight.blocks.0.norm1.weight").unwrap();
+        let mut block = unit("block");
+        for name in ["norm", "norm2", "part1", "part2"] {
+            block.insert(
+                name,
+                info.dtype,
+                info.shape.clone(),
+                vec![files.piece(&file, info)],
+                Arrangement::Contiguous,
+            );
+        }
+        let mut stream = Stream::new("blocks", files, vec![block], vec![0]);
+        stream
+            .select_rows(&weights, 0, Some([0..32, 64..96, 128..160]), |t| {
+                t.name.starts_with("part")
+            })
+            .unwrap();
+        // The second tensor starts between pages, so Metal refuses its wrap.
+        let mut broken = Unit::new("unaligned");
+        for tensor in stream.units[1].tensors() {
+            copy_tensor(&mut broken, tensor);
+        }
+        let good = std::mem::replace(&mut stream.units[1], broken);
+        for _ in 0..REGIONS + 1 {
+            {
+                let mut pass = stream.pass(&weights, [0]).unwrap();
+                let error = pass.enter(0).unwrap_err();
+                assert!(error.to_string().contains("whole pages"), "{error}");
+            }
+            assert!(weights.array("norm").is_err());
+            assert_eq!(stream.regions, stream.spare.len() + stream.used.len());
+        }
+        assert_eq!(good.bytes(), stream.largest());
+        stream.units[1] = good;
+        let mut pass = stream.pass(&weights, [0]).unwrap();
+        pass.enter(0).unwrap();
+        pass.leave(0);
     }
 
     #[test]
