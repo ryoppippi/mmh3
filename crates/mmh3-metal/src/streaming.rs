@@ -910,11 +910,16 @@ mod tests {
         pass.leave();
     }
 
-    fn context_stream(file: &SafeTensors, count: usize) -> Stream {
-        let info = file.get("input.context").unwrap();
+    fn fixture_stream(file: &SafeTensors, count: usize) -> Stream {
         let mut files = Files::default();
         let units = (0..count)
             .map(|index| {
+                let key = if index == 0 {
+                    "input.context"
+                } else {
+                    "input.audio"
+                };
+                let info = file.get(key).unwrap();
                 let name = format!("block.{index}");
                 let mut block = unit(&name);
                 block.insert(
@@ -952,7 +957,7 @@ mod tests {
             (REGIONS + 1, false, true),
             (REGIONS + 1, true, false),
         ] {
-            let mut stream = context_stream(&file, count);
+            let mut stream = fixture_stream(&file, count);
             stream.keep_fitting(&weights, if keep { stream.total() } else { 0 });
             let mut pass = stream.pass(&weights, 0..count).unwrap();
             pass.enter(0).unwrap();
@@ -963,7 +968,13 @@ mod tests {
             };
             pass.leave();
             pass.enter(1).unwrap();
-            assert_eq!(weights.device.stats().command_buffers > before, submits);
+            assert_eq!(
+                weights.device.stats().command_buffers,
+                before + u64::from(submits)
+            );
+            for index in 2..count {
+                pass.enter(index).unwrap();
+            }
             assert_eq!(doubled.to_f32().unwrap(), expected);
         }
     }
@@ -977,7 +988,7 @@ mod tests {
         .unwrap();
         let weights = Weights::load(&file, "weight.").unwrap();
         let count = REGIONS + 3;
-        let mut stream = context_stream(&file, count);
+        let mut stream = fixture_stream(&file, count);
         let bytes = stream.largest();
 
         // The text refiner runs before the first step has picked the blocks to keep.
