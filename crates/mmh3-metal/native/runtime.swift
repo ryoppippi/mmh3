@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Metal
 import MetalPerformanceShaders
@@ -14,6 +15,107 @@ private func pooled(_ change: Int) {
     poolLock.unlock()
 }
 
+/// What one launch leaves on disk for the next: the fragment layout the probe found and the GPU code
+/// of the pipelines built. Every read and write may fail, which only costs compiling again.
+private struct DiskCache {
+    let directory: URL
+    let probeURL: URL
+    let archiveURL: URL
+
+    /// Nil when MMH3_METAL_CACHE_DIR turns the cache off or there is nowhere to put it.
+    init?(device: MTLDevice, source: String, tensorSource: String) {
+        let environment = ProcessInfo.processInfo.environment
+        func variable(_ name: String) -> String? {
+            environment[name].flatMap { $0.isEmpty ? nil : $0 }
+        }
+
+        let path: String
+        if let chosen = variable("MMH3_METAL_CACHE_DIR") {
+            if ["0", "off", "none"].contains(chosen) {
+                return nil
+            }
+            path = chosen
+        } else if let root = variable("XDG_CACHE_HOME") {
+            path = root + "/mmh3/metal"
+        } else if let home = variable("HOME") {
+            path = home + "/.cache/mmh3/metal"
+        } else {
+            return nil
+        }
+
+        // Each part goes in behind its length, so no two lists of parts hash the same bytes.
+        func key(_ parts: [String]) -> String {
+            var hash = SHA256()
+            for part in ["mmh3-metal-cache-v1"] + parts {
+                hash.update(data: Data("\(part.utf8.count):".utf8))
+                hash.update(data: Data(part.utf8))
+            }
+            return hash.finalize().map { String(format: "%02x", $0) }.joined()
+        }
+
+        let system = [device.name, ProcessInfo.processInfo.operatingSystemVersionString]
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        self.directory = directory
+        probeURL = directory.appendingPathComponent("probe-\(key(system + [fragmentProbe])).txt")
+        archiveURL = directory.appendingPathComponent(
+            "archive-\(key(system + [source, tensorSource])).metallib"
+        )
+    }
+
+    func readLayout() -> FragmentLayout? {
+        switch try? String(contentsOf: probeURL, encoding: .utf8) {
+        case "pairs":
+            return .pairs
+        case "consecutive":
+            return .consecutive
+        default:
+            return nil
+        }
+    }
+
+    /// `.unknown` is not kept, since a probe that failed to run reports it too.
+    func write(_ layout: FragmentLayout) {
+        let text: String
+        switch layout {
+        case .pairs:
+            text = "pairs"
+        case .consecutive:
+            text = "consecutive"
+        case .unknown:
+            return
+        }
+
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? Data(text.utf8).write(to: probeURL, options: .atomic)
+    }
+
+    func loadArchive(device: MTLDevice) -> MTLBinaryArchive? {
+        let descriptor = MTLBinaryArchiveDescriptor()
+        if FileManager.default.fileExists(atPath: archiveURL.path) {
+            descriptor.url = archiveURL
+            if let archive = try? device.makeBinaryArchive(descriptor: descriptor) {
+                return archive
+            }
+            // A damaged or incompatible file gives way to an empty archive, which replaces it.
+            descriptor.url = nil
+        }
+        return try? device.makeBinaryArchive(descriptor: descriptor)
+    }
+
+    /// Renames a finished file into place, so another process never loads half of one.
+    func write(_ archive: MTLBinaryArchive) {
+        let temporary = directory.appendingPathComponent(".archive-\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try archive.serialize(to: temporary)
+            _ = rename(temporary.path, archiveURL.path)
+        } catch {
+            return
+        }
+    }
+}
+
 // One context serves every thread of the process, one thread at a time: its lock is taken for the
 // whole of every call that touches it, since its queue, its pipelines and its batch are one of
 // each. Command buffers retain their inputs until completion. Host reads and foreign-queue exports
@@ -27,7 +129,10 @@ private final class Context {
     let library: MTLLibrary
     let tensorSource: String
     var tensorLibrary: MTLLibrary?
-    lazy var fragmentLayout = probeFragments()
+    let cache: DiskCache?
+    lazy var archive: MTLBinaryArchive? = cache?.loadArchive(device: device)
+    var archiveDirty = false
+    lazy var fragmentLayout: FragmentLayout = findFragmentLayout()
     var pipelines: [String: MTLComputePipelineState] = [:]
     var pending: MTLCommandBuffer?
     var activeEncoder: MTLComputeCommandEncoder?
@@ -71,16 +176,29 @@ private final class Context {
         options.mathMode = .safe
         library = try device.makeLibrary(source: source, options: options)
         name = strdup(device.name)!
+        cache = DiskCache(device: device, source: source, tensorSource: tensorSource)
     }
 
-    /// Where this GPU's cooperative tensors put a lane's elements, found by running `fragmentProbe`
-    /// once. The kernels in matmul.metal keep their fragments in registers in one of two layouts,
-    /// and a GPU that uses neither runs none of them.
-    func probeFragments() -> FragmentLayout {
+    /// Where this GPU's cooperative tensors put a lane's elements. The kernels in matmul.metal keep
+    /// their fragments in registers in one of two layouts, and a GPU that uses neither runs none of
+    /// them.
+    func findFragmentLayout() -> FragmentLayout {
         guard #available(macOS 26.0, *), device.supportsFamily(.apple7) else {
             return .unknown
         }
 
+        if let cached = cache?.readLayout() {
+            return cached
+        }
+
+        let layout = probeFragments()
+        cache?.write(layout)
+        return layout
+    }
+
+    /// Finds the fragment layout by running `fragmentProbe`.
+    @available(macOS 26.0, *)
+    func probeFragments() -> FragmentLayout {
         do {
             let options = MTLCompileOptions()
             options.languageVersion = .version4_0
@@ -117,6 +235,47 @@ private final class Context {
             return [FragmentLayout.consecutive, .pairs].first { $0.matches(values) } ?? .unknown
         } catch {
             return .unknown
+        }
+    }
+
+    /// Builds the pipeline of `function` from the archive's GPU code, adding it there on a miss.
+    func makePipeline(_ function: MTLFunction) throws -> MTLComputePipelineState {
+        guard let archive else {
+            return try device.makeComputePipelineState(function: function)
+        }
+
+        let descriptor = MTLComputePipelineDescriptor()
+        descriptor.computeFunction = function
+        descriptor.binaryArchives = [archive]
+        if let pipeline = try? device.makeComputePipelineState(
+            descriptor: descriptor, options: .failOnBinaryArchiveMiss, reflection: nil
+        ) {
+            return pipeline
+        }
+
+        // Added before the pipeline is built, which can then take the code just compiled.
+        if (try? archive.addComputePipelineFunctions(descriptor: descriptor)) != nil {
+            archiveDirty = true
+        }
+
+        if let pipeline = try? device.makeComputePipelineState(
+            descriptor: descriptor, options: [], reflection: nil
+        ) {
+            return pipeline
+        }
+
+        return try device.makeComputePipelineState(function: function)
+    }
+
+    /// Writes the archive out if it has gained pipelines since it was last written.
+    func persistArchive() {
+        guard archiveDirty, let cache, let archive else {
+            return
+        }
+
+        archiveDirty = false
+        autoreleasepool {
+            cache.write(archive)
         }
     }
 
@@ -194,6 +353,8 @@ private final class Context {
         // Buffers let go of with nothing pending were read by nothing after the last batch.
         reusable.append(contentsOf: retired)
         retired.removeAll(keepingCapacity: true)
+        // A caller may exit without destroying the context, so the archive cannot wait for deinit.
+        persistArchive()
     }
 
     /// Reclaims any already-completed leading in-flight batches without blocking, returning their
@@ -252,6 +413,7 @@ private final class Context {
     deinit {
         // Complete outstanding work even when unwinding an earlier Rust error.
         try? synchronize()
+        persistArchive()
         pooled(-pooledBytes)
         free(name)
     }
@@ -709,7 +871,7 @@ func metalDispatch(
                         throw BridgeError.message("Missing Metal kernel: \(key)")
                     }
 
-                    pipeline = try ctx.device.makeComputePipelineState(function: function)
+                    pipeline = try ctx.makePipeline(function)
                     ctx.pipelines[key] = pipeline
                 }
 
