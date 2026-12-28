@@ -246,14 +246,18 @@ pub fn Weights.decode_output(mut w: Weights, d: Device, file: u64, g: h3graph.Gr
 @derive(Copy)
 enum WeightUse { Sampler, Setup, Independent, Decoder(u64) }
 
-struct Reservation { sampler: u64, setup: u64, streaming: bool }
+struct Reservation { sampler: u64, setup: u64, streaming: bool, media_limit: u64 = std.u64.MAX }
 
 // A single checkpoint span can be bound by several operations. Count it
 // once whether the first binding hits a resident handle or reads the file.
 fn Cache.demand(c: Cache, g: h3graph.Graph, room: u64) -> Option<u64> {
-    if c.bytes > room { return .None }
+    c.demand_from(g,room,c.bytes)
+}
+
+fn Cache.demand_from(c: Cache, g: h3graph.Graph, room: u64, held: u64) -> Option<u64> {
+    if held > room { return .None }
     let missing = Map.new<(u64,u64,u64),bool>()
-    let bytes = c.bytes
+    let bytes = held
     for i in 0..g.ops.len() {
         if g.ops[i] is .Bind { buf, source } && source is .Checkpoint { file, offset, .. } {
             let span = (file,offset,buf.bytes)
@@ -268,24 +272,31 @@ fn Cache.demand(c: Cache, g: h3graph.Graph, room: u64) -> Option<u64> {
 
 fn WeightUse.reservation(usage: WeightUse, sampler: Cache, setup: Cache, media: Cache, g: h3graph.Graph,
     plan: h3graph.Schedule, room: u64, pooled: bool) -> Reservation {
-    if !pooled {
-        let reserve = if usage is .Sampler { std.num.max(plan.traffic,sampler.bytes) } else { sampler.bytes }
-        return Reservation { sampler: reserve, setup: setup.bytes, streaming: false }
-    }
+    let overlap = pooled && plan.reads > 0
     // The sampler can displace setup weights, and both take precedence over decoders.
     // Independent graphs never borrow handles, even when file numbers coincide.
     if usage is .Sampler {
         let wanted = sampler.demand(g,room)
-        return Reservation { sampler: wanted ?? room, setup: setup.bytes, streaming: plan.reads > 0 && wanted is .None }
+        return Reservation { sampler: wanted ?? room, setup: setup.bytes, streaming: overlap && wanted is .None }
     }
     let left = room-std.num.min(room,sampler.bytes)
     if usage is .Setup {
         let wanted = setup.demand(g,left)
-        return Reservation { sampler: sampler.bytes, setup: wanted ?? left, streaming: plan.reads > 0 && wanted is .None }
+        return Reservation { sampler: sampler.bytes, setup: wanted ?? left, streaming: overlap && wanted is .None }
     }
-    let free = left-std.num.min(left,setup.bytes)
-    let streaming = plan.reads > 0 && (usage is .Independent || media.demand(g,free) is .None)
-    Reservation { sampler: sampler.bytes, setup: setup.bytes, streaming }
+    if usage is .Decoder(file) {
+        let free = left-std.num.min(left,setup.bytes)
+        let held = 0u64
+        for span in media.buffers.keys() {
+            if span.0 == file { held += span.2 }
+        }
+        // Evict other decoders before streaming a weight for this one.
+        let wanted = media.demand_from(g,free,held)
+        let keep = if wanted is .Some(n) { free-(n-held) } else { held }
+        return Reservation { sampler: sampler.bytes, setup: setup.bytes, media_limit: keep,
+            streaming: overlap && wanted is .None }
+    }
+    Reservation { sampler: sampler.bytes, setup: setup.bytes, streaming: overlap }
 }
 
 fn retention_limit(g: h3graph.Graph, plan: h3graph.Schedule, room: u64, caps: [u64; 2]) -> u64 {
@@ -345,7 +356,8 @@ fn Weights.admit(mut w: Weights, d: Device, g: h3graph.Graph, outputs: [h3graph.
     // Only inactive caches can release handles after the first binding.
     let decoder: Option<u64> = if usage is .Decoder(file) { .Some(file) } else { .None }
     let left = limit-std.num.min(reserved.sampler,limit)
-    w.media.trim(d.ctx,left-std.num.min(left,reserved.setup),decoder)
+    let free = left-std.num.min(left,reserved.setup)
+    w.media.trim(d.ctx,std.num.min(free,reserved.media_limit),decoder)
     w.setup.trim(d.ctx,left-w.media.bytes,.None)
     w.cache.limit = limit-w.setup.bytes-w.media.bytes
     w.cache.trim(d.ctx,w.cache.limit,.None)
@@ -431,7 +443,7 @@ test "a disjoint sampler evicts setup before streaming a weight that fits" {
     let r = WeightUse.Sampler.reservation(sampler,setup,media,g,plan,256,true)
     assert !r.streaming && r.sampler == 256
     let automatic = WeightUse.Sampler.reservation(sampler,setup,media,g,plan,256,false)
-    assert !automatic.streaming && automatic.sampler == 128
+    assert !automatic.streaming && automatic.sampler == 256
 }
 
 test "a checkpoint bound twice reserves only one allocation before and after a hit" {
@@ -463,6 +475,8 @@ test "prompt setup can reclaim decoder space without displacing sampler weights"
     media.buffers.insert((2,0,96),12)
     let r = WeightUse.Setup.reservation(sampler,setup,media,g,plan,224,true)
     assert !r.streaming && r.sampler == 128 && r.setup == 96
+    let automatic = WeightUse.Setup.reservation(sampler,setup,media,g,plan,224,false)
+    assert !automatic.streaming && automatic.sampler == 128 && automatic.setup == 96
     let tight = WeightUse.Setup.reservation(sampler,setup,media,g,plan,192,true)
     assert tight.streaming && tight.sampler == 128 && tight.setup == 64
 }
@@ -478,10 +492,16 @@ test "decoder demand borrows only its own handles in spare space" {
     let media = Cache { buffers: Map.new(), bytes: 64, keep: true }
     media.buffers.insert((2,0,64),13)
     let cold = WeightUse.Decoder(1).reservation(sampler,setup,media,g,plan,192,true)
-    assert cold.streaming && cold.sampler == 64 && cold.setup == 64
+    assert !cold.streaming && cold.sampler == 64 && cold.setup == 64 && cold.media_limit == 0
+    let automatic = WeightUse.Decoder(1).reservation(sampler,setup,media,g,plan,208,false)
+    assert !automatic.streaming && automatic.media_limit == 16
     let _ = media.buffers.remove((2,0,64))
     media.buffers.insert((1,0,64),14)
     assert !WeightUse.Decoder(1).reservation(sampler,setup,media,g,plan,192,true).streaming
+    media.buffers.insert((2,0,64),13)
+    media.bytes = 128
+    assert !WeightUse.Decoder(1).reservation(sampler,setup,media,g,plan,192,true).streaming
+    assert WeightUse.Decoder(1).reservation(sampler,setup,media,g,plan,191,true).streaming
 }
 
 test "retaining a small weight preserves room for the queued read" {
