@@ -151,8 +151,12 @@ def generate():
             raise ValueError(name)
         mask = sum(1 << i for i in dims)
         entries.append(f'    {{"{name}", (const void *)op_{name}, {n}, {np}, {str(groups).lower()}, {mask}}},')
+    launch = (HERE / "launch.cuh").read_text()
+    marker = "MMH3_GENERATED_OPERATIONS"
+    if launch.count(marker) != 1:
+        raise ValueError("Expected one operation table in launch.cuh")
     return "\n".join([(HERE / "prelude.cuh").read_text(), source,
-                      (HERE / "launch.cuh").read_text().replace("@OPS@", "\n".join(entries))])
+                      launch.replace(marker, "\n".join(entries))])
 
 
 if __name__ == "__main__":

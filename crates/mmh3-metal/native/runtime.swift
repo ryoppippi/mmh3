@@ -33,6 +33,7 @@ private final class Context {
     var activeEncoder: MTLComputeCommandEncoder?
     var activePipeline: MTLComputePipelineState?
     var operations = 0
+    var startingBatch = true
     var allocatedSinceSync = 0
     var products: [String: MPSMatrixMultiplication] = [:]
     var reusable: [MTLBuffer] = []
@@ -149,7 +150,7 @@ private final class Context {
         if let activeEncoder {
             return activeEncoder
         }
-        let command = try self.command()
+        let command = try command()
         guard let encoder = command.makeComputeCommandEncoder() else {
             throw BridgeError.message("Could not create Metal compute command")
         }
@@ -169,6 +170,7 @@ private final class Context {
         if let command = pending {
             pending = nil
             operations = 0
+            startingBatch = false
             allocatedSinceSync = 0
             submissions += 1
             command.commit()
@@ -191,6 +193,7 @@ private final class Context {
 
     func synchronize() throws {
         try flush(leaving: 0)
+        startingBatch = true
         // Buffers let go of with nothing pending were read by nothing after the last batch.
         reusable.append(contentsOf: retired)
         retired.removeAll(keepingCapacity: true)
@@ -216,9 +219,9 @@ private final class Context {
     func encoded() throws {
         try reapCompleted()
         operations += 1
-        // Kick an idle GPU quickly so streaming weight reads overlap immediately, then batch 128
-        // ops while work is actually running on the GPU.
-        let batchLimit = inFlight.isEmpty ? 16 : 128
+        // Submit early after a sync so weight reads can overlap. A fast GPU can finish a small
+        // batch before the CPU encodes the next one, so completion must not reset this threshold.
+        let batchLimit = startingBatch ? 16 : 128
         if operations >= batchLimit {
             try flush(leaving: inFlightLimit)
         }
@@ -520,7 +523,7 @@ func metalAlloc(_ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: Unsafe
             } else {
                 // Only flush on a pool miss when fresh allocations since the last sync exceed the
                 // budget; waiting for older in-flight batches returns retired buffers for reuse.
-                if (ctx.pending != nil || !ctx.inFlight.isEmpty),
+                if ctx.pending != nil || !ctx.inFlight.isEmpty,
                    ctx.allocatedSinceSync + bytes > ctx.syncBudget
                 {
                     do {

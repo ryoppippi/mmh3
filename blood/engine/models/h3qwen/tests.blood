@@ -51,3 +51,29 @@ test "capture precedes picture feature injection" {
     }
     assert added
 }
+
+test "FP32 vision attention forms a separate score matrix for each patch head" {
+    let g = h3graph.Graph.new()
+    let q = g.input("query", 12, 144)?
+    let k = g.input("key", 12, 144)?
+    let v = g.input("value", 12, 144)?
+    let result = vision_attention(mut g, q, k, v, 2, false)?
+    assert result.rows == 12 && result.cols == 144
+    let products: u64 = 0
+    let scores: u64 = 0
+    for op in g.ops {
+        if op is .Product { out, half, .. } {
+            assert !half && out.rows == 12
+            assert out.cols == (if products % 2 == 0 { 12 } else { 72 })
+            products += 1
+        }
+        if op is .Kernel { name, args, params, .. } {
+            if name == "softmax_rows" {
+                assert params[1] == (1.0f32 / 72.0f32.sqrt()).to_bits()
+                assert args[0].rows == 12 && args[0].cols == 12
+                scores += 1
+            }
+        }
+    }
+    assert products == 4 && scores == 2
+}

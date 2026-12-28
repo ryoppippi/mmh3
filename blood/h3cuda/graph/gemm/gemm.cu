@@ -1,7 +1,7 @@
-#include <cuda_runtime.h>
-#include <cuda_fp16.h>
-#include <cuda_bf16.h>
 #include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <climits>
@@ -17,14 +17,13 @@ unsigned blocks(size_t elements) {
     return unsigned(std::min<size_t>(65535, (elements + Threads - 1) / Threads));
 }
 
-template<class To, class From>
-__global__ void convert(const From *src, To *dst, size_t elements) {
+template <class To, class From> __global__ void convert(const From *src, To *dst, size_t elements) {
     for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < elements;
          i += gridDim.x * blockDim.x)
         dst[i] = To(float(src[i]));
 }
 
-template<class X, class W, class T>
+template <class X, class W, class T>
 __global__ void dot_rows(const X *x, const W *w, T *out, size_t elements, unsigned cols,
                          unsigned depth) {
     for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < elements;
@@ -45,13 +44,15 @@ struct Finish {
     unsigned cols, rank, flags;
     bool halves;
 
-    template<class T>
-    __device__ float value(const T *raw, size_t row, unsigned col) const {
+    template <class T> __device__ float value(const T *raw, size_t row, unsigned col) const {
         float v = float(raw[col]) * rows[row];
-        if (flags & Scale) v *= scales[col];
-        if (flags & Bias) v += bias[col];
+        if (flags & Scale)
+            v *= scales[col];
+        if (flags & Bias)
+            v += bias[col];
         if constexpr (std::is_same_v<T, float>) {
-            if (flags & Add) v += out[row * cols + col];
+            if (flags & Add)
+                v += out[row * cols + col];
         }
         if (flags & Adapter) {
             const float *a = mid + row * rank;
@@ -68,13 +69,14 @@ struct Finish {
             }
         }
         if constexpr (!std::is_same_v<T, float>) {
-            if (flags & Add) v += out[row * cols + col];
+            if (flags & Add)
+                v += out[row * cols + col];
         }
         return v;
     }
 };
 
-template<class T>
+template <class T>
 __global__ void finish_rows(Finish f, const T *raw, unsigned first, unsigned height) {
     const unsigned width = (f.flags & Gate) ? f.cols / 2 : f.cols;
     for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < size_t(height) * width;
@@ -93,23 +95,24 @@ __global__ void finish_rows(Finish f, const T *raw, unsigned first, unsigned hei
     }
 }
 
-template<class X, class T>
-cudaError_t product(cublasHandle_t blas, cudaStream_t stream, const X *x, const X *w,
-                    T *out, int m, int n, int k) {
+template <class X, class T>
+cudaError_t product(cublasHandle_t blas, cudaStream_t stream, const X *x, const X *w, T *out, int m,
+                    int n, int k) {
     constexpr bool integer = std::is_same_v<X, int8_t>;
-    constexpr auto type = integer ? CUDA_R_8I :
-                          std::is_same_v<X, float> ? CUDA_R_32F : CUDA_R_16F;
+    constexpr auto type = integer ? CUDA_R_8I : std::is_same_v<X, float> ? CUDA_R_32F : CUDA_R_16F;
     // Column-major cuBLAS sees C^T = W X^T. INT8 requires aligned rows.
     if (!integer || (k % 4 == 0 && ((uintptr_t(x) | uintptr_t(w)) & 3) == 0)) {
         const T one = 1, zero = 0;
-        auto status = cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &one,
-                                   w, type, k, x, type, k, &zero, out,
-                                   integer ? CUDA_R_32I : CUDA_R_32F, n,
-                                   integer ? CUBLAS_COMPUTE_32I : CUBLAS_COMPUTE_32F,
-                                   CUBLAS_GEMM_DEFAULT);
-        if (status == CUBLAS_STATUS_SUCCESS) return cudaSuccess;
-        if (status == CUBLAS_STATUS_ALLOC_FAILED) return cudaErrorMemoryAllocation;
-        if (status == CUBLAS_STATUS_INVALID_VALUE) return cudaErrorInvalidValue;
+        auto status =
+            cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &one, w, type, k, x, type, k,
+                         &zero, out, integer ? CUDA_R_32I : CUDA_R_32F, n,
+                         integer ? CUBLAS_COMPUTE_32I : CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (status == CUBLAS_STATUS_SUCCESS)
+            return cudaSuccess;
+        if (status == CUBLAS_STATUS_ALLOC_FAILED)
+            return cudaErrorMemoryAllocation;
+        if (status == CUBLAS_STATUS_INVALID_VALUE)
+            return cudaErrorInvalidValue;
         if (status != CUBLAS_STATUS_NOT_SUPPORTED && status != CUBLAS_STATUS_ARCH_MISMATCH)
             return cudaErrorLaunchFailure;
     }
@@ -118,36 +121,42 @@ cudaError_t product(cublasHandle_t blas, cudaStream_t stream, const X *x, const 
     return cudaGetLastError();
 }
 
-template<class X, class T>
-cudaError_t packed(cublasHandle_t blas, cudaStream_t stream, const X *x, const X *w,
-                   unsigned m, unsigned k, Finish f) {
+template <class X, class T>
+cudaError_t packed(cublasHandle_t blas, cudaStream_t stream, const X *x, const X *w, unsigned m,
+                   unsigned k, Finish f) {
     // A gate writes half the columns and an addend must survive until the epilogue.
     // Bound the temporary to 32 MiB or one complete row, whichever is larger.
     unsigned step = std::min(m, std::max(1u, (8u << 20) / f.cols));
     T *raw = nullptr;
-    auto err = cudaMallocAsync(reinterpret_cast<void **>(&raw), size_t(step) * f.cols * sizeof(T), stream);
-    if (err != cudaSuccess) return err;
+    auto err =
+        cudaMallocAsync(reinterpret_cast<void **>(&raw), size_t(step) * f.cols * sizeof(T), stream);
+    if (err != cudaSuccess)
+        return err;
     for (unsigned first = 0; first < m; first += step) {
         unsigned height = std::min(step, m - first);
         err = product(blas, stream, x + size_t(first) * k, w, raw, height, f.cols, k);
-        if (err != cudaSuccess) break;
+        if (err != cudaSuccess)
+            break;
         size_t len = size_t(height) * f.cols / ((f.flags & Gate) ? 2 : 1);
         finish_rows<<<blocks(len), Threads, 0, stream>>>(f, raw, first, height);
         err = cudaGetLastError();
-        if (err != cudaSuccess) break;
+        if (err != cudaSuccess)
+            break;
     }
     auto released = cudaFreeAsync(raw, stream);
     return err == cudaSuccess ? released : err;
 }
 
-template<class To, class From, class Run>
+template <class To, class From, class Run>
 cudaError_t converted(cudaStream_t stream, const From *src, size_t len, Run run) {
     To *w = nullptr;
     auto err = cudaMallocAsync(reinterpret_cast<void **>(&w), len * sizeof(To), stream);
-    if (err != cudaSuccess) return err;
+    if (err != cudaSuccess)
+        return err;
     convert<<<blocks(len), Threads, 0, stream>>>(src, w, len);
     err = cudaGetLastError();
-    if (err == cudaSuccess) err = run(w);
+    if (err == cudaSuccess)
+        err = run(w);
     auto released = cudaFreeAsync(w, stream);
     return err == cudaSuccess ? released : err;
 }
@@ -156,16 +165,19 @@ cudaError_t converted(cudaStream_t stream, const From *src, size_t len, Run run)
 cudaError_t launch_gemm(const char *name, void *const *b, size_t n, const uint32_t *p, size_t np,
                         uint64_t count, unsigned group, bool groups, cudaStream_t stream,
                         cublasHandle_t blas) {
-    if (!name) return cudaErrorInvalidValue;
+    if (!name)
+        return cudaErrorInvalidValue;
     auto is = [name](const char *s) { return std::strcmp(name, s) == 0; };
-    bool halves = is("mpp_int8_halves") || is("mpp_int8_halves_inside") || is("mpp_int8_halves_short");
+    bool halves =
+        is("mpp_int8_halves") || is("mpp_int8_halves_inside") || is("mpp_int8_halves_short");
     bool short_rows = is("mpp_int8_short") || is("mpp_int8_halves_short");
     bool integer = short_rows || halves || is("mpp_int8") || is("mpp_int8_inside");
     bool lora = is("mpp_lora");
     bool mixed = is("mpp_fp16");
-    if (!integer && !lora && !mixed && !is("mpp_fp16_weights")) return cudaErrorNotSupported;
-    if (!blas || !b || !p || !groups || group != (lora ? 128u : 256u) ||
-        n != (lora ? 3u : 8u) || np != (lora ? 3u : 6u) || !b[0] || !b[1] || !b[2])
+    if (!integer && !lora && !mixed && !is("mpp_fp16_weights"))
+        return cudaErrorNotSupported;
+    if (!blas || !b || !p || !groups || group != (lora ? 128u : 256u) || n != (lora ? 3u : 8u) ||
+        np != (lora ? 3u : 6u) || !b[0] || !b[1] || !b[2])
         return cudaErrorInvalidValue;
     uint64_t m = p[0], cols = p[1], k = p[2];
     unsigned flags = lora ? 0 : p[3], rank = lora ? 0 : p[4];
@@ -183,13 +195,20 @@ cudaError_t launch_gemm(const char *name, void *const *b, size_t n, const uint32
         });
 
     if ((flags & ~31u) || !b[3] || ((flags & Scale) && !b[4]) || ((flags & Bias) && !b[5]) ||
-        (bool(flags & Adapter) != bool(rank)) || (rank && (!b[6] || !b[7])) ||
-        m * rank > INT_MAX || cols * rank > INT_MAX || (halves && !gated) ||
+        (bool(flags & Adapter) != bool(rank)) || (rank && (!b[6] || !b[7])) || m * rank > INT_MAX ||
+        cols * rank > INT_MAX || (halves && !gated) ||
         (gated && (!integer || cols % 32 || (flags & Add))))
         return cudaErrorInvalidValue;
-    Finish f{out, static_cast<const float *>(b[3]), static_cast<const float *>(b[4]),
-             static_cast<const float *>(b[5]), static_cast<const float *>(b[6]),
-             static_cast<const __half *>(b[7]), unsigned(cols), rank, flags, halves};
+    Finish f{out,
+             static_cast<const float *>(b[3]),
+             static_cast<const float *>(b[4]),
+             static_cast<const float *>(b[5]),
+             static_cast<const float *>(b[6]),
+             static_cast<const __half *>(b[7]),
+             unsigned(cols),
+             rank,
+             flags,
+             halves};
     auto bytes = static_cast<const int8_t *>(b[1]);
     if (integer)
         return packed<int8_t, int>(blas, stream, static_cast<const int8_t *>(b[0]), bytes, m, k, f);

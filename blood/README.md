@@ -67,8 +67,11 @@ video frames and floating-point PCM.
 | Local 512 × 512 single-step images with FP32, FP16 and INT8-FP16 attention | Equal to Rust, including the saved text context and latent |
 | Two seeds at 2048 × 2048 in one batch | Equal |
 | Text and keyframe video, drafts | Equal |
+| FP32 reference image editing at 512 × 512 | Equal, including the latent |
+| Reference pictures, a first frame, a silent H.264 clip, 32 kHz stereo WAV or H.264 with uncompressed stereo audio at 320 × 192 | Equal in the tested cases |
+| AAC reference input | Differs. On macOS, AVFoundation and Symphonia can decode different PCM samples from the same file before inference. |
 | One worker, either language on either side | Equal |
-| Two workers, either language on either side | Equal to each other. Splitting the attention changes rounding, so the output differs from a local run in both languages. |
+| Two participating workers | Equal with the same split. Splitting attention can change rounding relative to one worker. A Rust coordinator may drop an unrated Blood worker in a mixed pair. |
 | AAC in the final MP4 | Differs, since the encoders differ. The PCM before encoding is equal. |
 
 The two-worker runs used processes on one Mac. Speed across several machines, and speed and
