@@ -5,8 +5,8 @@ commands, the HTTP server, workers and the model tools. The Rust program remains
 
 The Metal kernels in `crates/mmh3-metal/kernels` and the Swift runtime beside them are shared with
 the Rust build. The port adds a few kernels of its own for audio, reference and upscaling layouts.
-A speed difference therefore comes from scheduling, loading and graph construction, not from a
-different matrix product.
+The shared matrix kernels let us compare how the two hosts load weights, schedule work and
+build the graph.
 
 ## Build and run
 
@@ -23,9 +23,13 @@ blood/build/mmh3-blood server --models models
 ```
 
 Set `MMH3_ROOT` to the repository to start the program from another directory. `MMH3_READ_WORKERS`
-sets the number of checkpoint readers, from 1 to 64. On macOS, a non-empty `MMH3_NOCACHE` keeps
-checkpoint reads out of the page cache. Options and HTTP routes follow the Rust
-program. See [the documentation](../docs/README.md) for what they mean.
+sets the number of checkpoint readers from 1 (the default) to 64. On macOS, set
+`MMH3_NOCACHE=1` to keep checkpoint reads out of the page cache. See the [CLI](h3cli/README.md)
+and [HTTP server](h3server/README.md) for differences from the [Rust program](../docs/README.md).
+
+On Metal, the text encoder reuses transient weight buffers after the GPU has finished reading
+them. Evicting a retained weight returns its storage to Metal. The cache limit accounts for
+the live graph, other allocations reported by the device and any explicit memory budget.
 
 ## Tests
 
@@ -47,6 +51,8 @@ video frames and floating-point PCM.
 
 | Workload | Result |
 | --- | --- |
+| Three individual seeds each for 2048 × 2048 images, PDMD upscaling and 640 × 384 video with 73 frames | Equal to Rust and the upstream `63594b5` build |
+| Local 512 × 512 single-step images with FP32, FP16 and INT8-FP16 attention | Equal to Rust, including the saved text context and latent |
 | Two seeds at 2048 × 2048 in one batch | Equal |
 | Text and keyframe video, drafts | Equal |
 | One worker, either language on either side | Equal |

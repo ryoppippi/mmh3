@@ -122,14 +122,14 @@ New job directories have mode 0700. Restarting loses the index and leaves files 
 - With `run`, step counts and memory are always null, models are null while a job runs and empty
   otherwise, and `--idle-unload` has no effect.
 - IDs are decimal. I/O errors are reported without their details.
-- Three concurrent HTTP handlers each serve one request per connection. Long-lived event
-  streams occupy handlers. Each request, including a stream, ends after five minutes.
-  Use polling for many clients.
+- Three HTTP handlers each serve one request per connection. Up to two can stream events.
+  A further subscription returns HTTP 503 so clients can still check or cancel jobs.
+  Each request ends after five minutes. Use polling for many clients.
 - Send Content-Length and ordinary multipart/form-data with simple field names and
   filenames. No chunked requests, repeated headers, escaped parameter syntax or
   semicolons in filenames. Headers are limited to 16 KiB, part headers to 8 KiB,
-  text fields to 1 MiB and the whole request to 64 MiB. Uploads and downloads are
-  buffered in memory. The OS can impose a smaller limit on child arguments.
+  text fields to 1 MiB and the whole request to 64 MiB. Uploads are buffered in memory.
+  Downloads use a 64 KiB buffer. The OS can impose a smaller limit on child arguments.
 - Supply prompt or prompt-file. Text values starting with two hyphens and unsafe filenames
   are refused. Uploaded filenames receive unique prefixes. The Veda predictor must be a
   basename in the models directory. Other model fields use their documented subdirectories.
