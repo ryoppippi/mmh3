@@ -2,7 +2,7 @@ namespace h3gpu
 
 pub shareable extern service Disk {
     fn open(@ptr path: [u8], flags: i32) -> i32 = "open"
-    fn pread(fd: i32, address: u64, bytes: u64, at: i64) -> i64 = "pread"
+    fn pread(fd: i32, address: u64, bytes: u64, at: i64) -> i64 fails { std.os.Errno } = "pread"
     fn close(fd: i32) -> i32 = "close"
     // fcntl is variadic, so the native runtime makes the call.
     fn set_nocache(fd: i32) = "mmh3_gpu_set_nocache"
@@ -29,8 +29,12 @@ pub fn Files.close(move files: Files) needs { Disk } {
 priv fn fill(fd: i32, base: u64, offset: u64, size: u64) -> bool needs { Disk } {
     let i: u64 = 0
     while i < size {
-        let n = Disk.pread(fd, base + i, std.num.min(size - i, 536870912), (offset + i).to_i64())
-        if n <= 0 { return false }
+        let n = try {
+            Disk.pread(fd, base + i, std.num.min(size - i, 536870912), (offset + i).to_i64())?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { return false }
+        }
+        if n == 0 { return false }
         i += n.to_u64()
     }
     true
@@ -83,7 +87,7 @@ pub layer Pooled(lanes: Lanes, readers: u64): Reader needs { Disk } {
 }
 
 priv fn load(d: Device, files: Files, id: u64, offset: u64, size: u64, key: str) -> u64 needs { Gpu, Reader } fails { h3graph.Problem } {
-    if id >= files.fds.len() || offset > 9223372036854775807 - size {
+    if id >= files.fds.len() || size > 9223372036854775807 || offset > 9223372036854775807 - size {
         fail h3graph.Problem { message: "invalid read for $key" }
     }
     let buf = Gpu.alloc(d.ctx, size, .None)
