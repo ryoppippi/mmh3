@@ -43,7 +43,11 @@ For independent models, accept in the application and call `serve(fd, token, lim
 
 ## Shard coordination
 
-Run each phase across all workers before advancing. First call `open_session` for each rank, then `exchange_links` for each, then collect all `ready` results. TCP offers empty link lists. Build a SessionTable per recipient from the returned non-zero ports and addresses reachable by that recipient, with the regions of every rank. A Rust rank refuses to write to a peer whose regions are missing from the table. Send each with `send_table`. For every step send all `step_shard` calls before collecting `velocity` from each rank. The application assembles the returned rows. Finish with `close_session` on each idle rank in the session. Session frames use request zero.
+Call `open_session` for each worker in rank order. Call `relay_links` and then `relay_regions` once each with the whole group. TCP workers offer no RDMA addresses. The leader forwards offers between RDMA workers and sends every worker the same region table.
+
+Provide `h3net.Route` to resolve the local address of a connected socket. See [SocketRoute](../h3/src/coordinator.blood). When the leader connects to a worker through loopback, it advertises the leader's address on each other worker's connection. This leaves the listener binding unchanged. For a multi-host session, bind each worker to an interface reachable by its peers. Use `ready` and `send_table` directly if the application supplies its own routing.
+
+Send all `step_shard` requests before collecting any `velocity` responses. Assemble the returned rows and finish with `close_session` on each idle rank. Session frames use request zero.
 
 For TCP peers accept lower ranks first, authenticate each accepted descriptor with `identify_peer`, reject duplicates and dial higher ranks with `dial_peer`. Close all peer descriptors in the layer. Use `send_write` and `receive_write` for ShardWrite frames including the empty final marker. The model layer owns region lookup, destination bounds, exchange ordering and barriers.
 

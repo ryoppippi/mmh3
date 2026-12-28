@@ -691,6 +691,12 @@ priv fn read_session_table(mut r: std.bytes.Reader) -> SessionTable fails { std.
     }
 }
 
+pub fn encode_peer_listens(listens: Vec<PeerListen>) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    put_peer_listens(mut b, listens)?
+    b.into_vec()
+}
+
 pub fn encode_session_table(value: SessionTable) -> Vec<u8> fails { std.Malformed } {
     let b = std.bytes.Bytes.new()
     put_session_table(mut b, value)?

@@ -4057,6 +4057,35 @@ pub struct Coordinator<'a> {
     peers: Vec<Peer<'a>>,
 }
 
+fn route_links(
+    inbox: &mut [Vec<worker::PeerLink>],
+    source: usize,
+    offers: Vec<worker::PeerLink>,
+) -> Result<(), Box<dyn Error>> {
+    if source >= inbox.len() || offers.len() >= inbox.len() {
+        return Err("invalid number of peer offers".into());
+    }
+    for offer in offers {
+        let peer = offer.peer as usize;
+        let Some(dest) = inbox.get_mut(peer) else {
+            return Err(format!("rank {source} named unknown peer {peer}").into());
+        };
+        // We receive one list per rank in ascending order. A second offer from
+        // the same source must follow the first in this destination's list.
+        if peer == source
+            || offer.addresses.is_empty()
+            || dest.last().is_some_and(|link| link.peer as usize >= source)
+        {
+            return Err(format!("invalid link from rank {source} to {peer}").into());
+        }
+        dest.push(worker::PeerLink {
+            peer: source as u32,
+            addresses: offer.addresses,
+        });
+    }
+    Ok(())
+}
+
 impl<'a> Coordinator<'a> {
     /// Opens a run on every worker and relays the rendezvous. The workers take ranks 0 upwards in
     /// the order they are given, which is the order `OpenSession` named them.
@@ -4085,30 +4114,17 @@ impl<'a> Coordinator<'a> {
     /// What rank k opened for rank l goes to rank l. This machine opens none of its own: no rank
     /// writes into it.
     fn relay_links(&mut self) -> Result<(), Box<dyn Error>> {
-        let mut offered: Vec<(usize, Vec<worker::PeerLink>)> = Vec::new();
+        let mut inbox = vec![Vec::new(); self.ranks()];
         for rank in 0..self.ranks() {
             let (header, body) = self.receive(rank)?;
             self.expect(header, Kind::SessionLinks, &body)?;
-            offered.push((rank, worker::PeerLink::decode_all(&body)?));
+            route_links(&mut inbox, rank, worker::PeerLink::decode_all(&body)?)?;
         }
-        for rank in 0..self.ranks() {
-            let theirs: Vec<worker::PeerLink> = offered
-                .iter()
-                .filter(|(owner, _)| *owner != rank)
-                .filter_map(|(owner, links)| {
-                    links
-                        .iter()
-                        .find(|entry| entry.peer as usize == rank)
-                        .map(|entry| worker::PeerLink {
-                            peer: *owner as u32,
-                            addresses: entry.addresses.clone(),
-                        })
-                })
-                .collect();
+        for (rank, links) in inbox.into_iter().enumerate() {
             self.send(
                 rank,
                 Kind::SessionLinks,
-                &worker::PeerLink::encode_all(&theirs),
+                &worker::PeerLink::encode_all(&links),
                 &[],
             )?;
         }
@@ -4125,54 +4141,56 @@ impl<'a> Coordinator<'a> {
     /// wears on its own socket to that recipient, and the table goes out once per rank rather
     /// than once for all of them.
     fn relay_regions(&mut self) -> Result<(), Box<dyn Error>> {
-        let mut here = Vec::with_capacity(self.ranks());
-        let mut ports = vec![0u32; self.ranks()];
-        for peer in &self.peers {
-            let socket = peer.reader.get_ref();
-            here.push(
-                socket
-                    .peer_addr()
-                    .map(|address| address.ip().is_loopback())
-                    .unwrap_or(false),
-            );
-        }
-        let mut whole = worker::SessionTable {
-            listens: Vec::new(),
-            regions: Vec::new(),
-        };
+        let mut local = Vec::new();
+        let mut listens = Vec::new();
+        let mut regions = Vec::new();
         for rank in 0..self.ranks() {
             let (header, body) = self.receive(rank)?;
             self.expect(header, Kind::SessionReady, &body)?;
             let ready = worker::SessionReady::decode(&body)?;
-            ports[rank] = ready.listen_port;
-            if ready.listen_port > 0 && !here[rank] {
-                whole.listens.push(worker::PeerListen {
+            if ready
+                .regions
+                .iter()
+                .any(|entry| entry.owner as usize != rank)
+            {
+                return Err(format!("rank {rank} registered another rank's region").into());
+            }
+            regions.extend(ready.regions);
+            let port = u16::try_from(ready.listen_port)?;
+            if port == 0 {
+                continue;
+            }
+            let peer = &self.peers[rank];
+            if peer.reader.get_ref().peer_addr()?.ip().is_loopback() {
+                local.push((rank, port));
+            } else {
+                listens.push(worker::PeerListen {
                     rank: rank as u32,
-                    address: format!("{}:{}", self.peers[rank].host, ready.listen_port),
+                    address: format!("{}:{port}", peer.host),
                 });
             }
-            whole.regions.extend(ready.regions);
         }
+        // Only the listener prefix can differ between ranks. Encoding the region
+        // table once also avoids cloning every rank's keys per recipient.
+        let payload = worker::RemoteRegion::encode_all(&regions);
+        drop(regions);
+        let common = listens.len();
         for rank in 0..self.ranks() {
-            // What this machine's own address is depends on who is asking, so the ranks it holds
-            // are named again for every recipient.
-            let mut theirs = whole.clone();
-            let mine = self.peers[rank]
-                .reader
-                .get_ref()
-                .local_addr()
-                .map(|address| address.ip().to_string());
-            if let Ok(mine) = mine {
-                for (peer, port) in ports.iter().enumerate() {
-                    if *port > 0 && here[peer] && peer != rank {
-                        theirs.listens.push(worker::PeerListen {
+            listens.truncate(common);
+            if local.iter().any(|&(other, _)| other != rank) {
+                let mut address = self.peers[rank].reader.get_ref().local_addr()?;
+                for &(peer, port) in &local {
+                    if peer != rank {
+                        address.set_port(port);
+                        listens.push(worker::PeerListen {
                             rank: peer as u32,
-                            address: format!("{mine}:{port}"),
+                            address: address.to_string(),
                         });
                     }
                 }
             }
-            self.send(rank, Kind::SessionReady, &theirs.encode(), &[])?;
+            let prefix = worker::PeerListen::encode_all(&listens);
+            self.send(rank, Kind::SessionReady, &prefix, &payload)?;
         }
         Ok(())
     }
@@ -4443,7 +4461,149 @@ pub fn describe_timing(
 #[cfg(test)]
 mod tests {
     use super::{SPEED_HEADER, kept_speed, with_speed};
-    use mmh3_core::worker::Speed;
+    use mmh3_core::worker::{PeerLink, RDMA_ADDRESS_BYTES, Speed};
+
+    fn link(peer: u32, byte: u8) -> PeerLink {
+        PeerLink {
+            peer,
+            addresses: vec![[byte; RDMA_ADDRESS_BYTES], [byte + 1; RDMA_ADDRESS_BYTES]],
+        }
+    }
+
+    fn relay_table(
+        addr: &str,
+        offers: &[mmh3_core::worker::SessionReady],
+    ) -> Result<Vec<mmh3_core::worker::SessionTable>, Box<dyn std::error::Error>> {
+        use super::{Coordinator, Peer};
+        use mmh3_core::worker::{Kind, SessionTable, receive, send};
+        use std::io::{BufReader, BufWriter};
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind(addr)?;
+        let mut ranks = Vec::new();
+        let mut sockets = Vec::new();
+        for offer in offers {
+            let mut rank = TcpStream::connect(listener.local_addr()?)?;
+            let (socket, _) = listener.accept()?;
+            sockets.push((BufReader::new(socket.try_clone()?), BufWriter::new(socket)));
+            send(&mut rank, Kind::SessionReady, 0, &offer.encode(), &[])?;
+            ranks.push(rank);
+        }
+        let peers = sockets
+            .iter_mut()
+            .enumerate()
+            .map(|(rank, (reader, writer))| Peer {
+                rank,
+                backend: 0,
+                host: "localhost".into(),
+                reader,
+                writer,
+            })
+            .collect();
+        let mut coordinator = Coordinator { peers };
+        coordinator.relay_regions()?;
+        let mut tables = Vec::new();
+        for stream in &mut ranks {
+            let (head, body) = receive(stream, 4096)?;
+            assert_eq!(head.kind, Kind::SessionReady);
+            tables.push(SessionTable::decode(&body)?);
+        }
+        Ok(tables)
+    }
+
+    #[test]
+    fn relay_changes_only_the_listeners_for_each_rank() {
+        use mmh3_core::worker::{PeerListen, RemoteRegion, SessionReady};
+        let offers = [7777, 0, 65535]
+            .into_iter()
+            .enumerate()
+            .map(|(rank, port)| SessionReady {
+                listen_port: port,
+                regions: vec![RemoteRegion {
+                    owner: rank as u32,
+                    kind: 1,
+                    peer: 0,
+                    address: 8,
+                    bytes: 4,
+                    keys: vec![2, 3],
+                }],
+            })
+            .collect::<Vec<_>>();
+        let regions: Vec<_> = offers
+            .iter()
+            .flat_map(|offer| offer.regions.clone())
+            .collect();
+        for host in ["127.0.0.1", "[::1]"] {
+            let tables = relay_table(&format!("{host}:0"), &offers).unwrap();
+            for (rank, table) in tables.iter().enumerate() {
+                let listens: Vec<_> = offers
+                    .iter()
+                    .enumerate()
+                    .filter(|(peer, offer)| *peer != rank && offer.listen_port != 0)
+                    .map(|(peer, offer)| PeerListen {
+                        rank: peer as u32,
+                        address: format!("{host}:{}", offer.listen_port),
+                    })
+                    .collect();
+                assert_eq!(table.regions, regions);
+                assert_eq!(table.listens, listens);
+            }
+        }
+    }
+
+    #[test]
+    fn relay_rejects_an_invalid_port_or_region_owner() {
+        use mmh3_core::worker::{RemoteRegion, SessionReady};
+        for offer in [
+            SessionReady {
+                listen_port: 65536,
+                regions: vec![],
+            },
+            SessionReady {
+                listen_port: 0,
+                regions: vec![RemoteRegion {
+                    owner: 1,
+                    ..Default::default()
+                }],
+            },
+        ] {
+            assert!(relay_table("127.0.0.1:0", &[offer]).is_err());
+        }
+    }
+
+    #[test]
+    fn relay_moves_only_the_paths_offered_to_each_rank() {
+        let mut inbox = vec![vec![]; 4];
+        super::route_links(&mut inbox, 0, vec![link(2, 5), link(1, 9)]).unwrap();
+        super::route_links(&mut inbox, 1, vec![]).unwrap();
+        super::route_links(&mut inbox, 2, vec![link(0, 2)]).unwrap();
+        super::route_links(&mut inbox, 3, vec![link(2, 6), link(0, 7)]).unwrap();
+        assert_eq!(
+            inbox,
+            [
+                vec![link(2, 2), link(3, 7)],
+                vec![link(0, 9)],
+                vec![link(0, 5), link(3, 6)],
+                vec![]
+            ]
+        );
+    }
+
+    #[test]
+    fn relay_rejects_inconsistent_destinations() {
+        for offers in [
+            vec![link(0, 1)],
+            vec![link(4, 1)],
+            vec![link(1, 2), link(2, 4), link(1, 7)],
+            vec![PeerLink {
+                peer: 1,
+                addresses: vec![],
+            }],
+        ] {
+            let mut inbox = vec![vec![]; 4];
+            assert!(super::route_links(&mut inbox, 0, offers).is_err());
+        }
+    }
 
     #[test]
     #[cfg(any(feature = "cuda", feature = "metal"))]

@@ -242,6 +242,16 @@ impl<'a> Decoder<'a> {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a string is not UTF-8"))
     }
 
+    fn finish(self) -> io::Result<()> {
+        if self.position != self.bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected trailing bytes",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn rest(&mut self) -> &'a [u8] {
         let slice = &self.bytes[self.position..];
         self.position = self.bytes.len();
@@ -677,15 +687,10 @@ impl PeerLink {
         let mut links = Vec::with_capacity(count.min(64));
         for _ in 0..count {
             let peer = decoder.u32()?;
-            let paths = decoder.u8()? as usize;
-            let mut addresses = Vec::with_capacity(paths.min(RDMA_PATHS));
-            for _ in 0..paths.min(RDMA_PATHS) {
-                let mut address = [0u8; RDMA_ADDRESS_BYTES];
-                address.copy_from_slice(decoder.take(RDMA_ADDRESS_BYTES)?);
-                addresses.push(address);
-            }
+            let addresses = decode_rdma(&mut decoder)?.unwrap_or_default();
             links.push(PeerLink { peer, addresses });
         }
+        decoder.finish()?;
         Ok(links)
     }
 }
@@ -740,14 +745,21 @@ pub struct SessionTable {
     pub regions: Vec<RemoteRegion>,
 }
 
-impl SessionTable {
-    pub fn encode(&self) -> Vec<u8> {
+impl PeerListen {
+    /// The prefix of a session table, followed on the wire by the encoded regions.
+    pub fn encode_all(listens: &[PeerListen]) -> Vec<u8> {
         let mut encoder = Encoder::default();
-        encoder.u32(self.listens.len() as u32);
-        for listen in &self.listens {
+        encoder.u32(listens.len() as u32);
+        for listen in listens {
             encoder.u32(listen.rank).string(&listen.address);
         }
-        let mut bytes = encoder.finish();
+        encoder.finish()
+    }
+}
+
+impl SessionTable {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = PeerListen::encode_all(&self.listens);
         bytes.extend(RemoteRegion::encode_all(&self.regions));
         bytes
     }
@@ -981,7 +993,7 @@ impl RemoteRegion {
     pub fn decode_all(bytes: &[u8]) -> io::Result<Vec<RemoteRegion>> {
         let mut decoder = Decoder::new(bytes);
         let count = decoder.u32()? as usize;
-        (0..count)
+        let regions = (0..count)
             .map(|_| {
                 Ok(RemoteRegion {
                     owner: decoder.u32()?,
@@ -992,7 +1004,9 @@ impl RemoteRegion {
                     keys: decode_keys(&mut decoder)?,
                 })
             })
-            .collect()
+            .collect::<io::Result<_>>()?;
+        decoder.finish()?;
+        Ok(regions)
     }
 }
 
@@ -1059,13 +1073,24 @@ fn encode_rdma(encoder: &mut Encoder, addresses: &RdmaAddresses) {
     }
 }
 
-fn decode_rdma(decoder: &mut Decoder<'_>) -> io::Result<RdmaAddresses> {
+fn path_count(decoder: &mut Decoder<'_>) -> io::Result<usize> {
     let count = decoder.u8()? as usize;
+    if count > RDMA_PATHS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many RDMA paths",
+        ));
+    }
+    Ok(count)
+}
+
+fn decode_rdma(decoder: &mut Decoder<'_>) -> io::Result<RdmaAddresses> {
+    let count = path_count(decoder)?;
     if count == 0 {
         return Ok(None);
     }
-    let mut addresses = Vec::with_capacity(count.min(RDMA_PATHS));
-    for _ in 0..count.min(RDMA_PATHS) {
+    let mut addresses = Vec::with_capacity(count);
+    for _ in 0..count {
         let mut address = [0u8; RDMA_ADDRESS_BYTES];
         address.copy_from_slice(decoder.take(RDMA_ADDRESS_BYTES)?);
         addresses.push(address);
@@ -1082,9 +1107,9 @@ fn encode_keys(encoder: &mut Encoder, keys: &[u32]) {
 }
 
 fn decode_keys(decoder: &mut Decoder<'_>) -> io::Result<Vec<u32>> {
-    let count = decoder.u8()? as usize;
-    let mut keys = Vec::with_capacity(count.min(RDMA_PATHS));
-    for _ in 0..count.min(RDMA_PATHS) {
+    let count = path_count(decoder)?;
+    let mut keys = Vec::with_capacity(count);
+    for _ in 0..count {
         keys.push(decoder.u32()?);
     }
     Ok(keys)
@@ -1403,6 +1428,23 @@ mod tests {
         assert_eq!(current.protocol, PROTOCOL);
         assert!(current.consistent);
         assert_eq!(current.device, 1);
+    }
+
+    #[test]
+    fn peer_paths_use_the_same_limit_in_every_message() {
+        let valid = [PeerLink {
+            peer: 2,
+            addresses: vec![[0xf0; RDMA_ADDRESS_BYTES]; RDMA_PATHS],
+        }];
+        let mut encoded = PeerLink::encode_all(&valid);
+        assert_eq!(PeerLink::decode_all(&encoded).unwrap(), valid);
+        assert!(PeerLink::decode_all(&encoded[..encoded.len() - 1]).is_err());
+        encoded[8] += 1;
+        assert!(PeerLink::decode_all(&encoded).is_err());
+        assert!(decode_rdma(&mut Decoder::new(&encoded[8..])).is_err());
+        assert!(decode_keys(&mut Decoder::new(&encoded[8..])).is_err());
+        assert!(PeerLink::decode_all(&[0, 0, 0, 0, 1]).is_err());
+        assert!(RemoteRegion::decode_all(&[0, 0, 0, 0, 1]).is_err());
     }
 
     #[test]

@@ -4,13 +4,12 @@ fn finish_workers(move peers: Vec<h3net.Worker>) needs { std.sys.Net } {
     peers.drain_with({ move peer => h3net.disconnect(move peer) ?? () })
 }
 
-fn step_workers(o: h3cli.Options, mut peers: Vec<h3net.Worker>, mut hosts: Vec<str>)
+fn step_workers(o: h3cli.Options, mut peers: Vec<h3net.Worker>)
     needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { h3graph.Problem } {
     let token = h3cli.read_token(o) ?? fail h3graph.Problem { message: "cannot read worker token" }
     let measured = false
     for m in o.workers {
         if m.units & h3wire.CAPABILITY_DIT_SHARD == 0 || m.local { continue }
-        let address = endpoint(m.address)?
         let i = 0u32
         loop {
             let w = connect_worker(m.address,token,o.consistent,i) ?? fail h3graph.Problem { message: "cannot reach diffusion worker ${m.address}" }
@@ -21,10 +20,8 @@ fn step_workers(o: h3cli.Options, mut peers: Vec<h3net.Worker>, mut hosts: Vec<s
             if eligible && rated && !measured {
                 measured = true
                 finish_workers(std.mem.replace(mut peers,Vec.new_linear<h3net.Worker>()))
-                hosts.clear()
             }
             if eligible && (rated || !measured) {
-                hosts.push(address.ip().text())
                 peers.push(move w)
             } else { h3net.disconnect(move w) ?? () }
             i += 1
@@ -66,26 +63,28 @@ fn plan_session(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32]
     (move request, move payload)
 }
 
-fn begin_ranks(mut peers: [h3net.Worker], hosts: [str], request: h3wire.OpenSession, payload: [u8])
-    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, h3net.Remote } {
+layer SocketRoute: h3net.Route needs { std.os.Libc } {
+    fn local_address(fd: std.os.Fd) -> std.sys.SocketAddr fails { std.sys.IoError } {
+        let addr = std.os.sockaddr_in(0,0)
+        let len = std.os.SockLen { len: 128 }
+        try {
+            let _ = std.os.Libc.getsockname(fd.borrow().raw_fd(),mut addr,mut len)?
+            std.os.sockaddr_decode(addr,len.len)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: "getsockname" }
+        }
+    }
+}
+
+fn begin_ranks(mut peers: [h3net.Worker], request: h3wire.OpenSession, payload: [u8])
+    needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.Malformed, h3net.Remote } {
     for i in 0..peers.len() {
         let hello = request.clone()
         hello.rank = i.to_u32()
         h3net.open_session(mut peers[i],hello,payload)?
     }
-    for i in 0..peers.len() { h3net.exchange_links(mut peers[i])? }
-    let table = h3wire.SessionTable { listens: [],regions: [] }
-    for i in 0..peers.len() {
-        let info = h3net.ready(mut peers[i])?
-        for entry in info.regions {
-            if entry.owner.to_u64() != i { fail invalid_work("wrong owner of rank region") }
-            table.regions.push(entry.clone())
-        }
-        if info.listen_port == 0 { continue }
-        let host = if hosts[i].contains(":") { "[${hosts[i]}]" } else { hosts[i].clone() }
-        table.listens.push(h3wire.PeerListen { rank: i.to_u32(), address: "$host:${info.listen_port}" })
-    }
-    for i in 0..peers.len() { h3net.send_table(mut peers[i],table)? }
+    h3net.relay_links(mut peers)?
+    provide { SocketRoute } { h3net.relay_regions(mut peers)? }
 }
 
 fn combined_step(mut peers: [h3net.Worker], request: h3wire.OpenSession, layout: h3layout.PackedLayout,
@@ -110,13 +109,12 @@ fn combined_step(mut peers: [h3net.Worker], request: h3wire.OpenSession, layout:
 }
 
 fn shared_sample(d: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32], conditions: Conditions)
-    -> Option<Samples> needs { h3numeric.HostMath, h3server.Status, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Reader, h3gpu.Disk }
+    -> Option<Samples> needs { std.os.Libc, h3numeric.HostMath, h3server.Status, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Reader, h3gpu.Disk }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     if o.workers.is_empty() || o.command == "image" || o.attention == "veda" { return .None }
     let peers = Vec.new_linear<h3net.Worker>()
     defer finish_workers(move peers)
-    let hosts = Vec.new<str>()
-    step_workers(o,mut peers,mut hosts)?
+    step_workers(o,mut peers)?
     if peers.is_empty() { return .None }
     let files = h3gpu.Files.new()
     defer h3gpu.Files.close(move files)
@@ -135,7 +133,7 @@ fn shared_sample(d: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationSh
             let stop_at = if draft { o.draft_steps } else { grid.steps() }
             let layout = conditions.layout(current,prompt.len()/model.text_cols)?
             let (request,data) = plan_session(o,current,prompt,conditions,peers,model,gated,layout,grid.steps(),draft)?
-            begin_ranks(mut peers,hosts,request,data)?
+            begin_ranks(mut peers,request,data)?
             for i in start_at..stop_at {
                 let start = std.perf.now_ns()
                 let cfg = setting(o,grid,i,layout.len(),gated)?
@@ -152,4 +150,19 @@ fn shared_sample(d: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationSh
         _ => ?
     }
     .Some(move tr.samples)
+}
+
+test "the leader route reports the source address of the connected socket" {
+    provide { std.sys.Host, std.os.Libc, SocketRoute } {
+        let listener = h3net.listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let client = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let mine = h3net.Route.local_address(client)?
+        assert mine == std.sys.SocketAddr.localhost(std.sys.Net.local_port(client)?)
+        assert h3net.Route.local_address(peer)? == addr
+    }
 }

@@ -26,7 +26,7 @@ fn validate(o: h3cli.Options) fails { h3graph.Problem, h3cli.Error } {
     if devices.len() != 1 { fail h3graph.Problem { message: "this path requires one local device" } }
 }
 
-pub fn render(root: str, move o: h3cli.Options) needs { std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+pub fn render(root: str, move o: h3cli.Options) needs { std.os.Libc, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
     fails { h3cli.Error, h3media.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
     validate(o)?
     let start = std.perf.now_ns()
