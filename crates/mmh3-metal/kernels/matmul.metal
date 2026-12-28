@@ -237,12 +237,14 @@ void multiply_fragments(thread vec<C, 8> &c0, thread vec<C, 8> &c1, thread const
 template <int D> struct HalfScores {
     device const half *queries, *keys;
     int q_stride, kv_stride;
+    thread const fragment_half *saved = nullptr;
 
     template <bool CHECK>
     void score(thread fragment_float (&s)[2], int rows, int length, short2 at) const {
         _Pragma("clang loop unroll(full)") for (short part = 0; part < D / FRAGMENT; ++part) {
             const fragment_half a =
-                load_fragment<CHECK>(queries + part * FRAGMENT, q_stride, rows, at);
+                saved ? saved[part]
+                      : load_fragment<CHECK>(queries + part * FRAGMENT, q_stride, rows, at);
             const fragment_half b0 =
                 load_fragment<CHECK, true>(keys + part * FRAGMENT, kv_stride, length, at);
             const fragment_half b1 = load_fragment<CHECK, true>(
@@ -366,11 +368,12 @@ template <int D> struct AttentionState {
 
 // Dense attention for heads of D, grouped heads and a causal mask included: a threadgroup of four
 // SIMD groups takes 64 queries of one head.
-template <int D, bool INT8>
+template <int D, bool INT8, bool UNMASKED = false>
 void flash_attention(device half *q, device half *k, device half *v, device float *o,
                      device const int8_t *q8, device const int8_t *k8, device const float *scales,
                      constant uint *p, uint g, uint simd, uint lane) {
-    const int count = p[0], heads = p[1], kv_heads = p[2], causal = p[4], rows = p[5];
+    const int count = p[0], heads = p[1], kv_heads = p[2], causal = UNMASKED ? 0 : p[4],
+              rows = p[5];
     // Threadgroups take a head's query blocks one after another, so the ones running together
     // read the same keys and values, which then stay in the cache. Taking the heads of one block
     // together instead is far slower.
@@ -396,6 +399,12 @@ void flash_attention(device half *q, device half *k, device half *v, device floa
     const float scale_log2 = rsqrt(float(D)) * M_LOG2E_F, offset[2] = {0, 0};
     const int q_stride = heads * D, kv_stride = kv_heads * D;
     device const half *queries = q + (first * heads + head) * D;
+    // Each unmasked query visits every key block. Keep its fragments across the whole sweep.
+    fragment_half saved[D / FRAGMENT];
+    if constexpr (UNMASKED) {
+        _Pragma("clang loop unroll(full)") for (short part = 0; part < D / FRAGMENT; ++part)
+            saved[part] = load_fragment<true>(queries + part * FRAGMENT, q_stride, mine, at);
+    }
     const int limit = causal ? min(count, (block + 1) * ATTENTION_QUERIES) : count;
     AttentionState<D> state;
     for (int base = 0; base < limit; base += ATTENTION_KEYS) {
@@ -419,7 +428,7 @@ void flash_attention(device half *q, device half *k, device half *v, device floa
                 scales + size_t(p[6]) * heads + key_offset + base * kv_heads + kv_head, q_stride,
                 kv_stride, heads, kv_heads});
         else
-            attend(HalfScores<D>{queries, keys, q_stride, kv_stride});
+            attend(HalfScores<D>{queries, keys, q_stride, kv_stride, UNMASKED ? saved : nullptr});
     }
     _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
         const int r = at.y + i * 8;
@@ -432,17 +441,21 @@ void flash_attention(device half *q, device half *k, device half *v, device floa
     }
 }
 
-#define ATTENTION(D)                                                                               \
-    [[kernel, max_total_threads_per_threadgroup(128)]] void mpp_attention_##D(                     \
+#define ATTENTION(NAME, D, UNMASKED)                                                               \
+    [[kernel, max_total_threads_per_threadgroup(128)]] void mpp_attention_##NAME(                  \
         device half *q [[buffer(0)]], device half *k [[buffer(1)]], device half *v [[buffer(2)]],  \
         device float *o [[buffer(3)]], constant uint *p [[buffer(4)]],                             \
         uint g [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],     \
         uint lane [[thread_index_in_simdgroup]]) {                                                 \
-        flash_attention<D, false>(q, k, v, o, nullptr, nullptr, nullptr, p, g, simd, lane);        \
+        flash_attention<D, false, UNMASKED>(q, k, v, o, nullptr, nullptr, nullptr, p, g, simd,     \
+                                            lane);                                                 \
     }
-ATTENTION(64)
-ATTENTION(96)
-ATTENTION(128)
+ATTENTION(64, 64, false)
+ATTENTION(96, 96, false)
+ATTENTION(128, 128, false)
+// Keep the original register footprint on GPUs without Neural Accelerators.
+ATTENTION(unmasked_64, 64, !FRAGMENT_PAIRS)
+ATTENTION(unmasked_128, 128, !FRAGMENT_PAIRS)
 #undef ATTENTION
 
 // mpp_attention_128 with the scores of INT8 queries and keys, one scale a token and head.
@@ -463,7 +476,7 @@ ATTENTION(128)
 //
 // Parameters: tiles, heads, the method (0 for Sol-Attn, 1 for VSA), whether VSA is gated, and the
 // scale in log2 units.
-template <bool INT8>
+template <bool INT8, bool SAVE_QUERIES = false>
 void sparse_attention(device half *q, device half *k, device half *v, device float *o,
                       device const uint *starts, device const uint *lengths,
                       device const ushort *routes, device const uint *counts,
@@ -491,6 +504,14 @@ void sparse_attention(device half *q, device half *k, device half *v, device flo
         offset[i] *= scale_log2;
     }
 
+    // Each query tile visits every routed key block. Keep its fragments in registers across the
+    // sweep on GPUs with Neural Accelerators, matching mpp_attention_unmasked_128.
+    fragment_half saved[D / FRAGMENT];
+    if constexpr (!INT8 && SAVE_QUERIES) {
+        _Pragma("clang loop unroll(full)") for (short part = 0; part < D / FRAGMENT; ++part)
+            saved[part] = load_fragment<true>(queries + part * FRAGMENT, stride, mine, at);
+    }
+
     AttentionState<D> state;
     device const ushort *route = routes + index * tiles;
     for (int entry = 0; entry < int(counts[index]); ++entry) {
@@ -513,7 +534,8 @@ void sparse_attention(device half *q, device half *k, device half *v, device flo
                                      scales + (int(p[5]) + base + block) * heads + head, stride,
                                      stride, heads, heads});
             else
-                attend(HalfScores<D>{queries, k + at_key, stride, stride});
+                attend(HalfScores<D>{queries, k + at_key, stride, stride,
+                                     SAVE_QUERIES ? saved : nullptr});
         }
     }
 
@@ -557,8 +579,9 @@ void sparse_attention(device half *q, device half *k, device half *v, device flo
     device const float *key_mean [[buffer(9)]], device const float *gate [[buffer(10)]],
     constant uint *p [[buffer(11)]], uint g [[threadgroup_position_in_grid]],
     uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    sparse_attention<false>(q, k, v, o, starts, lengths, routes, counts, tails, key_mean, gate,
-                            nullptr, nullptr, nullptr, p, g, simd, lane);
+    sparse_attention<false, !FRAGMENT_PAIRS>(q, k, v, o, starts, lengths, routes, counts, tails,
+                                             key_mean, gate, nullptr, nullptr, nullptr, p, g, simd,
+                                             lane);
 }
 
 // mpp_sparse_attention_128 with the scores of INT8 queries and keys, one scale a token and head.
@@ -617,13 +640,23 @@ void product_depth(thread vec<int, 8> (&acc)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAG
 // product_depth<false> over one whole PRODUCT_DEPTH from `a` and `b`, which point at its start.
 // With the depth's length known and the offsets taken from its own start, the compiler keeps the
 // loads' addresses simple and overlaps four steps' loads with the products before them.
+template <bool SHORT>
 void product_whole_depth(thread vec<int, 8> (&acc)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAGMENT_COLS],
                          device const int8_t *a, device const int8_t *b, int K, short2 at,
-                         int weight_step) {
+                         int weight_step, int rows) {
     _Pragma("clang loop unroll_count(4)") for (int k = 0; k < PRODUCT_DEPTH; k += FRAGMENT) {
         vec<int8_t, 8> left[PRODUCT_FRAGMENT_ROWS], right[PRODUCT_FRAGMENT_COLS];
-        _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
-            left[m] = load_block<false, false, int8_t>(a + m * FRAGMENT * K + k, K, 0, 0, at);
+        _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m) {
+            if constexpr (SHORT) {
+                _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
+                    const int r = min(m * FRAGMENT + at.y + i * 8, rows - 1);
+                    _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j)
+                        left[m][i * 4 + j] = a[r * K + k + at.x + fragment_column(j)];
+                }
+            } else {
+                left[m] = load_block<false, false, int8_t>(a + m * FRAGMENT * K + k, K, 0, 0, at);
+            }
+        }
         _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n)
             right[n] = load_block<false, true, int8_t>(b + n * weight_step * K + k, K, 0, 0, at);
         _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
@@ -659,8 +692,9 @@ void lora_up(thread fragment_float (&result)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAG
 // a depth of whole PRODUCT_DEPTHs. A group whose outputs run past the last row or column moves back
 // until they end there and writes only those of its own outputs it did not move over, so it reads
 // whole fragments and the product needs no checked loads, which slow the loop down by a tenth even
-// where they never run. Without INSIDE, the checked loads take any shape.
-template <bool INSIDE, bool HALVES>
+// where they never run. With SHORT fewer rows than a group takes are available. Place all
+// eight groups side by side and repeat the last row for lanes that never write.
+template <bool INSIDE, bool HALVES, bool SHORT>
 void int8_product(device int8_t *a, device int8_t *b, device float *c, device const float *scales,
                   device const float *outputs, device const float *bias, device float *mid,
                   device half *up, constant uint *p, uint g, uint simd, uint lane) {
@@ -672,12 +706,15 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
     const int band = g / (BAND * tiles), in_band = g % (BAND * tiles);
     const int band_rows = min(BAND, row_tiles - band * BAND);
     // The group's own first output row and column, and those it reads from.
-    const int own_row = (band * BAND + in_band % band_rows) * PRODUCT_TILE +
-                        int(simd / GROUP_COLUMNS) * PRODUCT_GROUP_ROWS;
-    const int own_col =
-        (in_band / band_rows) * PRODUCT_TILE + int(simd % GROUP_COLUMNS) * PRODUCT_GROUP_COLS;
+    constexpr int GROUPS = (PRODUCT_TILE / PRODUCT_GROUP_ROWS) * GROUP_COLUMNS;
+    const int own_row = SHORT ? 0
+                              : (band * BAND + in_band % band_rows) * PRODUCT_TILE +
+                                    int(simd / GROUP_COLUMNS) * PRODUCT_GROUP_ROWS;
+    const int own_col = SHORT ? (int(g) * GROUPS + int(simd)) * PRODUCT_GROUP_COLS
+                              : (in_band / band_rows) * PRODUCT_TILE +
+                                    int(simd % GROUP_COLUMNS) * PRODUCT_GROUP_COLS;
     const int row = INSIDE ? min(own_row, M - PRODUCT_GROUP_ROWS) : own_row;
-    const int col = INSIDE ? min(own_col, N - PRODUCT_GROUP_COLS) : own_col;
+    const int col = INSIDE || SHORT ? min(own_col, N - PRODUCT_GROUP_COLS) : own_col;
     // A group past the last rows or columns still takes every depth, since the eight take it
     // together; its checked loads read nothing, or with INSIDE it reads the last outputs again.
     const int rows = M - row, cols = N - col;
@@ -696,8 +733,8 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
     device const int8_t *left = a + max(row, 0) * K, *right = b + max(weight_col, 0) * K;
     for (int depth = 0; depth < K; depth += PRODUCT_DEPTH) {
         threadgroup_barrier(mem_flags::mem_none);
-        if (INSIDE) {
-            product_whole_depth(acc, left + depth, right + depth, K, at, weight_step);
+        if constexpr (INSIDE || SHORT) {
+            product_whole_depth<SHORT>(acc, left + depth, right + depth, K, at, weight_step, rows);
             continue;
         }
         const int end = min(depth + PRODUCT_DEPTH, K);
@@ -767,7 +804,7 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
     }
 }
 
-#define INT8_PRODUCT(NAME, INSIDE, HALVES)                                                         \
+#define INT8_PRODUCT(NAME, INSIDE, HALVES, SHORT)                                                  \
     [[kernel, max_total_threads_per_threadgroup(256)]] void NAME(                                  \
         device int8_t *a [[buffer(0)]], device int8_t *b [[buffer(1)]],                            \
         device float *c [[buffer(2)]], device const float *scales [[buffer(3)]],                   \
@@ -775,13 +812,159 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
         device float *mid [[buffer(6)]], device half *up [[buffer(7)]],                            \
         constant uint *p [[buffer(8)]], uint g [[threadgroup_position_in_grid]],                   \
         uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {   \
-        int8_product<INSIDE, HALVES>(a, b, c, scales, outputs, bias, mid, up, p, g, simd, lane);   \
+        int8_product<INSIDE, HALVES, SHORT>(a, b, c, scales, outputs, bias, mid, up, p, g, simd,   \
+                                            lane);                                                 \
     }
-INT8_PRODUCT(mpp_int8, false, false)
-INT8_PRODUCT(mpp_int8_inside, true, false)
-INT8_PRODUCT(mpp_int8_halves, false, true)
-INT8_PRODUCT(mpp_int8_halves_inside, true, true)
+INT8_PRODUCT(mpp_int8, false, false, false)
+INT8_PRODUCT(mpp_int8_inside, true, false, false)
+INT8_PRODUCT(mpp_int8_halves, false, true, false)
+INT8_PRODUCT(mpp_int8_halves_inside, true, true, false)
+INT8_PRODUCT(mpp_int8_short, false, false, true)
+INT8_PRODUCT(mpp_int8_halves_short, false, true, true)
 #undef INT8_PRODUCT
+
+// Fused INT8 qkv_proj + per-head Q/K RMSNorm + RoPE + FP16 packing for 128-dim heads.
+// Each 128 × 128 output tile is one complete attention head (`tensor = col_tile / heads`,
+// `head = col_tile % heads`), so V writes FP16 directly from registers and Q/K normalize and
+// rotate 16 rows at a time in 16 KB of threadgroup memory without writing the FP32 qkv matrix.
+[[kernel, max_total_threads_per_threadgroup(256)]] void mpp_int8_qkv_inside(
+    device int8_t *a [[buffer(0)]], device int8_t *b [[buffer(1)]],
+    device const float *scales [[buffer(2)]], device const float *outputs [[buffer(3)]],
+    device const float *bias [[buffer(4)]], device float *mid [[buffer(5)]],
+    device half *up [[buffer(6)]], device const float *q_norm [[buffer(7)]],
+    device const float *k_norm [[buffer(8)]], device const float *angles [[buffer(9)]],
+    device half *q [[buffer(10)]], device half *k [[buffer(11)]], device half *v [[buffer(12)]],
+    constant uint *p [[buffer(13)]], uint g [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr int GROUP_COLUMNS = PRODUCT_TILE / PRODUCT_GROUP_COLS;
+    threadgroup float head_tile[2][FRAGMENT][128];
+
+    const int M = int(p[0]), heads = int(p[1]), K = int(p[2]), rank = int(p[4]);
+    const uint flags = p[3];
+    const int N = 3 * heads * 128;
+    const int tiles = 3 * heads;
+    const int row_tiles = (M + PRODUCT_TILE - 1) / PRODUCT_TILE, BAND = max(int(p[5]), 1);
+    const int band = int(g) / (BAND * tiles), in_band = int(g) % (BAND * tiles);
+    const int band_rows = min(BAND, row_tiles - band * BAND);
+    const int col_tile = in_band / band_rows;
+    const int tensor = col_tile / heads, head = col_tile % heads;
+    const int row_group = int(simd / GROUP_COLUMNS), col_group = int(simd % GROUP_COLUMNS);
+    const int own_row =
+        (band * BAND + in_band % band_rows) * PRODUCT_TILE + row_group * PRODUCT_GROUP_ROWS;
+    const int col = col_tile * PRODUCT_TILE + col_group * PRODUCT_GROUP_COLS;
+    const int row = min(own_row, M - PRODUCT_GROUP_ROWS);
+    const int rows = M - row, cols = N - col;
+    const short2 at = fragment_coord(lane);
+
+    vec<int, 8> acc[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAGMENT_COLS];
+    _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
+        _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n)
+            acc[m][n] = 0;
+    device const int8_t *left = a + max(row, 0) * K, *right = b + col * K;
+    for (int depth = 0; depth < K; depth += PRODUCT_DEPTH) {
+        threadgroup_barrier(mem_flags::mem_none);
+        product_whole_depth<false>(acc, left + depth, right + depth, K, at, FRAGMENT, rows);
+    }
+
+    fragment_float result[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAGMENT_COLS];
+    _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m) {
+        _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n) {
+            _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
+                const int r = row + m * FRAGMENT + at.y + i * 8;
+                const float row_scale = r < M ? scales[r] : 0.0f;
+                _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
+                    const int column = col + n * FRAGMENT + at.x + fragment_column(j);
+                    float value = float(acc[m][n][i * 4 + j]) * row_scale;
+                    if (flags & SCALE_OUTPUTS)
+                        value *= outputs[column];
+                    if (flags & ADD_BIAS)
+                        value += bias[column];
+                    result[m][n][i * 4 + j] = value;
+                }
+            }
+        }
+    }
+    if (flags & ADD_LORA) {
+        if (rank % FRAGMENT == 0)
+            lora_up<false>(result, mid, up, rank, row, col, rows, cols, at, FRAGMENT);
+        else
+            lora_up<true>(result, mid, up, rank, row, col, rows, cols, at, FRAGMENT);
+    }
+
+    if (tensor == 2) {
+        _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m) {
+            _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n) {
+                _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
+                    const int r = row + m * FRAGMENT + at.y + i * 8;
+                    if (r >= own_row && r < M) {
+                        const size_t base = (size_t(r) * size_t(heads) + size_t(head)) * 128;
+                        _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
+                            const int d = col_group * PRODUCT_GROUP_COLS + n * FRAGMENT + at.x +
+                                          fragment_column(j);
+                            v[base + size_t(d)] = half(result[m][n][i * 4 + j]);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const uint pairs = p[6];
+    const float epsilon = as_type<float>(p[7]);
+    device const float *norm_w = tensor == 0 ? q_norm : k_norm;
+    device half *out = tensor == 0 ? q : k;
+    for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m) {
+        _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n) {
+            _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
+                const int local_r = at.y + i * 8;
+                _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
+                    const int local_c =
+                        col_group * PRODUCT_GROUP_COLS + n * FRAGMENT + at.x + fragment_column(j);
+                    head_tile[row_group][local_r][local_c] = result[m][n][i * 4 + j];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int rr = 0; rr < 4; ++rr) {
+            const int local_r = col_group * 4 + rr;
+            const int r = row + m * FRAGMENT + local_r;
+            if (r >= own_row && r < M) {
+                float x[4], squares = 0.0f;
+                for (uint c = 0; c < 4; ++c) {
+                    const uint d = lane + c * 32;
+                    x[c] = head_tile[row_group][local_r][d];
+                    squares += x[c] * x[c];
+                }
+                const float inverse = rsqrt(simd_sum(squares) / 128.0f + epsilon);
+                for (uint c = 0; c < 4; ++c)
+                    x[c] *= inverse * norm_w[lane + c * 32];
+                if (pairs) {
+                    for (uint c = 0; c < 4; ++c)
+                        head_tile[row_group][local_r][lane + c * 32] = x[c];
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint c = 0; c < 4; ++c) {
+                        const uint d = lane + c * 32, pair = d % pairs;
+                        if (d >= 2 * pairs)
+                            continue;
+                        const float angle = angles[size_t(r) * size_t(pairs) + pair];
+                        const float first = head_tile[row_group][local_r][pair];
+                        const float second = head_tile[row_group][local_r][pair + pairs];
+                        x[c] = d < pairs ? first * cos(angle) - second * sin(angle)
+                                         : first * sin(angle) + second * cos(angle);
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                const size_t base = (size_t(r) * size_t(heads) + size_t(head)) * 128;
+                for (uint c = 0; c < 4; ++c) {
+                    const uint d = lane + c * 32;
+                    out[base + d] = half(x[c]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
 
 // A convolution of the video VAE's encoder as a product over im2col rows that are never written:
 // each SIMD group reads the taps of its output pixels straight from the FP16 activation
@@ -849,8 +1032,12 @@ mpp_video_convolution(device const half *x [[buffer(0)]], device const half *w [
     _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
         _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n)
             acc[m][n] = 0;
-    const int kernel_taps = taps * size * size;
-    for (int tap = 0; tap < kernel_taps; ++tap) {
+    // For a still image the other temporal planes multiply only padding. The upscaler
+    // keeps the centre plane and the causal encoder keeps the last one.
+    const bool still = input_frames == 1 && output_frames == 1;
+    const int first = still ? (zero_padding ? taps / 2 : taps - 1) * size * size : 0;
+    const int end = still ? first + size * size : taps * size * size;
+    for (int tap = first; tap < end; ++tap) {
         threadgroup_barrier(mem_flags::mem_none);
         const int kt = tap / (size * size), ky = tap / size % size, kx = tap % size;
         // Where each of the lane's rows reads this tap, and whether it is a frame of its sequence
