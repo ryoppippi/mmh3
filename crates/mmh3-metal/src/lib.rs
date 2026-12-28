@@ -156,6 +156,7 @@ unsafe extern "C" {
         bytes: usize,
         release: extern "C" fn(*const c_void),
         owner: *const c_void,
+        limit: u64,
     ) -> *mut c_void;
     fn mmh3_metal_free(context: *mut c_void, buffer: *mut c_void);
     fn mmh3_metal_stats(context: *mut c_void, output: *mut u64);
@@ -488,13 +489,14 @@ impl Device {
     /// let go of every buffer over it, which is after the last command that reads one completes.
     pub(crate) fn wrap(&self, region: &Arc<Region>, offset: usize, bytes: usize) -> Result<Buffer> {
         // Metal takes whole pages, so a buffer's length runs to the end of its last page.
-        let length = bytes.next_multiple_of(PAGE);
-        if bytes == 0 || !offset.is_multiple_of(PAGE) || offset + length > region.bytes {
+        if bytes == 0 || !offset.is_multiple_of(PAGE) || bytes > region.bytes.saturating_sub(offset)
+        {
             return Err(Error::new(format!(
                 "{bytes} bytes at {offset} are not whole pages of a {}-byte region",
                 region.bytes
             )));
         }
+        let length = bytes.next_multiple_of(PAGE);
         reserve(bytes)?;
 
         extern "C" fn release(owner: *const c_void) {
@@ -512,6 +514,7 @@ impl Device {
                 length,
                 release,
                 owner,
+                LIMIT.load(Ordering::Relaxed) as u64,
             )
         })
         .ok_or_else(|| {
@@ -709,6 +712,8 @@ mod tests {
             device.wrap(&region, PAGE, PAGE + 1).is_err(),
             "a buffer past the region"
         );
+        assert!(device.wrap(&region, PAGE, usize::MAX).is_err());
+        assert!(device.wrap(&region, usize::MAX - PAGE + 1, PAGE).is_err());
         assert!(!Region::unused(&region));
         assert!(Region::bytes_mut(&mut region).is_none());
         assert_eq!(buffer.to_bytes().unwrap(), vec![7; 100]);

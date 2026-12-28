@@ -255,7 +255,7 @@ private final class Context {
 
     private func makeRoom(for bytes: Int, within share: Int) {
         // Queued reads may still pin other entries. A sync can make them useful again.
-        while device.currentAllocatedSize + bytes > share,
+        while device.currentAllocatedSize > share - bytes,
               let index = pool.firstIndex(where: { $0.readyAfter <= completed })
         {
             pooledBytes -= pool.remove(at: index).bytes
@@ -288,6 +288,19 @@ private final class Context {
         return pool.remove(at: index).buffer
     }
 
+    // The host counts live buffers. Released ones can still occupy pages in the
+    // pool or in an unfinished command when a new shape or mapped weight arrives.
+    func reclaim(for bytes: Int, limit: UInt64, access: Access?) throws -> MTLBuffer? {
+        let share = Int(min(device.recommendedMaxWorkingSetSize, limit == 0 ? .max : limit))
+        makeRoom(for: bytes, within: share)
+        if device.currentAllocatedSize > share - bytes, pending != nil || !inFlight.isEmpty {
+            try synchronize()
+            if let access, let hit = take(bytes, access: access) { return hit }
+            makeRoom(for: bytes, within: share)
+        }
+        return nil
+    }
+
     func allocate(_ bytes: Int, access: Access, limit: UInt64) throws -> MTLBuffer? {
         if let executionError { throw executionError }
         try reapCompleted()
@@ -301,15 +314,7 @@ private final class Context {
             if let hit = take(bytes, access: access) { return hit }
         }
 
-        // The host counts live buffers. Released ones can still occupy pages in the
-        // pool or in an unfinished command when the next shape needs different sizes.
-        let share = Int(min(device.recommendedMaxWorkingSetSize, limit == 0 ? .max : limit))
-        makeRoom(for: bytes, within: share)
-        if device.currentAllocatedSize + bytes > share, pending != nil || !inFlight.isEmpty {
-            try synchronize()
-            if let hit = take(bytes, access: access) { return hit }
-            makeRoom(for: bytes, within: share)
-        }
+        if let hit = try reclaim(for: bytes, limit: limit, access: access) { return hit }
         var fresh = device.makeBuffer(length: bytes, options: .storageModeShared)
         if fresh == nil, pending != nil || !inFlight.isEmpty || !pool.isEmpty {
             try synchronize()
@@ -672,11 +677,18 @@ func metalStorage(_ pointer: UnsafeMutableRawPointer, _ length: Int, _ weight: B
 @_cdecl("mmh3_metal_wrap")
 func metalWrap(
     _ pointer: UnsafeMutableRawPointer, _ address: UnsafeMutableRawPointer, _ bytes: Int,
-    _ release: @escaping @convention(c) (UnsafeRawPointer?) -> Void, _ owner: UnsafeRawPointer?
+    _ release: @escaping @convention(c) (UnsafeRawPointer?) -> Void, _ owner: UnsafeRawPointer?,
+    _ limit: UInt64
 ) -> UnsafeMutableRawPointer? {
     autoreleasepool {
         locked(pointer) { ctx in
-            if let error = ctx.executionError {
+            do {
+                if let error = ctx.executionError { throw error }
+                if limit != 0 {
+                    try ctx.reapCompleted()
+                    _ = try ctx.reclaim(for: bytes, limit: limit, access: nil)
+                }
+            } catch {
                 release(owner)
                 _ = fail(error)
                 return nil

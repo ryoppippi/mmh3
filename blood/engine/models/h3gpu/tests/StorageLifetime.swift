@@ -38,6 +38,18 @@ private enum StorageLifetime {
             }
             gpuFree(device, smaller)
             precondition(buffer != nil)
+            let pageBytes = 16 << 20
+            let pages = UnsafeMutableRawPointer.allocate(byteCount: pageBytes, alignment: 16 << 10)
+            let weight = metalWrap(device, pages, pageBytes, { $0!.deallocate() }, pages, budget)!
+            precondition(buffer == nil, "Idle scratch crowded out a mapped weight")
+            precondition(gpuStorage(weight, pageBytes) == pages)
+            gpuFree(device, weight)
+            let last = gpuScratch(device, pageBytes, false, budget)!
+            autoreleasepool {
+                buffer = Unmanaged<AnyObject>.fromOpaque(last).takeUnretainedValue()
+            }
+            gpuFree(device, last)
+            precondition(buffer != nil)
             gpuDestroy(device)
             if buffer != nil {
                 print("The Metal allocation outlived its device and its last owner")
