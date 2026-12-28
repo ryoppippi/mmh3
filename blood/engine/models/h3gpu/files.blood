@@ -103,10 +103,15 @@ priv fn serve_reads(lanes: Lanes) needs { Disk } {
     }
 }
 
+priv fn valid_range(base: u64, offset: u64, size: u64) -> bool {
+    size == 0 || (base != 0 && base <= std.u64.MAX - size &&
+        size <= 9223372036854775807 && offset <= 9223372036854775807 - size)
+}
+
 pub layer Serial: Reader needs { Disk } {
     fn asynchronous() -> bool { false }
     fn submit(fd: i32, base: u64, offset: u64, size: u64) -> Transfer {
-        immediate(fill(fd,base,offset,size))
+        immediate(valid_range(base,offset,size) && fill(fd,base,offset,size))
     }
 }
 
@@ -114,28 +119,35 @@ pub layer Pooled(lanes: Lanes): Reader needs { Disk } {
     fn asynchronous() -> bool { true }
     fn submit(fd: i32, base: u64, offset: u64, size: u64) -> Transfer {
         if size == 0 { return immediate(true) }
-        if base == 0 || base > std.u64.MAX - size || size > 9223372036854775807 || offset > 9223372036854775807 - size {
-            return immediate(false)
-        }
+        if !valid_range(base,offset,size) { return immediate(false) }
         let chunks = (size + READ_CHUNK - 1) / READ_CHUNK
         if chunks <= 1 { return immediate(lanes.read(Range { fd, base, offset, size })) }
-        let count = std.num.min(lanes.readers, chunks)
-        let bytes = ((size + count - 1) / count + 16383) / 16384 * 16384
-        let replies = std.sync.Channel.new<bool>(count)
-        let submitted = 0u64
-        for i in 0..count {
-            let start = i * bytes
-            if start >= size { break }
-            let span = Range { fd, base: base+start, offset: offset+start, size: std.num.min(size-start,bytes) }
-            let part = Part { span, reply: replies.sink() }
-            submitted += 1
+        split_read(Range { fd, base, offset, size }, std.num.min(lanes.readers, chunks)) { move part =>
             if lanes.jobs.send(move part) is .Err(e) {
                 match move e { .Closed { item } => complete(move item,false), .Full { item } => complete(move item,false) }
-                break
+                return false
             }
+            true
         }
-        Transfer { replies: .Some(move replies), count: submitted, ok: true }
     }
+}
+
+priv fn split_read(p: Range, count: u64, enqueue: (move Part) -> bool from { enqueue }) -> Transfer {
+    let bytes = ((p.size + count - 1) / count + 16383) / 16384 * 16384
+    let replies = std.sync.Channel.new<bool>(count)
+    // Dropping the last sink closes the channel. A worker can finish before
+    // the next part has even been enqueued.
+    let sender = replies.sink()
+    defer std.sync.Sink.release(move sender)
+    let submitted = 0u64
+    for i in 0..count {
+        let start = i * bytes
+        if start >= p.size { break }
+        let span = Range { fd: p.fd, base: p.base+start, offset: p.offset+start, size: std.num.min(p.size-start,bytes) }
+        submitted += 1
+        if !enqueue(Part { span, reply: sender.share() }) { break }
+    }
+    Transfer { replies: .Some(move replies), count: submitted, ok: true }
 }
 
 linear struct Pending { at: u64, buf: u64, bytes: u64, ticket: Transfer }
@@ -258,4 +270,20 @@ test "a closed reader pool fails the transfer without waiting for an absent writ
         let batch = Reader.submit(-1,1,0,READ_CHUNK+1)
         assert !Transfer.finish(move batch)
     }
+}
+
+test "the first part may finish before the next is submitted" {
+    let span = Range { fd: -1, base: 1, offset: 0, size: READ_CHUNK + 1 }
+    let ticket = split_read(span,2) { move part =>
+        complete(move part,true)
+        true
+    }
+    assert Transfer.finish(move ticket)
+}
+
+test "read ranges must fit the address and file offset" {
+    assert valid_range(0,0,0) && valid_range(1,0,1)
+    assert !valid_range(0,0,1) && !valid_range(std.u64.MAX,0,1)
+    assert !valid_range(1,9223372036854775807,1)
+    assert !valid_range(1,0,std.u64.MAX)
 }
