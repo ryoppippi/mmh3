@@ -1,50 +1,29 @@
 namespace h3codec
 
-fn big(mut bytes: std.bytes.Bytes, n: u64) {
-    bytes.push_byte(((n >> 24) & 255).to_u8())
-    bytes.push_byte(((n >> 16) & 255).to_u8())
-    bytes.push_byte(((n >> 8) & 255).to_u8())
-    bytes.push_byte((n & 255).to_u8())
-}
-
-fn chunk(mut out: std.bytes.Bytes, name: [u8], data: [u8]) needs { Media } {
-    big(mut out, data.len())
-    out.push_bytes(name)
-    out.push_bytes(data)
-    let crc = Media.checksum(0,name,4)
-    if !data.is_empty() { crc = Media.checksum(crc,data,data.len().to_u32()) }
-    big(mut out,crc)
+fn sub_rows(pixels: [f32], width: u64, height: u64) -> Vec<u8> needs { Media } fails { h3media.Error } {
+    let n = pixels.len()
+    if width == 0 || height == 0 || width > 2147483647 || height > 2147483647 ||
+        height > n/3/width || n != 3*width*height {
+        fail bad("expected non-empty RGB [3, frames, height, width]")
+    }
+    let rows = Vec.filled<u8>(n+height,0)
+    if Media.png_rows(pixels,mut rows,width,height) != 0 { fail bad("non-finite pixel") }
+    rows
 }
 
 pub fn image(path: str, pixels: [f32], width: u64, height: u64) needs { Media, std.sys.Fs }
     fails { h3media.Error, std.sys.IoError } {
     if path.is_empty() || path.contains("\0") { fail bad("invalid image destination") }
-    let rgb = h3media.rgb(pixels,width,height)?
-    let stride = width*3
-    let rows = std.bytes.Bytes.with_capacity(height*(stride+1))
-    for y in 0..height {
-        let line = rgb[y*stride..(y+1)*stride]
-        rows.push_byte(1)
-        rows.push_bytes(line[0..3])
-        for i in 3..stride {
-            rows.push_byte(((line[i].to_u64()+256-line[i-3].to_u64()) & 255).to_u8())
-        }
+    let n = pixels.len()
+    if width == 0 || height == 0 || width > 2147483647 || height > 2147483647 ||
+        height > n/3/width || n != 3*width*height {
+        fail bad("expected non-empty RGB [3, frames, height, width]")
     }
-    let raw = rows.into_vec()
-    let size: [u64;1] = [Media.compress_bound(raw.len())]
-    if size[0] == 0 || size[0] > 2147483647 { fail bad("PNG exceeds a single data chunk") }
-    let data = Vec.filled<u8>(size[0],0)
-    if Media.compress(mut data,mut size,raw,raw.len(),3) != 0 { fail bad("PNG compression failed") }
-    let header = std.bytes.Bytes.new()
-    big(mut header,width)
-    big(mut header,height)
-    header.push_bytes([8,2,0,0,0])
-    let out = std.bytes.Bytes.with_capacity(size[0]+57)
-    out.push_bytes([137,80,78,71,13,10,26,10])
-    chunk(mut out,[73,72,68,82],header.into_vec())
-    chunk(mut out,[73,68,65,84],data[0..size[0]])
-    chunk(mut out,[73,69,78,68],[])
-    std.sys.Fs.write_atomic(path,out.into_vec())?
+    let status = Media.write_png(terminated(path)?, pixels, width, height)
+    if status == 1 { fail bad("non-finite pixel") }
+    if status == 2 { fail bad("PNG exceeds a single data chunk") }
+    if status == 3 { fail bad("PNG compression failed") }
+    if status != 0 { fail bad("failed to write PNG $path") }
 }
 
 test "PNG preserves truncated RGB codes across rows and channels" {
@@ -62,3 +41,35 @@ test "PNG preserves truncated RGB codes across rows and channels" {
     }
 }
 
+
+test "PNG rows carry the h3media.rgb codes" {
+    provide { Media } {
+        let edges: Vec<f32> = [-1000000.0,-1.0,-0.0,0.0,0.000001,0.003921,0.003922,0.25,0.5,0.75,0.996078,0.999999,1.0,1.000001,2.0,1000000.0]
+        for (width,height) in [(1u64,1u64),(1,7),(7,1),(31,29)] {
+            let count = width*height*3
+            let pixels = Vec.with_capacity<f32>(count)
+            for i in 0..count {
+                if i%2 == 0 { pixels.push(edges[(i/2)%edges.len()]) }
+                else { pixels.push((i%771).to_f32()/765.0) }
+            }
+            let rows = sub_rows(pixels,width,height)?
+            let expected = h3media.rgb(pixels,width,height)?
+            let stride = width*3
+            assert rows.len() == height*(stride+1)
+            for y in 0..height {
+                let line = rows[y*(stride+1)..(y+1)*(stride+1)]
+                assert line[0] == 1
+                let left = [0u64;3]
+                for i in 0..stride {
+                    left[i%3] = (left[i%3]+line[i+1].to_u64()) & 255
+                    assert left[i%3] == expected[y*stride+i].to_u64()
+                }
+            }
+        }
+        for bits in [0x7fc00000u32,0x7f800000,0xff800000] {
+            let pixels: Vec<f32> = [0.0,0.0,std.f32.from_bits(bits)]
+            let failed = try { let _ = sub_rows(pixels,1,1)?; false } catch { h3media.Error { .. } => true }
+            assert failed
+        }
+    }
+}

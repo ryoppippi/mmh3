@@ -5,6 +5,8 @@ pub extern service Media {
     fn compress_bound(n: u64) -> u64 = "compressBound"
     fn compress(@ptr mut output: [u8], @ptr mut length: [u64], @ptr input: [u8], n: u64, level: i32) -> i32 = "compress2"
     fn checksum(crc: u64, @ptr bytes: [u8], length: u32) -> u64 = "crc32"
+    fn png_rows(@ptr planes: [f32], @ptr mut rows: [u8], width: u64, height: u64) -> i32 = "h3codec_png_rows"
+    fn write_png(@ptr path: [u8], @ptr planes: [f32], width: u64, height: u64) -> i32 = "h3codec_write_png"
     fn write_device(@ptr path: [u8], buffer: u64, @ptr sound: [f32], w: u64, h: u64, t: u64, samples: u64, @ptr mut error: [u8]) -> i32 = "h3codec_write_device"
     fn write(@ptr path: [u8], @ptr pixels: [f32], @ptr sound: [f32], w: u64, h: u64, t: u64, samples: u64, @ptr mut error: [u8]) -> i32 = "h3codec_write"
     fn write_yuv(@ptr path: [u8], @ptr frames: [u8], @ptr sound: [f32], w: u64, h: u64, t: u64, samples: u64, @ptr mut error: [u8]) -> i32 = "h3codec_write_yuv"
