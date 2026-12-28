@@ -128,7 +128,7 @@ const DIGEST_SAMPLE_BYTES: usize = 64;
 /// two files of the same layout apart: the fl2va and ref2va DiTs have byte-identical headers, so a
 /// digest of the layout alone would name either of them.
 pub fn digest(file: &SafeTensors) -> u64 {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::FileExt;
 
     let layout = worker::digest(file.tensors().iter().map(|tensor| {
         (
@@ -140,9 +140,6 @@ pub fn digest(file: &SafeTensors) -> u64 {
         )
     }));
     let tensors = file.tensors();
-    let Ok(mut handle) = std::fs::File::open(file.path()) else {
-        return layout;
-    };
     let mut hash = layout;
     let mut sample = [0u8; DIGEST_SAMPLE_BYTES];
     for tensor in tensors
@@ -156,10 +153,10 @@ pub fn digest(file: &SafeTensors) -> u64 {
         // From the middle of the tensor, where a pruned or padded file is least likely to hold the
         // zeros that two different checkpoints would share.
         let middle = (bytes / 2 - DIGEST_SAMPLE_BYTES / 2) as u64;
-        if handle
-            .seek(SeekFrom::Start(file.file_offset(tensor) + middle))
+        if file
+            .reader()
+            .read_exact_at(&mut sample, file.file_offset(tensor) + middle)
             .is_err()
-            || handle.read_exact(&mut sample).is_err()
         {
             return layout;
         }
@@ -3607,7 +3604,7 @@ impl Exchanger<'_> {
 /// own by path and a worker will have named it something else, so the digest of the safetensors
 /// header is what the two agree on.
 #[cfg(any(feature = "cuda", feature = "metal"))]
-fn find_checkpoint(models: &Path, digest_wanted: u64, directories: &[&str]) -> Option<PathBuf> {
+fn find_checkpoint(models: &Path, digest_wanted: u64, directories: &[&str]) -> Option<SafeTensors> {
     let mut files: Vec<PathBuf> = directories
         .iter()
         .filter_map(|directory| std::fs::read_dir(models.join(directory)).ok())
@@ -3618,7 +3615,8 @@ fn find_checkpoint(models: &Path, digest_wanted: u64, directories: &[&str]) -> O
     files.sort();
     files
         .into_iter()
-        .find(|path| SafeTensors::open(path).is_ok_and(|file| digest(&file) == digest_wanted))
+        .filter_map(|path| SafeTensors::open(&path).ok())
+        .find(|file| digest(file) == digest_wanted)
 }
 
 /// The keyframes and references of a session, read back from what `session_conditions` named and
@@ -3839,10 +3837,9 @@ fn dit_key(open: &OpenSession) -> DitKey {
 /// Reads a DiT into the table, letting go of the one it replaces first so that the memory that one
 /// held is memory this read may use.
 #[cfg(any(feature = "cuda", feature = "metal"))]
-fn read_dit(kept: &mut Models, path: &Path) -> Result<Dit, Box<dyn Error>> {
-    let file = SafeTensors::open(path)?;
+fn read_dit(kept: &mut Models, file: &SafeTensors) -> Result<Dit, Box<dyn Error>> {
     kept.take_dit();
-    kept.read_fitting(|| Dit::load(&file, ""), || Dit::load_fitting(&file, ""))
+    kept.read_fitting(|| Dit::load(file, ""), || Dit::load_fitting(file, ""))
 }
 
 /// Reads the DiT a run is about to share, so that it is here when the session opens rather than
@@ -3870,14 +3867,14 @@ fn prepare_dit(kept: &mut Models, models: &Path, checkpoint: &worker::Checkpoint
         kept.keep_dit(key, dit);
         return;
     }
-    let Some(path) = find_checkpoint(models, checkpoint.digest, &["diffusion_models"]) else {
+    let Some(file) = find_checkpoint(models, checkpoint.digest, &["diffusion_models"]) else {
         return;
     };
-    match read_dit(kept, &path) {
+    match read_dit(kept, &file) {
         Ok(dit) => {
             println!(
                 "read {} in {:.1} s before it was asked for",
-                path.display(),
+                file.path().display(),
                 started.elapsed().as_secs_f64()
             );
             kept.keep_dit(
@@ -3888,7 +3885,7 @@ fn prepare_dit(kept: &mut Models, models: &Path, checkpoint: &worker::Checkpoint
                 dit,
             );
         }
-        Err(error) => eprintln!("warning: reading {} early: {error}", path.display()),
+        Err(error) => eprintln!("warning: reading {} early: {error}", file.path().display()),
     }
 }
 
@@ -3911,7 +3908,7 @@ fn session_dit<'a>(
             (dit, applied)
         }
         false => {
-            let path = find_checkpoint(models, open.checkpoint.digest, &["diffusion_models"])
+            let file = find_checkpoint(models, open.checkpoint.digest, &["diffusion_models"])
                 .ok_or_else(|| {
                     format!(
                         "no diffusion model here has the digest {:016x}",
@@ -3920,10 +3917,10 @@ fn session_dit<'a>(
                 })?;
             drop(taken);
             let started = Instant::now();
-            let dit = read_dit(kept, &path)?;
+            let dit = read_dit(kept, &file)?;
             println!(
                 "loaded {} in {:.1} s",
-                path.display(),
+                file.path().display(),
                 started.elapsed().as_secs_f64()
             );
             (dit, 0)
@@ -3932,7 +3929,7 @@ fn session_dit<'a>(
     set_session_precision(&mut dit, open.precision)?;
     // The leader's LoRAs and patches, in the order it added them, since they do not commute.
     for adapter in &open.adapters[applied..] {
-        let path =
+        let file =
             find_checkpoint(models, adapter.digest, &["loras", "patches"]).ok_or_else(|| {
                 format!(
                     "no LoRA or patch here has the digest {:016x}",
@@ -3940,10 +3937,10 @@ fn session_dit<'a>(
                 )
             })?;
         let started = Instant::now();
-        let layers = add_adapter(&mut dit, &SafeTensors::open(&path)?, adapter)?;
+        let layers = add_adapter(&mut dit, &file, adapter)?;
         println!(
             "added {} to {layers} layers at strength {} in {:.1} s",
-            path.display(),
+            file.path().display(),
             adapter.strength,
             started.elapsed().as_secs_f64()
         );
@@ -4605,6 +4602,22 @@ pub fn describe_timing(
 mod tests {
     use super::{SPEED_HEADER, kept_speed, with_speed};
     use mmh3_core::worker::{PeerLink, RDMA_ADDRESS_BYTES, Speed};
+
+    #[test]
+    fn samples_the_checkpoint_that_supplied_the_header() {
+        use mmh3_core::safetensors::{SafeTensors, write_f32};
+        let tmp = std::env::temp_dir().join(format!("mmh3-sample-{}", std::process::id()));
+        let next = tmp.with_extension("next");
+        write_f32(&tmp, &[("x", &[32], &[1.0; 32])], &[]).unwrap();
+        let file = SafeTensors::open(&tmp).unwrap();
+        let digest = super::digest(&file);
+        write_f32(&next, &[("x", &[32], &[2.0; 32])], &[]).unwrap();
+        std::fs::rename(next, &tmp).unwrap();
+        let replacement = SafeTensors::open(&tmp).unwrap();
+        std::fs::remove_file(&tmp).unwrap();
+        assert_eq!(super::digest(&file), digest);
+        assert_ne!(super::digest(&replacement), digest);
+    }
 
     fn link(peer: u32, byte: u8) -> PeerLink {
         PeerLink {

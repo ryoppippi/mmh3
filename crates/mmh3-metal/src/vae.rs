@@ -215,7 +215,7 @@ impl MetalVideoDecoder {
 
         Ok(Self {
             device: Device::shared()?,
-            file: SafeTensors::open(file.path()).map_err(|error| Error::new(error.to_string()))?,
+            file: file.clone(),
             prefix: prefix.to_owned(),
             weights: OnceCell::new(),
             channels,

@@ -34,24 +34,28 @@ pub struct MappedFile {
 unsafe impl Send for MappedFile {}
 unsafe impl Sync for MappedFile {}
 
+pub(crate) fn identity_of(info: &std::fs::Metadata) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::os::unix::fs::MetadataExt;
+    let mut version = DefaultHasher::new();
+    (
+        info.dev(),
+        info.ino(),
+        info.len(),
+        info.ctime(),
+        info.ctime_nsec(),
+        info.mtime(),
+        info.mtime_nsec(),
+    )
+        .hash(&mut version);
+    version.finish()
+}
+
 impl MappedFile {
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        use std::os::unix::fs::MetadataExt;
         let info = file.metadata()?;
-        let mut version = DefaultHasher::new();
-        (
-            info.dev(),
-            info.ino(),
-            info.len(),
-            info.ctime(),
-            info.ctime_nsec(),
-            info.mtime(),
-            info.mtime_nsec(),
-        )
-            .hash(&mut version);
-        let identity = version.finish();
+        let identity = identity_of(&info);
         let length = usize::try_from(info.len())
             .map_err(|_| io::Error::other("file is too large to map"))?;
         if length == 0 {
@@ -82,6 +86,10 @@ impl MappedFile {
             length,
             identity,
         })
+    }
+
+    pub(crate) fn reader(&self) -> &File {
+        &self.file
     }
 
     pub(crate) fn len(&self) -> usize {

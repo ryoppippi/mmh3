@@ -102,7 +102,7 @@ fn embedding(file: &SafeTensors) -> Result<(File, u64, DType)> {
         .get(&format!("{PREFIX}{EMBEDDING}"))
         .ok_or_else(|| Error::new(format!("missing tensor {PREFIX}{EMBEDDING}")))?;
     Ok((
-        File::open(file.path())?,
+        file.reader().try_clone()?,
         file.file_offset(embedding),
         embedding.dtype,
     ))
