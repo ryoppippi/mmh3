@@ -44,13 +44,21 @@ fn submit(d: Device, op: h3graph.Op, handles: [u64], mut ids: Vec<u64>, i: u64) 
     }
 }
 
-priv fn launch(d: Device, files: Files, mut cache: Cache, limit: u64, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str, Vec<f32>>, mut handles: [u64], mut borrowed: [bool]) needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
+priv fn launch(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str, Vec<f32>>, mut handles: [u64], mut borrowed: [bool]) needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
     let ids = Vec.with_capacity<u64>(30)
+    let ahead: Option<Pending> = .None
+    defer abandon_read(move ahead,d)
+    let overlap = plan.reads > 1 && cache.limit > READ_CHUNK && Reader.asynchronous()
     for i in 0..g.ops.len() {
         match g.ops[i] {
             .Bind { buf, source } => {
                 if source is .Checkpoint { file, offset, key } {
-                    let (h, kept) = cache.weight(d, files, file, offset, buf.bytes, key, limit)?
+                    let previous = cache.reads
+                    let (h, kept) = cache.weight(d, files, file, offset, buf.bytes, key, mut ahead, i)?
+                    if overlap && buf.bytes > READ_CHUNK && cache.reads != previous {
+                        let next = cache.ahead(d,files,g,i+1)
+                        abandon_read(std.mem.replace(mut ahead,move next),d)
+                    }
                     handles[buf.index()] = h
                     borrowed[buf.index()] = kept
                 } else {
@@ -79,17 +87,16 @@ priv fn launch(d: Device, files: Files, mut cache: Cache, limit: u64, g: h3graph
 
 pub fn Device.execute(d: Device, files: Files, g: h3graph.Graph, inputs: Map<str, Vec<f32>>, outputs: [h3graph.Buffer]) -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
     let plan = g.schedule(outputs)?
-    let _ = room(d, plan, 0)?
-    let cache = Cache { buffers: Map.new() }
-    provide { Collective.Local } { execute(d, files, mut cache, 0, g, plan, inputs, outputs)? }
+    let cache = Cache { buffers: Map.new(), limit: room(d, plan, 0)? }
+    provide { Collective.Local } { execute(d, files, mut cache, g, plan, inputs, outputs)? }
 }
 
-fn execute(d: Device, files: Files, mut cache: Cache, limit: u64, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str, Vec<f32>>,
+fn execute(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str, Vec<f32>>,
     outputs: [h3graph.Buffer]) -> Vec<Vec<f32>> needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
     let handles = Vec.filled<u64>(g.last.len(), 0)
     let borrowed = Vec.filled<bool>(g.last.len(), false)
     defer clear(d, handles, borrowed)
-    launch(d, files, mut cache, limit, g, plan, inputs, mut handles, mut borrowed)?
+    launch(d, files, mut cache, g, plan, inputs, mut handles, mut borrowed)?
     d.sync()?
     let result = Vec.with_capacity<Vec<f32>>(outputs.len())
     for b in outputs {
@@ -112,17 +119,16 @@ pub fn Output.close(move output: Output) needs { Gpu } {
 pub fn Device.output(d: Device, files: Files, g: h3graph.Graph, out: h3graph.Buffer) -> Output
     needs { Gpu, Reader } fails { h3graph.Problem } {
     let plan = g.schedule([out])?
-    let _ = room(d, plan, 0)?
-    let cache = Cache { buffers: Map.new() }
-    provide { Collective.Local } { retain(d,files,mut cache,0,g,plan,out)? }
+    let cache = Cache { buffers: Map.new(), limit: room(d, plan, 0)? }
+    provide { Collective.Local } { retain(d,files,mut cache,g,plan,out)? }
 }
 
-fn retain(d: Device, files: Files, mut cache: Cache, limit: u64, g: h3graph.Graph, plan: h3graph.Schedule, out: h3graph.Buffer) -> Output
+fn retain(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan: h3graph.Schedule, out: h3graph.Buffer) -> Output
     needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
     let handles = Vec.filled<u64>(g.last.len(),0)
     let borrowed = Vec.filled<bool>(g.last.len(),false)
     defer clear(d,handles,borrowed)
-    launch(d,files,mut cache,limit,g,plan,Map.new(),mut handles,mut borrowed)?
+    launch(d,files,mut cache,g,plan,Map.new(),mut handles,mut borrowed)?
     d.sync()?
     let raw = handles[out.index()]
     if raw == 0 || borrowed[out.index()] { fail h3graph.Problem { message: "expected an owned result" } }

@@ -1,5 +1,46 @@
 namespace h3gpu.probe
 
+priv fn read_checkpoint(d: h3gpu.Device, files: h3gpu.Files, file: u64, bytes: u64)
+    needs { h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
+    for missing in [true,false] {
+        let graph = h3graph.Graph.new()
+        let _ = graph.bind(1, bytes/4, bytes, .Checkpoint { file, offset: 0, key: "first" })?
+        if missing { let _ = graph.input("absent",1,1)? }
+        let _ = graph.bind(1,1,4,.Checkpoint { file, offset: 0, key: "small" })?
+        let second = graph.bind(1, bytes/4, bytes, .Checkpoint { file, offset: bytes, key: "second" })?
+        let error = try {
+            let _ = d.execute(files,graph,Map.new(),[second])?
+            ""
+        } catch { h3graph.Problem { message } => message }
+        if missing {
+            assert error == "missing graph input absent"
+        } else {
+            assert error == "incomplete read of $bytes bytes for second"
+        }
+        let good = h3graph.Graph.new()
+        let _ = good.bind(1, bytes/4, bytes, .Checkpoint { file, offset: 0, key: "first" })?
+        let last = good.bind(1, bytes/4, bytes, .Checkpoint { file, offset: bytes-4, key: "last" })?
+        let row = d.execute(files,good,Map.new(),[last])?
+        assert row[0][0] == 1.0 && row[0][bytes/4-1] == 2.0
+    }
+}
+
+priv fn check_pool(d: h3gpu.Device) needs { std.sys.Fs, std.sys.Env, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
+    fails { h3graph.Problem, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("mmh3-reads")?
+    defer tmp.close_quiet()
+    let path = tmp.join("weights")?
+    let bytes = 8388608u64 + 4
+    let data = Vec.zeroed_u8(2*bytes-4)
+    std.bytes.store_u32_le_slice(mut data,bytes-4,0x3f800000)
+    std.bytes.store_u32_le_slice(mut data,2*bytes-8,0x40000000)
+    std.sys.Fs.write(path,data)?
+    let files = h3gpu.Files.new()
+    defer h3gpu.Files.close(move files)
+    let file = files.add(path)?
+    read_checkpoint(d,files,file,bytes)?
+}
+
 pub fn main() fails { h3graph.Problem, std.sys.IoError } {
     provide { std.sys.Host, std.tasks.PoolTasks, h3gpu.Serial, h3gpu.Gpu, h3gpu.Disk } {
         let args = std.os.args()
@@ -31,6 +72,17 @@ pub fn main() fails { h3graph.Problem, std.sys.IoError } {
             }
             let after = d.stats()
             assert after[2] > before[2]
+            let readers = h3gpu.ReadPool.new(2)
+            defer h3gpu.ReadPool.release(move readers)
+            let lanes = readers.lanes()
+            scope {
+                let pool = fork { lanes.serve() }
+                defer {
+                    lanes.close()
+                    std.tasks.Task.join(move pool)
+                }
+                provide { h3gpu.Pooled(lanes) } { check_pool(d)? }
+            }
         }
         let stats = d.stats()
         std.sys.Stdio.eprintln("GPU arithmetic OK, tensor operations ${d.fast}, ${stats[0]} command buffers")

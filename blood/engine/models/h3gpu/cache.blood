@@ -2,6 +2,8 @@ namespace h3gpu
 
 struct Cache {
     buffers: Map<(u64, u64, u64), u64>
+    keep: bool = false
+    limit: u64 = 0
     bytes: u64 = 0
     hits: u64 = 0
     reads: u64 = 0
@@ -14,7 +16,7 @@ pub linear struct Weights {
 }
 
 pub fn Weights.new(d: Device, move files: Files) -> Weights {
-    Weights { files: move files, ctx: d.ctx, cache: Cache { buffers: Map.new() } }
+    Weights { files: move files, ctx: d.ctx, cache: Cache { buffers: Map.new(), keep: true } }
 }
 
 pub fn Weights.stats(w: Weights) -> (u64, u64, u64) {
@@ -37,16 +39,51 @@ pub fn Weights.close(move w: Weights) needs { Gpu, Disk } {
     Files.close(move files)
 }
 
-fn Cache.weight(mut c: Cache, d: Device, files: Files, id: u64, offset: u64, bytes: u64, key: str, limit: u64)
-    -> (u64, bool) needs { Gpu, Reader } fails { h3graph.Problem } {
+fn Cache.fits(c: Cache, bytes: u64, reserved: u64) -> bool {
+    c.bytes <= c.limit && reserved <= c.limit - c.bytes && bytes <= c.limit - c.bytes - reserved
+}
+
+fn Cache.ahead(c: Cache, d: Device, files: Files, g: h3graph.Graph, start: u64) -> Option<Pending>
+    needs { Gpu, Reader } {
+    for at in start..g.ops.len() {
+        if g.ops[at] is .Bind { buf, source } && buf.bytes > READ_CHUNK {
+            if source is .Checkpoint { file, offset, key } {
+                if c.buffers.contains((file,offset,buf.bytes)) { continue }
+                if !c.fits(buf.bytes, 0) { return .None }
+                let pending = start_read(d,files,file,offset,buf.bytes,key,at) ?? return .None
+                return .Some(move pending)
+            }
+        }
+    }
+    .None
+}
+
+fn Cache.weight(mut c: Cache, d: Device, files: Files, id: u64, offset: u64, bytes: u64, key: str,
+    mut ahead: Option<Pending>, at: u64) -> (u64, bool) needs { Gpu, Reader } fails { h3graph.Problem } {
     let span = (id, offset, bytes)
     if c.buffers.lookup(span) is .Some(h) {
         c.hits += 1
         return (h, true)
     }
-    let h = load(d, files, id, offset, bytes, key)?
+    let reserved = 0u64
+    if ahead is .Some(waiting) {
+        if waiting.at != at { reserved = waiting.bytes }
+    }
+    let pending = if bytes > READ_CHUNK {
+        ahead.take()
+    } else { Option<Pending>.None }
+    let h = if move pending is .Some(queued) {
+        if queued.at != at {
+            abandon_read(.Some(move queued),d)
+            fail h3graph.Problem { message: "unexpected checkpoint order" }
+        }
+        Pending.finish(move queued,d,key)?
+    } else {
+        let transfer = start_read(d,files,id,offset,bytes,key,at)?
+        Pending.finish(move transfer,d,key)?
+    }
     c.reads += bytes
-    if c.bytes <= limit && bytes <= limit - c.bytes {
+    if c.keep && c.fits(bytes, reserved) {
         Gpu.mark_weight(h)
         c.buffers.insert(span, h)
         c.bytes += bytes
@@ -62,21 +99,33 @@ pub fn Weights.execute(mut w: Weights, d: Device, g: h3graph.Graph, inputs: Map<
 
 pub fn Weights.distributed(mut w: Weights, d: Device, g: h3graph.Graph, inputs: Map<str, Vec<f32>>, outputs: [h3graph.Buffer])
     -> Vec<Vec<f32>> needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
-    let (plan, limit) = w.admit(d, g, outputs)?
-    execute(d, w.files, mut w.cache, limit, g, plan, inputs, outputs)?
+    let plan = w.admit(d, g, outputs)?
+    execute(d, w.files, mut w.cache, g, plan, inputs, outputs)?
 }
 
 pub fn Weights.output(mut w: Weights, d: Device, g: h3graph.Graph, out: h3graph.Buffer)
     -> Output needs { Gpu, Reader } fails { h3graph.Problem } {
-    let (plan, limit) = w.admit(d, g, [out])?
-    provide { Collective.Local } { retain(d, w.files, mut w.cache, limit, g, plan, out)? }
+    let plan = w.admit(d, g, [out])?
+    provide { Collective.Local } { retain(d, w.files, mut w.cache, g, plan, out)? }
 }
 
 fn Weights.admit(mut w: Weights, d: Device, g: h3graph.Graph, outputs: [h3graph.Buffer])
-    -> (h3graph.Schedule, u64) needs { Gpu } fails { h3graph.Problem } {
+    -> h3graph.Schedule needs { Gpu } fails { h3graph.Problem } {
     if w.ctx != d.ctx { fail h3graph.Problem { message: "wrong device for resident weights" } }
     let plan = g.schedule(outputs)?
     let limit = room(d, plan, w.cache.bytes)?
     if w.cache.bytes > limit { w.cache.purge(d.ctx) }
-    (move plan, limit)
+    w.cache.limit = limit
+    move plan
+}
+
+test "retaining a small weight preserves room for the queued read" {
+    let cache = Cache { buffers: Map.new(), keep: true, limit: 72, bytes: 8 }
+    assert cache.fits(4, 60)
+    assert !cache.fits(5, 60)
+    assert cache.fits(64, 0)
+    assert !cache.fits(std.u64.MAX, 1)
+    assert !cache.fits(1, std.u64.MAX)
+    cache.limit = 7
+    assert !cache.fits(0, 0)
 }
