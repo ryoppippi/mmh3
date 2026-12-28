@@ -86,6 +86,7 @@ extension Input {
             throw Failure("Audio exceeds 128 MiB or has invalid duration")
         }
         try readTrack(asset,output) { buffer in
+            if buffer.numSamples == 0 { return true }
             guard let data = buffer.dataBuffer, let format = buffer.formatDescription,
                   let desc = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
                   desc.mSampleRate == 32000, desc.mChannelsPerFrame > 0 else {
