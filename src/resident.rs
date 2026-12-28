@@ -766,11 +766,20 @@ impl Models {
         lent
     }
 
-    /// Puts back a DiT `lend_dit` lent, and tells whoever waits for the memory it holds.
-    pub fn return_dit(&mut self, key: DitKey, dit: Dit) {
+    /// Finish a loan even when a failed session can no longer vouch for the model's readers.
+    pub fn return_dit(
+        &mut self,
+        model: (DitKey, Dit),
+        result: Result<(), Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
         self.lent -= 1;
-        self.keep_dit(key, dit);
+        if result.is_ok() {
+            self.keep_dit(model.0, model.1);
+        } else {
+            drop(model);
+        }
         RETURNED[self.device].notify_all();
+        result
     }
 
     /// Keeps a DiT for the sessions that follow.
@@ -1265,6 +1274,51 @@ pub fn release_when_idle(idle: Duration) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "metal")]
+    #[test]
+    fn a_failed_reader_does_not_keep_a_stale_model_or_erase_a_newer_one() {
+        use super::{Dit, DitKey, Models, SafeTensors};
+        use std::path::Path;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("model.safetensors");
+        let next = root.path().join("next.safetensors");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dit_tiny.safetensors");
+        std::fs::copy(&source, &path).unwrap();
+        let file = SafeTensors::open(&path).unwrap();
+        let key = DitKey {
+            checkpoint: crate::worker::digest(&file),
+            adapters: Vec::new(),
+        };
+        let mut models = Models::new(0);
+        models.keep_dit(key.clone(), Dit::load_resident(&file, "weight.").unwrap());
+        let loan = models.lend_dit().unwrap();
+        std::fs::copy(&source, &next).unwrap();
+        std::fs::rename(next, &path).unwrap();
+        let fresh = SafeTensors::open(&path).unwrap();
+        assert_eq!(crate::worker::digest(&fresh), key.checkpoint);
+        assert_ne!(fresh.local_identity(), file.local_identity());
+        let result = loan.1.prepare_worker(32, &mut || false);
+        assert!(models.return_dit(loan, result.map_err(Into::into)).is_err());
+        assert!(models.dit_key().is_none());
+        assert_eq!(models.lent, 0);
+
+        models.keep_dit(key.clone(), Dit::load_resident(&fresh, "weight.").unwrap());
+        let another = models.lend_dit().unwrap();
+        models.keep_dit(key.clone(), Dit::load_resident(&fresh, "weight.").unwrap());
+        let ready = models.lend_dit().unwrap();
+        ready.1.prepare_worker(32, &mut || false).unwrap();
+        models.return_dit(ready, Ok(())).unwrap();
+        assert!(
+            models
+                .return_dit(another, Err("session closed".into()))
+                .is_err()
+        );
+        assert_eq!(models.dit_key(), Some(&key));
+        assert_eq!(models.lent, 0);
+    }
+
     #[test]
     fn local_adapters_track_replacements_and_scalar_changes() {
         use mmh3_core::safetensors::{SafeTensors, write_f32};

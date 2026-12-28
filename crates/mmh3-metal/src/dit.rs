@@ -847,6 +847,17 @@ impl MetalDit {
         )
     }
 
+    /// Plans the patched model with the session's working memory and reads it
+    /// before accepting the first step when all blocks fit.
+    pub fn prepare_worker(&self, tokens: usize, release: &mut dyn FnMut() -> bool) -> Result<()> {
+        if let Some(stream) = &self.stream {
+            stream
+                .borrow_mut()
+                .prepare_worker(&self.weights, self.work_bytes(tokens), release)?;
+        }
+        Ok(())
+    }
+
     pub fn prepare_text<'a>(&'a self, context: &'a Tensor) -> Result<PreparedText<'a>> {
         let c = &self.config;
         let w = &self.weights;

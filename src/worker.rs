@@ -1812,8 +1812,7 @@ fn session(
                         transport,
                         &mut || table.let_go_of_one(),
                     );
-                    table.borrow().return_dit(key, dit);
-                    served
+                    table.borrow().return_dit((key, dit), served)
                 });
                 table.let_go_if_out_of_memory(&served);
                 if let Err(error) = served {
@@ -4050,7 +4049,10 @@ fn serve_shard(
     let gated = dit.has_vsa_gates();
     // Once the worker sends SessionReady the leader depends on it for every step.
     #[cfg(feature = "metal")]
-    let prepared = dit.prepare_text(&inputs.context)?;
+    let prepared = {
+        dit.prepare_worker(tokens, room)?;
+        dit.prepare_text(&inputs.context)?
+    };
     // A rank's only socket when a session opens is the one the leader opened. The leader is not a
     // rank, so it is a channel of its own here, and the sockets to the other ranks come out of the
     // rendezvous it relays.

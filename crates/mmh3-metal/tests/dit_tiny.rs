@@ -164,6 +164,7 @@ fn one_worker_returns_the_same_video_and_audio_as_local_steps() {
         ..SparseAttention::default()
     };
     let vsa = SparseAttention::vsa(0.5);
+    worker.prepare_worker(tokens, &mut || false).unwrap();
     let prepared = worker.prepare_text(&inputs.context).unwrap();
     for sparse in [None, Some(&sol), Some(&vsa)] {
         let local = dit.forward(&inputs, &[], sparse).unwrap();

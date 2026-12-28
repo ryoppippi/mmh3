@@ -282,6 +282,35 @@ impl Stream {
         if self.settled.is_some_and(|settled| settled >= work) {
             return Ok(());
         }
+        self.plan(weights, work, &mut || false)
+    }
+
+    /// A worker can still refuse the session until it announces readiness. If the
+    /// patched model fits, finish its reads while the leader can still fall back.
+    pub(crate) fn prepare_worker(
+        &mut self,
+        weights: &Weights,
+        work: usize,
+        release: &mut dyn FnMut() -> bool,
+    ) -> Result<()> {
+        self.plan(weights, work, release)?;
+        if self.kept.iter().all(|&keep| keep) {
+            let count = self.units.len();
+            let mut pass = self.pass(weights, 0..count)?;
+            for index in 0..count {
+                pass.enter(index)?;
+                pass.leave(index);
+            }
+        }
+        Ok(())
+    }
+
+    fn plan(
+        &mut self,
+        weights: &Weights,
+        work: usize,
+        release: &mut dyn FnMut() -> bool,
+    ) -> Result<()> {
         weights.device.synchronize()?;
         self.start()?;
         let room = if self.keeps {
@@ -294,10 +323,16 @@ impl Stream {
                 .flat_map(|(unit, _)| unit.tensors())
                 .map(|tensor| tensor.bytes())
                 .sum();
-            free_bytes()?
-                .saturating_add(held)
-                .saturating_sub(work)
-                .saturating_sub(HEADROOM)
+            let total = self.units.iter().map(Unit::bytes).sum::<usize>();
+            loop {
+                let available = free_bytes()?
+                    .saturating_add(held)
+                    .saturating_sub(work)
+                    .saturating_sub(HEADROOM);
+                if available >= total || !release() {
+                    break available;
+                }
+            }
         } else {
             0
         };
