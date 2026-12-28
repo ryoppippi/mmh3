@@ -1,3 +1,4 @@
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -69,6 +70,11 @@ int lt_failure(cublasStatus_t status, const char *what, char *message, size_t me
     return 1000 + static_cast<int>(status);
 }
 
+bool valid_gemm(int64_t m, int64_t n, int64_t k, int iterations) {
+    return m > 0 && m <= INT_MAX && n > 0 && n <= INT_MAX && k > 0 && k <= INT_MAX &&
+           iterations > 0;
+}
+
 size_t round_up(size_t value, size_t multiple) {
     return (value + multiple - 1) / multiple * multiple;
 }
@@ -79,6 +85,10 @@ size_t round_up(size_t value, size_t multiple) {
 extern "C" int mmh3_bench_cublaslt_gemm(int kind, int64_t m, int64_t n, int64_t k, int iterations,
                                         float *best_milliseconds, int *algorithm_count,
                                         char *message, size_t message_size) {
+    if (!valid_gemm(m, n, k, iterations)) {
+        return cuda_failure(cudaErrorInvalidValue, "GEMM dimensions or iterations", message,
+                            message_size);
+    }
     *best_milliseconds = 0.0f;
     *algorithm_count = 0;
 
@@ -102,6 +112,9 @@ extern "C" int mmh3_bench_cublaslt_gemm(int kind, int64_t m, int64_t n, int64_t 
         output_element_bytes = 4;
         break;
     case GEMM_KIND_NVFP4:
+        if (k % 16 != 0) {
+            return cuda_failure(cudaErrorInvalidValue, "NVFP4 scale blocks", message, message_size);
+        }
         input_type = CUDA_R_4F_E2M1;
         break;
     default:
@@ -210,38 +223,36 @@ extern "C" int mmh3_bench_cublaslt_gemm(int kind, int64_t m, int64_t n, int64_t 
         kind == GEMM_KIND_INT8 ? static_cast<const void *>(&alpha_int) : &alpha_float;
     const void *beta = kind == GEMM_KIND_INT8 ? static_cast<const void *>(&beta_int) : &beta_float;
 
-    EventPair events;
-    cudaEventCreate(&events.start);
-    cudaEventCreate(&events.stop);
     float best = 0.0f;
     int timed = 0;
     for (int index = 0; index < returned; index++) {
         const cublasLtMatmulAlgo_t *algorithm = &results[index].algo;
+        auto launch = [&]() {
+            return cublasLtMatmul(lt.handle, lt.operation, alpha, weight.pointer, lt.layout_a,
+                                  activation.pointer, lt.layout_b, beta, output.pointer,
+                                  lt.layout_d, output.pointer, lt.layout_d, algorithm,
+                                  workspace.pointer, WORKSPACE_BYTES, nullptr);
+        };
         bool usable = true;
         for (int run = 0; run < WARMUP_RUNS && usable; run++) {
-            usable =
-                cublasLtMatmul(lt.handle, lt.operation, alpha, weight.pointer, lt.layout_a,
-                               activation.pointer, lt.layout_b, beta, output.pointer, lt.layout_d,
-                               output.pointer, lt.layout_d, algorithm, workspace.pointer,
-                               WORKSPACE_BYTES, nullptr) == CUBLAS_STATUS_SUCCESS;
+            usable = launch() == CUBLAS_STATUS_SUCCESS;
         }
         if (!usable || cudaDeviceSynchronize() != cudaSuccess) {
             cudaGetLastError();
             continue;
         }
-        cudaEventRecord(events.start);
-        for (int run = 0; run < iterations; run++) {
-            cublasLtMatmul(lt.handle, lt.operation, alpha, weight.pointer, lt.layout_a,
-                           activation.pointer, lt.layout_b, beta, output.pointer, lt.layout_d,
-                           output.pointer, lt.layout_d, algorithm, workspace.pointer,
-                           WORKSPACE_BYTES, nullptr);
+        float elapsed;
+        cublasStatus_t result = CUBLAS_STATUS_SUCCESS;
+        cuda_status = measure_cuda(&elapsed, iterations, [&]() {
+            result = launch();
+            return result == CUBLAS_STATUS_SUCCESS ? cudaSuccess : cudaErrorLaunchFailure;
+        });
+        if (result != CUBLAS_STATUS_SUCCESS) {
+            return lt_failure(result, "cublasLtMatmul", message, message_size);
         }
-        cudaEventRecord(events.stop);
-        if ((cuda_status = cudaEventSynchronize(events.stop)) != cudaSuccess) {
+        if (cuda_status != cudaSuccess) {
             return cuda_failure(cuda_status, "cublasLtMatmul", message, message_size);
         }
-        float elapsed = 0.0f;
-        cudaEventElapsedTime(&elapsed, events.start, events.stop);
         float average = elapsed / iterations;
         if (timed == 0 || average < best) {
             best = average;
@@ -262,6 +273,10 @@ extern "C" int mmh3_bench_cublaslt_gemm(int kind, int64_t m, int64_t n, int64_t 
 extern "C" int mmh3_bench_int8_gemm(int64_t m, int64_t n, int64_t k, int iterations,
                                     float *best_milliseconds, int *configs_timed, int *best_config,
                                     char *message, size_t message_size) {
+    if (!valid_gemm(m, n, k, iterations)) {
+        return cuda_failure(cudaErrorInvalidValue, "GEMM dimensions or iterations", message,
+                            message_size);
+    }
     *best_milliseconds = 0.0f;
     *configs_timed = 0;
     *best_config = -1;
@@ -281,9 +296,6 @@ extern "C" int mmh3_bench_int8_gemm(int64_t m, int64_t n, int64_t k, int iterati
         return cuda_failure(status, "fill", message, message_size);
     }
 
-    EventPair events;
-    cudaEventCreate(&events.start);
-    cudaEventCreate(&events.stop);
     int heights[8];
     const int height_count = mmh3_int8_gemm_group_heights(heights, 8);
     auto run = [&](int tiling) {
@@ -305,16 +317,12 @@ extern "C" int mmh3_bench_int8_gemm(int64_t m, int64_t n, int64_t k, int iterati
             cudaGetLastError();
             continue;
         }
-        cudaEventRecord(events.start);
-        for (int index = 0; index < iterations; index++) {
-            run(tiling);
-        }
-        cudaEventRecord(events.stop);
-        if ((status = cudaEventSynchronize(events.stop)) != cudaSuccess) {
+        float elapsed;
+        status = measure_cuda(&elapsed, iterations,
+                              [&]() { return static_cast<cudaError_t>(run(tiling)); });
+        if (status != cudaSuccess) {
             return cuda_failure(status, "int8 GEMM", message, message_size);
         }
-        float elapsed = 0.0f;
-        cudaEventElapsedTime(&elapsed, events.start, events.stop);
         float average = elapsed / iterations;
         if (*configs_timed == 0 || average < *best_milliseconds) {
             *best_milliseconds = average;
@@ -332,17 +340,20 @@ extern "C" int mmh3_bench_int8_gemm(int64_t m, int64_t n, int64_t k, int iterati
 // Times dense attention over a fused [tokens, 3, heads, 128] qkv buffer.
 extern "C" int mmh3_bench_attention(int tokens, int heads, int iterations, float *milliseconds,
                                     char *message, size_t message_size) {
-    const int64_t inner = static_cast<int64_t>(heads) * 128;
+    const size_t inner = static_cast<size_t>(heads) * 128;
+    if (iterations <= 0 || tokens <= 0 || heads <= 0 ||
+        size_t(tokens) > SIZE_MAX / sizeof(__nv_bfloat16) / 3 / inner) {
+        return cuda_failure(cudaErrorInvalidValue, "attention dimensions", message, message_size);
+    }
+    const size_t input_bytes = 3 * inner * tokens * sizeof(__nv_bfloat16);
     DeviceMemory qkv, output;
     cudaError_t status;
-    if ((status = cudaMalloc(&qkv.pointer, tokens * 3 * inner * sizeof(__nv_bfloat16))) !=
-            cudaSuccess ||
+    if ((status = cudaMalloc(&qkv.pointer, input_bytes)) != cudaSuccess ||
         (status = cudaMalloc(&output.pointer, tokens * inner * sizeof(__nv_bfloat16))) !=
             cudaSuccess) {
         return cuda_failure(status, "cudaMalloc", message, message_size);
     }
-    if ((status = fill_pattern(qkv.pointer, tokens * 3 * inner * sizeof(__nv_bfloat16), 8)) !=
-        cudaSuccess) {
+    if ((status = fill_pattern(qkv.pointer, input_bytes, 8)) != cudaSuccess) {
         return cuda_failure(status, "fill", message, message_size);
     }
     const __nv_bfloat16 *base = static_cast<const __nv_bfloat16 *>(qkv.pointer);
@@ -356,19 +367,11 @@ extern "C" int mmh3_bench_attention(int tokens, int heads, int iterations, float
         return cuda_failure(code != 0 ? static_cast<cudaError_t>(code) : status, "attention",
                             message, message_size);
     }
-    EventPair events;
-    cudaEventCreate(&events.start);
-    cudaEventCreate(&events.stop);
-    cudaEventRecord(events.start);
-    for (int index = 0; index < iterations; index++) {
-        run();
-    }
-    cudaEventRecord(events.stop);
-    if ((status = cudaEventSynchronize(events.stop)) != cudaSuccess) {
+    float elapsed;
+    status = measure_cuda(&elapsed, iterations, [&]() { return static_cast<cudaError_t>(run()); });
+    if (status != cudaSuccess) {
         return cuda_failure(status, "attention", message, message_size);
     }
-    float elapsed = 0.0f;
-    cudaEventElapsedTime(&elapsed, events.start, events.stop);
     *milliseconds = elapsed / iterations;
     return 0;
 }

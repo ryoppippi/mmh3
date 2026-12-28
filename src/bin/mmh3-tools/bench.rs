@@ -98,7 +98,11 @@ fn bench_memory(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let options = parse_options(arguments, &["megabytes", "iterations"], &[], USAGE)?;
     let megabytes = option_number(&options, "megabytes", 2048)?;
     let iterations = option_number(&options, "iterations", 20)?;
-    let bandwidth = mmh3_cuda::bench::memory_copy(megabytes << 20, iterations)?;
+    let bytes = megabytes
+        .checked_mul(1 << 20)
+        .filter(|&bytes| bytes > 0 && bytes <= usize::MAX / 2)
+        .ok_or("invalid copy size for two buffers")?;
+    let bandwidth = mmh3_cuda::bench::memory_copy(bytes, iterations)?;
     println!("device copy of {megabytes} MiB, {iterations} runs (read + write)");
     println!(
         "  copy kernel  {:.1} GB/s",
@@ -120,8 +124,20 @@ fn bench_mma(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         "register-only mma.sync throughput, {iterations} iterations of 8 independent chains per warp"
     );
     for kind in MmaKind::ALL {
-        let throughput = mma_peak(kind, iterations)?;
-        println!("  {:<22} {throughput:>7.1} T/s", kind.instruction());
+        match mma_peak(kind, iterations) {
+            Ok(throughput) => println!("  {:<22} {throughput:>7.1} T/s", kind.instruction()),
+            Err(error)
+                if error.code == -1
+                    && matches!(kind, MmaKind::Fp8AccumulateF32 | MmaKind::Fp8AccumulateF16) =>
+            {
+                println!(
+                    "  {:<22} unavailable ({})",
+                    kind.instruction(),
+                    error.message
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(())
 }

@@ -142,6 +142,17 @@ pub struct MemoryBandwidth {
     pub memcpy_gigabytes_per_second: f32,
 }
 
+fn count(value: usize, name: &str) -> Result<c_int, CudaError> {
+    if (1..=c_int::MAX as usize).contains(&value) {
+        Ok(value as c_int)
+    } else {
+        Err(CudaError {
+            code: 1, // cudaErrorInvalidValue
+            message: format!("{name} must be between 1 and {}", c_int::MAX),
+        })
+    }
+}
+
 fn failure(code: c_int, message: &[c_char]) -> CudaError {
     // SAFETY: the launcher writes a NUL-terminated message into the zeroed buffer.
     let text = unsafe { CStr::from_ptr(message.as_ptr()) }
@@ -163,16 +174,20 @@ pub fn gemm(
 ) -> Result<GemmTiming, CudaError> {
     let mut milliseconds = 0.0;
     let mut candidates_timed = 0;
+    let m = i64::from(count(m, "rows")?);
+    let n = i64::from(count(n, "columns")?);
+    let k = i64::from(count(k, "depth")?);
+    let iterations = count(iterations, "iterations")?;
     let mut message = [0 as c_char; 256];
     // SAFETY: all out pointers are valid and the message buffer length is passed along.
     let code = unsafe {
         match kind.cublaslt_code() {
             Some(code) => mmh3_bench_cublaslt_gemm(
                 code,
-                m as i64,
-                n as i64,
-                k as i64,
-                iterations as c_int,
+                m,
+                n,
+                k,
+                iterations,
                 &mut milliseconds,
                 &mut candidates_timed,
                 message.as_mut_ptr(),
@@ -181,10 +196,10 @@ pub fn gemm(
             None => {
                 let mut best_config = 0;
                 mmh3_bench_int8_gemm(
-                    m as i64,
-                    n as i64,
-                    k as i64,
-                    iterations as c_int,
+                    m,
+                    n,
+                    k,
+                    iterations,
                     &mut milliseconds,
                     &mut candidates_timed,
                     &mut best_config,
@@ -205,13 +220,14 @@ pub fn gemm(
 
 /// Tensor core throughput of one instruction form in tera-operations per second.
 pub fn mma_peak(kind: MmaKind, iterations: usize) -> Result<f32, CudaError> {
+    let iterations = count(iterations, "iterations")?;
     let mut throughput = 0.0;
     let mut message = [0 as c_char; 256];
     // SAFETY: the out pointer is valid and the message buffer length is passed along.
     let code = unsafe {
         mmh3_bench_mma_peak(
             kind.code(),
-            iterations as c_int,
+            iterations,
             &mut throughput,
             message.as_mut_ptr(),
             message.len(),
@@ -227,12 +243,15 @@ pub fn mma_peak(kind: MmaKind, iterations: usize) -> Result<f32, CudaError> {
 pub fn attention(tokens: usize, heads: usize, iterations: usize) -> Result<f32, CudaError> {
     let mut milliseconds = 0.0;
     let mut message = [0 as c_char; 256];
+    let iterations = count(iterations, "iterations")?;
+    let tokens = count(tokens, "tokens")?;
+    let heads = count(heads, "heads")?;
     // SAFETY: the out pointer is valid and the message buffer length is passed along.
     let code = unsafe {
         mmh3_bench_attention(
-            tokens as c_int,
-            heads as c_int,
-            iterations as c_int,
+            tokens,
+            heads,
+            iterations,
             &mut milliseconds,
             message.as_mut_ptr(),
             message.len(),
@@ -245,6 +264,7 @@ pub fn attention(tokens: usize, heads: usize, iterations: usize) -> Result<f32, 
 }
 
 pub fn memory_copy(bytes: usize, iterations: usize) -> Result<MemoryBandwidth, CudaError> {
+    let iterations = count(iterations, "iterations")?;
     let mut copy_kernel = 0.0;
     let mut memcpy = 0.0;
     let mut message = [0 as c_char; 256];
@@ -252,7 +272,7 @@ pub fn memory_copy(bytes: usize, iterations: usize) -> Result<MemoryBandwidth, C
     let code = unsafe {
         mmh3_bench_memory_copy(
             bytes,
-            iterations as c_int,
+            iterations,
             &mut copy_kernel,
             &mut memcpy,
             message.as_mut_ptr(),
@@ -266,4 +286,21 @@ pub fn memory_copy(bytes: usize, iterations: usize) -> Result<MemoryBandwidth, C
         copy_kernel_gigabytes_per_second: copy_kernel,
         memcpy_gigabytes_per_second: memcpy,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_counts_do_not_wrap_or_accept_zero() {
+        for n in [0, c_int::MAX as usize + 1, u32::MAX as usize + 2] {
+            assert!(count(n, "iterations").is_err());
+        }
+        assert_eq!(count(1, "iterations").unwrap(), 1);
+        assert_eq!(
+            count(c_int::MAX as usize, "iterations").unwrap(),
+            c_int::MAX
+        );
+    }
 }
