@@ -1,0 +1,9 @@
+launch,build,sensor_samples,gpu_busy_samples,mean_busy_gpu_MHz,mean_cpu_pct,mean_gpu_W,mean_cpu_W
+1,Blood before,131,111,850.1,26.8,14.4,14.5
+2,Blood,109,98,996.2,19.7,19.9,9.2
+3,Blood,109,96,992.8,20.9,20.3,9.1
+4,Blood before,112,98,955.4,16.5,18.9,8.7
+5,Blood,113,101,942.9,17.5,18.6,8.1
+6,Blood before,117,105,905.1,15.0,17.1,7.6
+7,Blood before,152,122,873.2,40.5,13.7,11.5
+8,Blood,157,112,838.1,44.4,12.4,12.2
