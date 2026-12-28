@@ -582,10 +582,15 @@ pub(crate) struct Pass<'a> {
 
 impl Pass<'_> {
     /// Limit even the reads with their own regions. A failed pass must drain every queued read.
+    fn next_read(&self) -> Option<usize> {
+        if self.loading.len() + self.ready.len() >= REGIONS {
+            return None;
+        }
+        self.queue.get(self.next).copied()
+    }
+
     fn request(&mut self) -> Result<()> {
-        while self.loading.len() + self.ready.len() < REGIONS
-            && let Some(&index) = self.queue.get(self.next)
-        {
+        while let Some(index) = self.next_read() {
             let region = match self.stream.kept[index] {
                 true => Region::new(self.stream.units[index].bytes())?,
                 false => match self.stream.free_region()? {
@@ -639,6 +644,11 @@ impl Pass<'_> {
     fn enter_part(&mut self, index: usize) -> Result<()> {
         if self.stream.loaded[index] {
             return Ok(());
+        }
+        // If a read still fits after request(), it was waiting for a staging region.
+        // Submit the work holding those regions before waiting on the reader.
+        if self.next_read().is_some() {
+            self.weights.device.submit()?;
         }
         while !self.ready.contains_key(&index) {
             // Every region holds a unit that has run, so the next one waits for one of them.
@@ -900,17 +910,9 @@ mod tests {
         pass.leave();
     }
 
-    #[test]
-    fn a_larger_step_reuses_loaded_blocks_and_evicts_only_what_no_longer_fits() {
-        let file = SafeTensors::open(Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/dit_tiny.safetensors"
-        )))
-        .unwrap();
-        let weights = Weights::load(&file, "weight.").unwrap();
+    fn context_stream(file: &SafeTensors, count: usize) -> Stream {
         let info = file.get("input.context").unwrap();
         let mut files = Files::default();
-        let count = REGIONS + 3;
         let units = (0..count)
             .map(|index| {
                 let name = format!("block.{index}");
@@ -919,13 +921,63 @@ mod tests {
                     &name,
                     info.dtype,
                     info.shape.clone(),
-                    vec![files.piece(&file, info)],
+                    vec![files.piece(file, info)],
                     Arrangement::Contiguous,
                 );
                 block
             })
             .collect();
-        let mut stream = Stream::new("blocks", files, units, (0..count).collect());
+        Stream::new("blocks", files, units, (0..count).collect())
+    }
+
+    #[test]
+    fn submits_work_before_a_pending_read_needs_the_same_region() {
+        let file = SafeTensors::open(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/dit_tiny.safetensors"
+        )))
+        .unwrap();
+        let expected: Vec<_> = file
+            .data(file.get("input.context").unwrap())
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&x| 2.0 * f32::from_le_bytes(x))
+            .collect();
+        let mut weights = Weights::load_selected(&file, "", |_| false).unwrap();
+        // Other tests can submit work on the shared device between counter reads.
+        weights.device = crate::Device::new().unwrap();
+        for (count, keep, submits) in [
+            (REGIONS, false, false),
+            (REGIONS + 1, false, true),
+            (REGIONS + 1, true, false),
+        ] {
+            let mut stream = context_stream(&file, count);
+            stream.keep_fitting(&weights, if keep { stream.total() } else { 0 });
+            let mut pass = stream.pass(&weights, 0..count).unwrap();
+            pass.enter(0).unwrap();
+            let before = weights.device.stats().command_buffers;
+            let doubled = {
+                let x = weights.array("block.0").unwrap();
+                x.add(&x).unwrap()
+            };
+            pass.leave();
+            pass.enter(1).unwrap();
+            assert_eq!(weights.device.stats().command_buffers > before, submits);
+            assert_eq!(doubled.to_f32().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn a_larger_step_reuses_loaded_blocks_and_evicts_only_what_no_longer_fits() {
+        let file = SafeTensors::open(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/dit_tiny.safetensors"
+        )))
+        .unwrap();
+        let weights = Weights::load(&file, "weight.").unwrap();
+        let count = REGIONS + 3;
+        let mut stream = context_stream(&file, count);
         let bytes = stream.largest();
 
         // The text refiner runs before the first step has picked the blocks to keep.

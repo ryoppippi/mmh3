@@ -131,6 +131,7 @@ unsafe extern "C" {
     fn mmh3_metal_supports_tensor_ops(context: *mut c_void) -> bool;
     fn mmh3_metal_destroy(context: *mut c_void);
     fn mmh3_metal_name(context: *mut c_void) -> *const c_char;
+    fn mmh3_metal_submit(context: *mut c_void) -> i32;
     fn mmh3_metal_synchronize(context: *mut c_void) -> i32;
     fn mmh3_metal_alloc(context: *mut c_void, bytes: usize, data: *const c_void) -> *mut c_void;
     fn mmh3_metal_storage(
@@ -345,6 +346,11 @@ impl Device {
             buffer_reuses: values[2],
             peak_allocated_bytes: values[3],
         }
+    }
+
+    fn submit(&self) -> Result<()> {
+        // SAFETY: the device keeps the native context alive for the call.
+        check(unsafe { mmh3_metal_submit(self.0.0.as_ptr()) })
     }
 
     /// Complete pending GPU work and report asynchronous execution errors.
