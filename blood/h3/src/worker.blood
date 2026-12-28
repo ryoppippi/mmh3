@@ -47,7 +47,40 @@ fn worker_text(mut saved: Option<WorkerPrompt>, offers: [Offer], request: h3wire
     move output
 }
 
-fn worker_video(d: h3gpu.Device, offers: [Offer], r: h3wire.DecodeVideo, data: [u8], whole: bool) -> h3net.Output<h3wire.Frames>
+priv fn worker_graph(mut model: Option<ResidentModel>, d: h3gpu.Device, files: h3gpu.Files, g: h3graph.Graph,
+    inputs: Map<str,Vec<f32>>, out: h3graph.Buffer) -> Vec<f32> needs { h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem } {
+    let .Some(m) = model.take() else { return run_one(d,files,g,inputs,out)? }
+    defer close_model(std.mem.replace(mut model,.Some(move m)))
+    let result = m.weights.alongside(d,files,g,inputs,[out])?
+    result.pop() ?? fail h3graph.Problem { message: "missing device result" }
+}
+
+priv fn worker_encode(mut model: Option<ResidentModel>, d: h3gpu.Device, path: str, ids: [u32]) -> Vec<f32>
+    needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let files = h3gpu.Files.new()
+    defer h3gpu.Files.close(move files)
+    let g = h3graph.Graph.new()
+    let out = encoder_graph(mut g,mut files,path,ids,true)?
+    worker_graph(mut model,d,files,g,Map.new(),out)?
+}
+
+priv fn StepState.encode(mut state: StepState, card: h3gpu.Device, offers: [Offer], request: h3wire.EncodeText)
+    -> h3net.Output<h3wire.TextStates> needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3net.Remote } {
+    let saved = state.prompt.take()
+    defer { state.prompt = move saved }
+    worker_text(mut saved,offers,request,{ path, ids => try worker_encode(mut state.model,card,path,ids) })?
+}
+
+priv fn worker_audio(mut model: Option<ResidentModel>, d: h3gpu.Device, path: str, frames: u64, audio: Vec<f32>) -> Vec<f32>
+    needs { h3numeric.HostMath, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
+    let media = MediaCache.new(d,false)
+    defer MediaCache.close(move media)
+    let g = h3graph.Graph.new()
+    let (out,inputs) = media.audio_graph(mut g,path,frames,audio)?
+    worker_graph(mut model,d,media.weights.files,g,inputs,out)?
+}
+
+fn worker_video(mut model: Option<ResidentModel>, d: h3gpu.Device, offers: [Offer], r: h3wire.DecodeVideo, data: [u8], whole: bool) -> h3net.Output<h3wire.Frames>
     needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3net.Remote } {
     let path = offered(offers,r.checkpoint,h3wire.CAPABILITY_DECODE_VIDEO)?.path
     let frames = r.shape[1].to_u64()
@@ -73,7 +106,7 @@ fn worker_video(d: h3gpu.Device, offers: [Offer], r: h3wire.DecodeVideo, data: [
         } else {
             h3vae.decode_chunk(mut g,x,frames,h,w,size,overlap,precision,r.chunk.to_u64())?
         }
-        run_one(d,files,g,Map.new(),output)?
+        worker_graph(mut model,d,files,g,Map.new(),output)?
     } catch {
         h3graph.Problem { .. } => fail invalid_work("video decode failed"),
         std.sys.IoError { .. } => fail invalid_work("video checkpoint unavailable"),
@@ -89,7 +122,7 @@ fn worker_video(d: h3gpu.Device, offers: [Offer], r: h3wire.DecodeVideo, data: [
 
 priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], steps: bool, speed: Option<h3wire.Speed>, process: u64, token: str, address: std.sys.SocketAddr,
     state: std.sync.Shared<std.sync.Mutex<StepState>>): h3net.Model
-    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader, h3numeric.HostMath } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader, h3numeric.HostMath } {
     fn select(device: u32, consistent: bool) -> h3wire.Welcome fails { h3net.Remote } {
         if device != 0 { fail invalid_work("no such device slot") }
         let capabilities = if steps { h3wire.CAPABILITY_DIT_SHARD | h3net.listener_flags(address) } else { 0u32 }
@@ -110,7 +143,7 @@ priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], steps: bo
     fn prepare(checkpoint: h3wire.Checkpoint) {}
     fn encode_text(request: h3wire.EncodeText) -> h3net.Output<h3wire.TextStates> fails { h3net.Remote } {
         let reply: Result<h3net.Output<h3wire.TextStates>, h3net.Remote> = std.sync.Shared.with_mutex(state, { mut held =>
-            try worker_text(mut held.prompt,offers,request,{ path, ids => try encode_ids(card,path,ids,true) })
+            try held.encode(card,offers,request)
         })
         reply?
     }
@@ -121,16 +154,25 @@ priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], steps: bo
             fail invalid_work("invalid audio latent shape")
         }
         let data = from_wire(latent)?
-        let pcm = h3.decode_audio(card,path,n,data) ?? fail invalid_work("audio decode failed")
+        let samples: Option<Vec<f32>> = std.sync.Shared.with_mutex(state, { mut held =>
+            try worker_audio(mut held.model,card,path,n,data)
+        })
+        let pcm = move samples ?? fail invalid_work("audio decode failed")
         let value = h3wire.Samples { shape: [2,(n*800).to_u32()] }
         h3net.Output { value, payload: wire_floats(pcm) }
     }
     fn decode_video(request: h3wire.DecodeVideo, latent: [u8]) -> Vec<u8> fails { h3net.Remote } {
-        let output = worker_video(card,offers,request,latent,false)?
+        let reply: Result<h3net.Output<h3wire.Frames>,h3net.Remote> = std.sync.Shared.with_mutex(state, { mut held =>
+            try worker_video(mut held.model,card,offers,request,latent,false)
+        })
+        let output = move reply?
         move output.payload
     }
     fn decode_whole(request: h3wire.DecodeVideo, latent: [u8]) -> h3net.Output<h3wire.Frames> fails { h3net.Remote } {
-        worker_video(card,offers,request,latent,true)?
+        let reply: Result<h3net.Output<h3wire.Frames>,h3net.Remote> = std.sync.Shared.with_mutex(state, { mut held =>
+            try worker_video(mut held.model,card,offers,request,latent,true)
+        })
+        move reply?
     }
     fn open(request: h3wire.OpenSession, context: [u8]) -> h3wire.SessionReady fails { h3net.Remote } {
         if !steps { fail invalid_work("diffusion steps unavailable") }
@@ -152,6 +194,6 @@ priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], steps: bo
         answer?
     }
     fn close() {
-        std.sync.Shared.with_mutex(state, { mut held => dispose_session(std.mem.replace(mut held.session,.None)) })
+        std.sync.Shared.with_mutex(state, { mut held => held.finish() })
     }
 }

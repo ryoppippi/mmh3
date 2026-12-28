@@ -56,6 +56,14 @@ fn MediaCache.decode_video(mut media: MediaCache, d: h3gpu.Device, path: str, sh
 
 fn MediaCache.decode_audio(mut media: MediaCache, d: h3gpu.Device, path: str, frames: u64, audio: Vec<f32>) -> Vec<f32>
     needs { h3numeric.HostMath, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
+    let g = h3graph.Graph.new()
+    let (out,inputs) = media.audio_graph(mut g,path,frames,audio)?
+    media.run(d, g, inputs, out)?
+}
+
+fn MediaCache.audio_graph(mut media: MediaCache, mut g: h3graph.Graph, path: str, frames: u64, audio: Vec<f32>)
+    -> (h3graph.Buffer,Map<str,Vec<f32>>) needs { h3numeric.HostMath, h3gpu.Disk, std.sys.Fs }
+    fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
     let known = match media.audio { .Some(source) => source.path == path, .None => false }
     if !known {
         let source = media.source(path)?
@@ -63,11 +71,9 @@ fn MediaCache.decode_audio(mut media: MediaCache, d: h3gpu.Device, path: str, fr
         media.audio = .Some(move source)
     }
     let .Some(source) = media.audio else { fail h3graph.Problem { message: "no audio checkpoint" } }
-    let g = h3graph.Graph.new()
     index(mut g, source.header, source.id, "")?
     let x = g.floats(64, frames, audio.clone())?
-    let out = h3audio.decode(mut g, x)?
-    media.run(d, g, source.activations, out)?
+    (h3audio.decode(mut g, x)?, source.activations.clone())
 }
 
 fn activations(path: str, header: h3file.Index) -> Map<str, Vec<f32>> needs { h3numeric.HostMath, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {

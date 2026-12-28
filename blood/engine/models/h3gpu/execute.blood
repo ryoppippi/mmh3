@@ -87,7 +87,12 @@ priv fn launch(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan
 
 pub fn Device.execute(d: Device, files: Files, g: h3graph.Graph, inputs: Map<str, Vec<f32>>, outputs: [h3graph.Buffer]) -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
     let plan = g.schedule(outputs)?
-    let cache = Cache { buffers: Map.new(), limit: room(d, plan, 0)? }
+    temporary(d, files, g, plan, inputs, outputs, room(d, plan, 0)?)?
+}
+
+fn temporary(d: Device, files: Files, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str,Vec<f32>>,
+    outputs: [h3graph.Buffer], limit: u64) -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
+    let cache = Cache { buffers: Map.new(), limit }
     provide { Collective.Local } { execute(d, files, mut cache, g, plan, inputs, outputs)? }
 }
 

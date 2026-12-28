@@ -34,6 +34,12 @@ fn probe_worker(value: str, token: str)
     for f in w.welcome.checkpoints { std.sys.Stdio.write_out("${f.role} ${f.digest}\n")? }
 }
 
+priv layer WorkerResidency(state: std.sync.Shared<std.sync.Mutex<StepState>>): h3net.Residency
+    needs { std.sys.Clock, h3gpu.Gpu, h3gpu.Disk } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn unload() { std.sync.Shared.with_mutex(state, { mut held => held.unload() }) }
+}
+
 fn worker_cli(root: str, args: [str])
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
     fails { h3graph.Problem, h3net.Remote, std.sys.IoError, std.Malformed } {
@@ -81,10 +87,8 @@ fn worker_cli(root: str, args: [str])
     let offers = catalogue(models,card.fast)?
     let state: std.sync.Shared<std.sync.Mutex<StepState>> = std.sync.Shared.new_mutex<StepState>(StepState {})
     defer release_sessions(move state)
-    provide { Inference(card,models,offers,steps,speed,process,token,address,state) } {
-        h3net.serve_resident(listener,token,h3net.BODY_LIMIT,h3server.idle_timeout_ns(idle) ?? 0,{ =>
-            std.sync.Shared.with_mutex(state, { mut held => held.prompt = .None })
-        })?
+    provide { Inference(card,models,offers,steps,speed,process,token,address,state), WorkerResidency(state) } {
+        h3net.serve_resident(listener,token,h3net.BODY_LIMIT,h3server.idle_timeout_ns(idle) ?? 0)?
     }
 }
 

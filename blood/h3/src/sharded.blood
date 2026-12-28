@@ -1,40 +1,69 @@
 namespace h3
 
 linear struct ActiveStep {
-    weights: h3gpu.Weights
     mesh: Mesh
     span: h3wire.ShardSpan
     whole: bool
-    model: Denoiser
     shape: h3layout.GenerationShape
     layout: h3layout.PackedLayout
     sparse: h3wire.SparseSettings
     video_shift: f32
     audio_shift: f32
     steps: u32
+    reusable: bool = false
+    hits: u64
+    reads: u64
 }
 
 linear struct StepState {
     session: Option<ActiveStep> = .None
+    model: Option<ResidentModel> = .None
     prompt: Option<WorkerPrompt> = .None
 }
 
-fn dispose_session(move session: Option<ActiveStep>) needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Net } {
+fn dispose_session(move session: Option<ActiveStep>) needs { std.sys.Net } {
     if move session is .Some(s) {
-        let ActiveStep { weights, mesh, .. } = move s
+        let ActiveStep { mesh, .. } = move s
         close_mesh(move mesh)
-        h3gpu.Weights.close(move weights)
     }
+}
+
+fn StepState.unload(mut state: StepState) needs { h3gpu.Gpu, h3gpu.Disk } {
+    if state.session.is_some() { return }
+    state.prompt = .None
+    close_model(state.model.take())
+}
+
+fn Denoiser.clear_request(mut dit: Denoiser) {
+    dit.conditions = Conditions {}
+    dit.text = []
+    dit.tokens = 0
+    dit.grid = h3sampler.Schedule { video: [], audio: [] }
+}
+
+fn StepState.finish(mut state: StepState) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk } {
+    let .Some(s) = state.session.take() else { return }
+    defer dispose_session(.Some(move s))
+    let .Some(m) = state.model.take() else { return }
+    if !s.reusable || file_change(m.identity.files) != .Unchanged {
+        close_model(.Some(move m))
+        return
+    }
+    let (bytes,hits,reads) = m.weights.stats()
+    std.sys.Stdio.eprintln("worker DiT read ${reads - s.reads} bytes, retained $bytes bytes, reused ${hits - s.hits} weights")
+    m.dit.clear_request()
+    close_model(std.mem.replace(mut state.model,.Some(move m)))
 }
 
 fn release_sessions(move state: std.sync.Shared<std.sync.Mutex<StepState>>) needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Net } {
     std.sync.Shared.release_mutex_with(move state, { move s =>
-        let StepState { session, .. } = move s
+        let StepState { session, model, .. } = move s
         dispose_session(move session)
+        close_model(move model)
     })
 }
 
-fn resolve_digest(models: str, dirs: [str], wanted: u64) -> str needs { std.sys.Fs } fails { h3net.Remote } {
+fn resolve_digest(models: str, dirs: [str], wanted: u64, role: str) -> ModelFile needs { std.sys.Fs } fails { h3net.Remote } {
     if wanted == 0 { fail invalid_work("a step needs a checkpoint identity") }
     for folder in dirs {
         let base = std.path.join(models,folder)
@@ -44,14 +73,14 @@ fn resolve_digest(models: str, dirs: [str], wanted: u64) -> str needs { std.sys.
             let path = std.path.join(base,entry.name)
             let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? continue
             if info.kind != .File { continue }
-            let (digest,_) = identify(path) ?? continue
-            if digest == wanted { return path }
+            let (digest,version) = identify(path) ?? continue
+            if digest == wanted { return ModelFile { role: role.clone(),path,version } }
         }
     }
     fail invalid_work("worker has no matching checkpoint")
 }
 
-fn session_options(models: str, request: h3wire.OpenSession, shape: h3layout.GenerationShape) -> h3cli.Options
+fn session_options(models: str, request: h3wire.OpenSession, shape: h3layout.GenerationShape) -> (h3cli.Options,ModelIdentity)
     needs { std.sys.Fs } fails { h3net.Remote } {
     if request.checkpoint.role != "dit.h3" || request.precision != 0 || request.steps == 0 || request.steps > 10000 {
         fail invalid_work("invalid step count, precision or model role")
@@ -59,10 +88,11 @@ fn session_options(models: str, request: h3wire.OpenSession, shape: h3layout.Gen
     if request.shift_video <= 0.0 || !request.shift_video.is_finite() || request.shift_audio <= 0.0 || !request.shift_audio.is_finite() {
         fail invalid_work("invalid diffusion shifts")
     }
+    let files: Vec<ModelFile> = [resolve_digest(models,["diffusion_models"],request.checkpoint.digest,"dit")?]
     let o = h3cli.Options {
         command: "generate", out: "", steps: request.steps.to_u64(), width: shape.width, height: shape.height, frames: shape.frames,
         shift_video: request.shift_video, shift_audio: request.shift_audio, schedule: "uniform",
-        dit: resolve_digest(models,["diffusion_models"],request.checkpoint.digest)?,
+        dit: files[0].path.clone(),
         attention: match request.sparse.method {
             h3wire.SOL => "sol"
             h3wire.VSA => "vsa"
@@ -74,42 +104,67 @@ fn session_options(models: str, request: h3wire.OpenSession, shape: h3layout.Gen
     for i in 0..request.adapters.len() {
         let a = request.adapters[i]
         if !a.strength.is_finite() || a.mode != h3wire.ADAPTER { fail invalid_work("invalid adapter mode or strength") }
-        let path = resolve_digest(models,["patches","loras"],a.digest)?
-        if i == 0 && a.strength == 1.0 { o.patch = move path }
-        else if o.lora.is_empty() { o.lora = move path; o.lora_strength = a.strength }
+        let patch = i == 0 && a.strength == 1.0
+        let file = resolve_digest(models,["patches","loras"],a.digest,if patch { "patch" } else { "lora" })?
+        if patch { o.patch = file.path.clone() }
+        else if o.lora.is_empty() { o.lora = file.path.clone(); o.lora_strength = a.strength }
         else { fail invalid_work("the first of two adapters must have unit strength") }
+        files.push(move file)
     }
-    o
+    let identity = identify_model(o,move files)
+    (move o,move identity)
+}
+
+fn worker_model(mut slot: Option<ResidentModel>, card: h3gpu.Device, o: h3cli.Options, move wanted: ModelIdentity)
+    -> ResidentModel needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    if slot.take() is .Some(m) {
+        if same_model(m.identity,wanted) && file_change(m.identity.files) == .Unchanged { return move m }
+        close_model(.Some(move m))
+    }
+    load_model(card,o,move wanted)?
 }
 
 fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str, address: std.sys.SocketAddr, request: h3wire.OpenSession, data: [u8]) -> h3wire.SessionReady
     needs { std.sys.Net, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3net.Remote } {
     if state.session.is_some() { fail invalid_work("worker already has an active session") }
+    let stale = match state.model {
+        .Some(m) => file_change(m.identity.files) != .Unchanged
+        .None => false
+    }
+    if stale { close_model(state.model.take()) }
     if request.ranks > 1 && request.sparse.method != h3wire.DENSE { fail invalid_work("multiple ranks require dense attention") }
     let (shape,prompt,conditions) = decode_session_inputs(request,data) ?? fail invalid_work("invalid model inputs")
-    let o = session_options(models,request,shape)?
+    let (o,wanted) = session_options(models,request,shape)?
     let layout = conditions.layout(shape,request.context_shape[0].to_u64()) ?? fail invalid_work("invalid step layout")
-    let weights = h3gpu.Weights.new(d,h3gpu.Files.new())
-    errdefer h3gpu.Weights.close(move weights)
-    let dit = try {
-        prepare_model(d,mut weights,o,shape,prompt)?
+    let m = try {
+        worker_model(mut state.model,d,o,move wanted)?
     } catch {
         h3graph.Problem { message } => fail invalid_work("cannot prepare diffusion model: $message")
         std.sys.IoError { .. } => fail invalid_work("diffusion checkpoint unavailable")
         std.Malformed { .. } => fail invalid_work("invalid diffusion checkpoint")
     }
-    if dit.model.sigmas.len() >= 2 { fail invalid_work("worker needs a video diffusion checkpoint") }
-    let shard = h3shard.Shard.from_wire(request.rank,request.ranks,request.shard,layout.len(),dit.model.heads) ??
+    errdefer close_model(.Some(move m))
+    if m.dit.model.sigmas.len() >= 2 { fail invalid_work("worker needs a video diffusion checkpoint") }
+    let (_,hits,reads) = m.weights.stats()
+    try {
+        m.dit.plan(o,shape,prompt)?
+        m.dit.read_prompt(d,mut m.weights,o,prompt)?
+        require_unchanged(m.identity.files)?
+    } catch {
+        h3graph.Problem { message } => fail invalid_work("cannot prepare diffusion model: $message")
+    }
+    let shard = h3shard.Shard.from_wire(request.rank,request.ranks,request.shard,layout.len(),m.dit.model.heads) ??
         fail invalid_work("invalid rank assignment")
     if !shard.is_whole() && shard.spans[0].tokens[1].to_u64() < layout.segment(.Text).end {
         fail invalid_work("the first rank must hold all text rows")
     }
-    let mesh = open_mesh(shard,dit.model.width,token,address)?
+    let mesh = open_mesh(shard,m.dit.model.width,token,address)?
     errdefer close_mesh(move mesh)
     let offer = mesh_offer(mesh)?
-    dit.conditions = move conditions
-    let active = ActiveStep { mesh: move mesh, span: shard.own(), whole: shard.is_whole(), weights: move weights, model: move dit, shape, layout: move layout,
+    m.dit.conditions = move conditions
+    let active = ActiveStep { mesh: move mesh, span: shard.own(), whole: shard.is_whole(), hits, reads, shape, layout: move layout,
         sparse: request.sparse, video_shift: request.shift_video, audio_shift: request.shift_audio, steps: request.steps }
+    close_model(std.mem.replace(mut state.model,.Some(move m)))
     dispose_session(std.mem.replace(mut state.session,.Some(move active)))
     offer
 }
@@ -147,7 +202,7 @@ fn session_attention(s: h3wire.SparseSettings, i: u32, steps: u32, tokens: u64)
     }
 }
 
-fn do_step(mut s: ActiveStep, d: h3gpu.Device, step: h3wire.StepShard, data: [u8]) -> h3net.Output<h3wire.VelocityPart>
+fn do_step(s: ActiveStep, mut m: ResidentModel, d: h3gpu.Device, step: h3wire.StepShard, data: [u8]) -> h3net.Output<h3wire.VelocityPart>
     needs { std.sys.Net, h3gpu.Gpu, h3gpu.Reader } fails { h3net.Remote } {
     if !step.sigma.is_finite() || step.sigma < 0.0 || step.sigma > 1.0 || step.step >= s.steps { fail invalid_work("out of range sampler step") }
     let split = 24*s.shape.latent_frames*(s.shape.height/16)*(s.shape.width/16)*4
@@ -159,7 +214,7 @@ fn do_step(mut s: ActiveStep, d: h3gpu.Device, step: h3wire.StepShard, data: [u8
     if !s.whole { cfg.rank = .Some(s.span) }
     let (rows,outputs) = provide { Peers(s.mesh) } {
         try {
-            s.model.predict(d,mut s.weights,s.shape,s.layout,cfg,[move tr],s.steps > 1)?
+            m.dit.predict(d,mut m.weights,s.shape,s.layout,cfg,[move tr],true)?
         } catch {
             h3graph.Problem { message } => fail invalid_work("diffusion step failed: $message")
         }
@@ -172,11 +227,17 @@ fn do_step(mut s: ActiveStep, d: h3gpu.Device, step: h3wire.StepShard, data: [u8
     h3net.Output { value, payload }
 }
 
-
-
 fn current_step(mut held: StepState, card: h3gpu.Device, request: h3wire.StepShard, latents: [u8])
-    -> h3net.Output<h3wire.VelocityPart> needs { std.sys.Net, h3gpu.Gpu, h3gpu.Reader, h3gpu.Disk } fails { h3net.Remote } {
+    -> h3net.Output<h3wire.VelocityPart> needs { std.sys.Net, std.sys.Fs, h3gpu.Gpu, h3gpu.Reader, h3gpu.Disk } fails { h3net.Remote } {
     let .Some(active) = held.session.take() else { fail invalid_work("no active session") }
     defer dispose_session(std.mem.replace(mut held.session,.Some(move active)))
-    do_step(mut active,card,request,latents)?
+    let .Some(m) = held.model.take() else { fail invalid_work("no active model") }
+    defer close_model(std.mem.replace(mut held.model,.Some(move m)))
+    active.reusable = false
+    let result = do_step(active,mut m,card,request,latents)?
+    if file_change(m.identity.files) == .Rewritten { fail invalid_work("a model file was overwritten during sampling") }
+    // Changing resolution ends a session between steps. Only the immutable
+    // weights survive, so reuse depends on the last graph having finished.
+    active.reusable = true
+    move result
 }

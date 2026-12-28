@@ -116,6 +116,14 @@ pub fn Weights.distributed(mut w: Weights, d: Device, g: h3graph.Graph, inputs: 
     execute(d, w.files, mut w.cache, g, plan, inputs, outputs)?
 }
 
+// File numbers start at zero for each Files instance. Share the memory allowance
+// with an unrelated graph without letting it borrow handles from this cache.
+pub fn Weights.alongside(mut w: Weights, d: Device, files: Files, g: h3graph.Graph, inputs: Map<str,Vec<f32>>, outputs: [h3graph.Buffer])
+    -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
+    let plan = w.admit(d, g, outputs)?
+    temporary(d, files, g, plan, inputs, outputs, w.cache.limit - w.cache.bytes)?
+}
+
 pub fn Weights.output(mut w: Weights, d: Device, g: h3graph.Graph, out: h3graph.Buffer)
     -> Output needs { Gpu, Reader } fails { h3graph.Problem } {
     let plan = w.admit(d, g, [out])?
