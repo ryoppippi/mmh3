@@ -5,6 +5,7 @@ use crate::mapped_file::MappedFile;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Write};
+use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -221,6 +222,25 @@ impl SafeTensors {
         (self.data_offset + tensor.data_range.start) as u64
     }
 
+    /// Reads a tensor from the open checkpoint directly into its final storage.
+    pub fn read_into<'a>(
+        &self,
+        tensor: &TensorInfo,
+        target: &'a mut [MaybeUninit<u8>],
+    ) -> io::Result<&'a mut [u8]> {
+        let range = &tensor.data_range;
+        if range.start > range.end
+            || range.end > self.file_size() - self.data_offset
+            || range.len() != target.len()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid tensor range or destination size",
+            ));
+        }
+        self.file.read_into(self.data_offset + range.start, target)
+    }
+
     pub fn data(&self, tensor: &TensorInfo) -> &[u8] {
         let start = self.data_offset + tensor.data_range.start;
         &self.file.as_bytes()[start..start + tensor.byte_count()]
@@ -237,7 +257,7 @@ impl SafeTensors {
     }
 
     pub fn file_size(&self) -> usize {
-        self.file.as_bytes().len()
+        self.file.len()
     }
 
     pub fn header_size(&self) -> usize {
@@ -362,6 +382,71 @@ fn parse_tensor(name: &str, entry: &Value, data_length: usize) -> Result<TensorI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_open_checkpoint_after_replacement() {
+        let path = std::env::temp_dir().join(format!("mmh3-reads-{}", std::process::id()));
+        let next = path.with_extension("new");
+        write_f32(
+            &path,
+            &[("prefix", &[2], &[0.0, 1.0]), ("x", &[1], &[-2.5])],
+            &[],
+        )
+        .unwrap();
+        let file = SafeTensors::open(&path).unwrap();
+        let x = file.get("x").unwrap();
+        write_f32(
+            &next,
+            &[("prefix", &[2], &[3.0, 4.0]), ("x", &[1], &[7.0])],
+            &[],
+        )
+        .unwrap();
+        std::fs::rename(&next, &path).unwrap();
+        let mut out = [MaybeUninit::uninit(); 4];
+        assert_eq!(
+            file.read_into(x, &mut out).unwrap(),
+            (-2.5f32).to_le_bytes()
+        );
+        let newer = SafeTensors::open(&path).unwrap();
+        assert_eq!(newer.read_into(x, &mut out).unwrap(), 7.0f32.to_le_bytes());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_tensor_reads_and_short_files() {
+        let path = std::env::temp_dir().join(format!("mmh3-short-{}", std::process::id()));
+        write_f32(&path, &[("x", &[1], &[2.0])], &[]).unwrap();
+        let file = SafeTensors::open(&path).unwrap();
+        let x = file.get("x").unwrap();
+        let mut out = [MaybeUninit::uninit(); 5];
+        for len in [0, 3, 5] {
+            assert_eq!(
+                file.read_into(x, &mut out[..len]).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        let mut invalid = x.clone();
+        for (start, end) in [(1, 5), (4, 0), (usize::MAX - 4, usize::MAX)] {
+            invalid.data_range = start..end;
+            assert_eq!(
+                file.read_into(&invalid, &mut out[..invalid.byte_count()])
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(file.file_size() as u64 - 1)
+            .unwrap();
+        assert_eq!(
+            file.read_into(x, &mut out[..4]).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn reads_back_written_tensors_and_metadata() {

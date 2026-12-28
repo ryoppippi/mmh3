@@ -614,6 +614,23 @@ func metalAlloc(_ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: Unsafe
     }
 }
 
+@_cdecl("mmh3_metal_storage")
+func metalStorage(_ pointer: UnsafeMutableRawPointer, _ length: Int, _ weight: Bool)
+    -> UnsafeMutableRawPointer?
+{
+    // The bridge to MTLBuffer can retain the allocation until an outer worker pool drains.
+    autoreleasepool {
+        let object = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
+        guard let buffer = object as? MTLBuffer, buffer.storageMode == .shared, length == buffer.length else {
+            return nil
+        }
+        if weight {
+            buffer.label = weightsLabel
+        }
+        return buffer.contents()
+    }
+}
+
 /// A buffer over `bytes` of host memory at `address`, whole pages, which the GPU reads where they
 /// lie. Metal calls `release` with `owner` once it lets go of the buffer, after the last command
 /// that reads it; so does this call when it cannot make the buffer.
