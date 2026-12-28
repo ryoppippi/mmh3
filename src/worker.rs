@@ -614,12 +614,14 @@ impl Worker {
         payload: &[u8],
     ) -> Result<Peer<'a>, Box<dyn Error>> {
         let (backend, host) = (self.welcome.backend, host_of(&self.address));
+        let ip = self.reader.get_ref().peer_addr()?.ip().to_canonical();
         let Worker { reader, writer, .. } = self;
         worker::send(writer, Kind::OpenSession, 0, &open.encode(), payload)?;
         Ok(Peer {
             rank,
             backend,
             host,
+            ip,
             loopback_only: self.welcome.capabilities & worker::PEER_LISTENER_LOOPBACK != 0,
             reader,
             writer,
@@ -2241,6 +2243,7 @@ pub struct Peer<'a> {
     pub backend: u8,
     /// The host this rank reached the peer at, which is the one it tells the other ranks to use.
     pub host: String,
+    ip: std::net::IpAddr,
     loopback_only: bool,
     reader: &'a mut BufReader<TcpStream>,
     writer: &'a mut BufWriter<TcpStream>,
@@ -4151,10 +4154,14 @@ struct LocalListener {
     loopback_only: bool,
 }
 
-fn check_route(rank: usize, source: SocketAddr, local: &[LocalListener]) -> std::io::Result<()> {
+fn remote_route(
+    rank: usize,
+    mut source: SocketAddr,
+    local: &[LocalListener],
+) -> std::io::Result<SocketAddr> {
     // Only lower ranks dial. Never substitute a public interface for a
     // listener that the worker deliberately bound to loopback.
-    let ipv4 = source.ip().to_canonical().is_ipv4();
+    source.set_ip(source.ip().to_canonical());
     for listener in local.iter().filter(|l| l.rank > rank) {
         let peer = listener.rank;
         if listener.loopback_only {
@@ -4165,14 +4172,14 @@ fn check_route(rank: usize, source: SocketAddr, local: &[LocalListener]) -> std:
                 ),
             ));
         }
-        if listener.address.is_ipv4() != ipv4 {
+        if listener.address.is_ipv4() != source.is_ipv4() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("rank {rank} needs a matching address family for local rank {peer}"),
             ));
         }
     }
-    Ok(())
+    Ok(source)
 }
 
 fn route_links(
@@ -4259,7 +4266,6 @@ impl<'a> Coordinator<'a> {
     /// a remote recipient needs the address on this machine's socket to that recipient.
     fn relay_regions(&mut self) -> Result<(), Box<dyn Error>> {
         let mut local = Vec::new();
-        let mut nearby = Vec::with_capacity(self.ranks());
         let mut listens = Vec::new();
         let mut regions = Vec::new();
         for rank in 0..self.ranks() {
@@ -4276,15 +4282,13 @@ impl<'a> Coordinator<'a> {
             regions.extend(ready.regions);
             let port = u16::try_from(ready.listen_port)?;
             let peer = &self.peers[rank];
-            let ip = peer.reader.get_ref().peer_addr()?.ip().to_canonical();
-            nearby.push(ip.is_loopback());
             if port == 0 {
                 continue;
             }
-            if ip.is_loopback() {
+            if peer.ip.is_loopback() {
                 local.push(LocalListener {
                     rank,
-                    address: SocketAddr::new(ip, port),
+                    address: SocketAddr::new(peer.ip, port),
                     loopback_only: peer.loopback_only,
                 });
             } else {
@@ -4298,16 +4302,15 @@ impl<'a> Coordinator<'a> {
         // table once also avoids cloning every rank's keys per recipient.
         let payload = worker::RemoteRegion::encode_all(&regions);
         drop(regions);
-        let routes = nearby
-            .into_iter()
+        let routes = self
+            .peers
+            .iter()
             .enumerate()
-            .map(|(rank, nearby)| {
-                if nearby || local.is_empty() {
+            .map(|(rank, peer)| {
+                if peer.ip.is_loopback() || local.is_empty() {
                     return Ok(None);
                 }
-                let source = self.peers[rank].reader.get_ref().local_addr()?;
-                check_route(rank, source, &local)?;
-                Ok(Some(source))
+                remote_route(rank, peer.reader.get_ref().local_addr()?, &local).map(Some)
             })
             .collect::<std::io::Result<Vec<_>>>()?;
         let common = listens.len();
@@ -4617,8 +4620,18 @@ mod tests {
         assert_eq!(addresses.len(), offers.len());
         let mut ranks = Vec::new();
         let mut sockets = Vec::new();
+        let addresses = addresses
+            .iter()
+            .map(|s| s.parse::<std::net::SocketAddr>())
+            .collect::<Result<Vec<_>, _>>()?;
         for (source, (addr, offer)) in addresses.iter().zip(offers).enumerate() {
-            let listener = TcpListener::bind(addr)?;
+            // Simulate remote control addresses without opening a non-local socket.
+            let bind = if addr.is_ipv4() {
+                "127.0.0.1:0"
+            } else {
+                "[::1]:0"
+            };
+            let listener = TcpListener::bind(bind)?;
             let mut rank = TcpStream::connect(listener.local_addr()?)?;
             let (socket, _) = listener.accept()?;
             sockets.push((BufReader::new(socket.try_clone()?), BufWriter::new(socket)));
@@ -4642,15 +4655,17 @@ mod tests {
             .map(|(rank, (reader, writer))| Peer {
                 rank,
                 backend: 0,
-                host: "localhost".into(),
-                loopback_only: true,
+                host: super::host_of(&addresses[rank].to_string()),
+                ip: addresses[rank].ip(),
+                loopback_only: addresses[rank].ip().is_loopback(),
                 reader,
                 writer,
             })
             .collect();
         let mut coordinator = Coordinator { peers };
         coordinator.relay_links()?;
-        coordinator.relay_regions()?;
+        let ready = coordinator.relay_regions();
+        drop(coordinator);
         let mut tables = Vec::new();
         for (rank, stream) in ranks.iter_mut().enumerate() {
             let (head, body) = receive(stream, 4096)?;
@@ -4661,9 +4676,14 @@ mod tests {
                 .collect();
             assert_eq!(PeerLink::decode_all(&body)?, expected);
             let (head, body) = receive(stream, 4096)?;
-            assert_eq!(head.kind, Kind::SessionReady);
-            tables.push(SessionTable::decode(&body)?);
+            if ready.is_err() {
+                assert_eq!(head.kind, Kind::CloseSession);
+            } else {
+                assert_eq!(head.kind, Kind::SessionReady);
+                tables.push(SessionTable::decode(&body)?);
+            }
         }
+        ready?;
         Ok(tables)
     }
 
@@ -4697,9 +4717,11 @@ mod tests {
                 loopback_only: false,
             },
         ];
-        assert!(super::check_route(1, v4, &local).is_ok());
-        assert!(super::check_route(1, v6, &local).is_err());
-        assert!(super::check_route(3, v6, &local).is_ok());
+        let mapped = "[::ffff:192.0.2.5]:987".parse().unwrap();
+        assert_eq!(super::remote_route(1, mapped, &local).unwrap(), v4);
+        assert_eq!(super::remote_route(1, v4, &local).unwrap(), v4);
+        assert!(super::remote_route(1, v6, &local).is_err());
+        assert!(super::remote_route(3, v6, &local).is_ok());
     }
 
     #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -4726,7 +4748,7 @@ mod tests {
             } else {
                 "[2001:db8::7]:8"
             };
-            let route = super::check_route(0, source.parse().unwrap(), &[local]).unwrap_err();
+            let route = super::remote_route(0, source.parse().unwrap(), &[local]).unwrap_err();
             assert!(route.to_string().contains("loopback-only rank 1"));
             target.set_port(peer.local_addr().unwrap().port());
             let _rank = TcpStream::connect(target).unwrap();
@@ -4748,6 +4770,24 @@ mod tests {
             socket.rdma(|| panic!("socket worker probed RDMA")),
             None::<i32>
         );
+    }
+
+    #[test]
+    fn relay_refuses_a_remote_caller_before_sending_any_table() {
+        use mmh3_core::worker::SessionReady;
+        let offers = [1111, 2222, 3333].map(|listen_port| SessionReady {
+            listen_port,
+            regions: Vec::new(),
+        });
+        for (local, remote) in [
+            ("127.0.0.1:0", "192.0.2.5:0"),
+            ("[::1]:0", "[2001:db8::1]:0"),
+        ] {
+            let error = relay_table(&[local, remote, local], &offers).unwrap_err();
+            assert!(error.to_string().contains("loopback-only rank 2"));
+            let tables = relay_table(&[local, local, remote], &offers).unwrap();
+            assert!(tables[2].listens.iter().all(|entry| entry.rank == 2));
+        }
     }
 
     #[test]
