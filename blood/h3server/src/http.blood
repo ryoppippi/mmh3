@@ -22,7 +22,8 @@ fn exchange(fd: std.os.Fd, queue: Queue, c: Config, mut head_only: bool) needs {
     if fields.contains("origin") || !among(host,["127.0.0.1:$port","localhost:$port"]) {
         fail Error { code: 403, message: "forbidden host or origin" }
     }
-    if !c.auth.is_empty() && (fields.get("authorization") ?? "") != "Bearer ${c.auth}" {
+    if !c.auth.is_empty() && !std.crypto.ct_eq(
+        std.bytes.of_str(fields.get("authorization") ?? ""), std.bytes.of_str("Bearer ${c.auth}")) {
         fail Error { code: 401, message: "authentication required" }
     }
     if fields.contains("transfer-encoding") { fail bad("transfer encoding unsupported") }

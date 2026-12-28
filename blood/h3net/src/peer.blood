@@ -11,7 +11,7 @@ pub fn dial_peer(address: std.sys.SocketAddr, rank: u32, token: str) -> std.os.F
 pub fn identify_peer(fd: std.os.Fd, rank: u32, token: str) -> u32 needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
     let body = expect(fd, .JoinShard, 0, CONTROL_LIMIT)?
     let join = h3wire.decode_join_shard(body)?
-    check(join.position == body.len() && join.value.rank < rank && join.value.token == token)?
+    check(join.position == body.len() && join.value.rank < rank && std.crypto.ct_eq(std.bytes.of_str(join.value.token),std.bytes.of_str(token)))?
     join.value.rank
 }
 

@@ -57,7 +57,7 @@ fn shard(fd: std.os.Fd, body: [u8], limit: u64) needs { std.sys.Net, Model } fai
 fn handshake(fd: std.os.Fd, token: str, body: [u8], id: u64) needs { std.sys.Net, Model } fails { std.sys.IoError, std.Malformed, Remote } {
     let hello = h3wire.decode_hello(body)?
     check(hello.position == body.len())?
-    if hello.value.token != token { fail Remote { message: "the token does not match" } }
+    if !std.crypto.ct_eq(std.bytes.of_str(hello.value.token),std.bytes.of_str(token)) { fail Remote { message: "the token does not match" } }
     if hello.value.protocol != h3wire.PROTOCOL { fail Remote { message: "incompatible worker protocol" } }
     let welcome = Model.select(hello.value.device, hello.value.consistent)?
     check(welcome.devices > hello.value.device && welcome.protocol == h3wire.PROTOCOL)?
