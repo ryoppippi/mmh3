@@ -26,7 +26,7 @@ kernel void binary_op(device const float *a [[buffer(0)]], device const float *b
                       device float *y [[buffer(2)]], constant uint *p [[buffer(3)]],
                       uint i [[thread_position_in_grid]]) {
     if (i < p[0])
-        y[i] = p[2] == 0 ? a[i] + b[i % p[1]] : a[i] * b[i % p[1]];
+        y[i] = p[2] == 0 ? a[i] + b[i % p[1]] : p[2] == 1 ? a[i] * b[i % p[1]] : a[i] - b[i % p[1]];
 }
 
 kernel void modulation(device const float *x [[buffer(0)]], device const float *m [[buffer(1)]],
@@ -1137,6 +1137,29 @@ float group_reduce(float value, threadgroup float *scratch, uint simd, uint lane
         result = MAXIMUM ? max(result, scratch[i]) : result + scratch[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return result;
+}
+
+// Σ |a − b| and Σ |b| over p[1] of the p[0] values a threadgroup, so that the host compares two
+// arrays by reading two sums a group.
+kernel void rel_l1_delta(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]],
+                         device float *partials [[buffer(2)]], constant uint *p [[buffer(3)]],
+                         uint g [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint simd [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[8];
+    const uint first = g * p[1], length = min(p[1], p[0] - first);
+    float difference = 0, magnitude = 0;
+    for (uint i = tid; i < length; i += 256) {
+        difference += abs(a[first + i] - b[first + i]);
+        magnitude += abs(b[first + i]);
+    }
+    difference = group_reduce<false>(difference, scratch, simd, lane);
+    magnitude = group_reduce<false>(magnitude, scratch, simd, lane);
+    if (tid == 0) {
+        partials[2 * g] = difference;
+        partials[2 * g + 1] = magnitude;
+    }
 }
 
 // Two heads a threadgroup, a thread a dimension. The inputs are FP32, or FP16 with p[2] = 1.

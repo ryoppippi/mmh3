@@ -231,6 +231,63 @@ fn a_group_of_clips_reuses_text_and_keeps_each_seed_independent() {
     );
 }
 
+#[test]
+fn block_cache_reuses_only_the_steps_between_the_first_and_last() {
+    use mmh3_metal::dit::BlockCacheConfig;
+
+    let file = SafeTensors::open(Path::new(FIXTURE)).unwrap();
+    let dit = MetalDit::load(&file, "weight.").unwrap();
+    let inputs = DitInputs {
+        video: unbatched(tensor(&file, "input.video")),
+        audio: unbatched(tensor(&file, "input.audio")),
+        context: unbatched(tensor(&file, "input.context")),
+        context_modalities: Vec::new(),
+        keyframes: Vec::new(),
+        references: Vec::new(),
+        sigma: 0.75,
+        shift_video: 12.0,
+        shift_audio: 3.0,
+    };
+    let prepared = dit.prepare_text(&inputs.context).unwrap();
+    let full = prepared.forward(&inputs, &[], None).unwrap();
+    // The fixture has two blocks, so only block 1 can be skipped, with no tail.
+    let config = |threshold| {
+        Some(BlockCacheConfig {
+            threshold,
+            tail_blocks: 0,
+            max_consecutive: 1,
+            order: 0,
+        })
+    };
+
+    for (threshold, expected_hits) in [(0.0, 0), (1e9, 1)] {
+        dit.set_block_cache(config(threshold));
+        for step in 0..4 {
+            dit.begin_step(step, 4);
+            let output = prepared.forward(&inputs, &[], None).unwrap();
+            // Step 1 reuses; step 2 is past the limit of one in a row and step 3 is the last.
+            if step == 1 && expected_hits == 1 {
+                assert_close("cached video", &output.video, &full.video);
+                assert_close("cached audio", &output.audio, &full.audio);
+            } else {
+                assert_eq!(output.video, full.video, "step {step}");
+                assert_eq!(output.audio, full.audio, "step {step}");
+            }
+        }
+        assert_eq!(dit.block_cache_hits(), expected_hits);
+    }
+
+    // A call that names no step neither reuses nor records.
+    dit.set_block_cache(config(1e9));
+    for _ in 0..3 {
+        assert_eq!(
+            prepared.forward(&inputs, &[], None).unwrap().video,
+            full.video
+        );
+    }
+    assert_eq!(dit.block_cache_hits(), 0);
+}
+
 /// Frames `[first, first + count)` of a latent `[channels, frames, ...]`.
 fn frames(latent: &Tensor, first: usize, count: usize) -> Tensor {
     let (channels, total) = (latent.shape[0], latent.shape[1]);

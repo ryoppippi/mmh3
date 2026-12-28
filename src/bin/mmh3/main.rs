@@ -40,6 +40,8 @@ with NVDEC, and its soundtrack becomes the <Audio j> that precedes it.
 Use --schedule pih3 and the step count of the adapter.
 On Metal, --seeds N,N,... runs one local text prompt with several independent noise streams.
 Use {seed} in the --out filename. --batch-size N limits how many seeds run together (default 2).
+On Metal, --block-cache THRESHOLD, with --block-cache-tail, --block-cache-max-skip and --block-cache-order, skips the
+middle DiT blocks of steps that change little, as mmh3 image --help describes. Steps a worker takes run in full.
 MP4 uses NVENC on CUDA or VideoToolbox on Metal for H.264 video, with built-in AAC audio.
 WebM uses built-in VP9 + Opus.
 --ffmpeg overrides native output and consumes all remaining arguments.

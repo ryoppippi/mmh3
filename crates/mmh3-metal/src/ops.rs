@@ -602,9 +602,16 @@ impl Array {
             Some(addend) => addend,
             None => Self::empty(device, rows, width)?,
         };
+        let small_m = precision == LinearPrecision::Int8
+            && rows <= INT8_GROUP.0
+            && outputs >= INT8_GROUP.1
+            && cols.is_multiple_of(INT8_PRODUCT_DEPTH)
+            && finish.swiglu != Some(SwiGlu::Halves);
         device.run(
             if precision != LinearPrecision::Int8 {
                 "mpp_fp16"
+            } else if small_m {
+                "mpp_int8_small_m"
             } else if rows >= INT8_GROUP.0
                 && outputs >= INT8_GROUP.1
                 && cols.is_multiple_of(INT8_PRODUCT_DEPTH)
@@ -641,7 +648,9 @@ impl Array {
                     product_band(rows, outputs, cols)
                 },
             ],
-            if precision == LinearPrecision::Int8 {
+            if small_m {
+                outputs.div_ceil(2 * INT8_PRODUCT_TILE)
+            } else if precision == LinearPrecision::Int8 {
                 rows.div_ceil(INT8_PRODUCT_TILE) * outputs.div_ceil(INT8_PRODUCT_TILE)
             } else {
                 rows.div_ceil(PRODUCT_TILE.0) * outputs.div_ceil(PRODUCT_TILE.1)
@@ -701,6 +710,35 @@ impl Array {
 
     pub fn mul(&self, rhs: &Self) -> Result<Self> {
         self.binary(rhs, 1)
+    }
+
+    pub(crate) fn sub(&self, rhs: &Self) -> Result<Self> {
+        self.binary(rhs, 2)
+    }
+
+    /// `‖self − previous‖₁ / max(‖previous‖₁, 1e-6)`, reading back only two sums a threadgroup.
+    pub(crate) fn rel_l1_delta(&self, previous: &Self) -> Result<f32> {
+        const CHUNK: usize = 1 << 16;
+        if previous.shape() != self.shape() {
+            return Err(Error::new("incompatible elementwise shapes".into()));
+        }
+
+        let groups = self.len().div_ceil(CHUNK);
+        let partials = Self::empty(self.device(), groups, 2)?;
+        self.device().run(
+            "rel_l1_delta",
+            &[&self.buffer, &previous.buffer, &partials.buffer],
+            &[self.len() as u32, CHUNK as u32],
+            groups,
+            true,
+        )?;
+        let (difference, magnitude) = partials.to_f32()?.as_chunks::<2>().0.iter().fold(
+            (0.0f64, 0.0f64),
+            |(difference, magnitude), sums| {
+                (difference + sums[0] as f64, magnitude + sums[1] as f64)
+            },
+        );
+        Ok((difference / magnitude.max(1e-6)) as f32)
     }
 
     fn binary(&self, rhs: &Self, operation: u32) -> Result<Self> {
@@ -1779,6 +1817,63 @@ impl AttentionInputs {
         self.heads * self.dim
     }
 
+    /// A copy of window `index` of `windows` equal runs of rows, for attention that takes one
+    /// sequence a call.
+    pub(crate) fn window(&self, index: usize, windows: usize) -> Result<Self> {
+        if windows == 0 || index >= windows || !self.rows.is_multiple_of(windows) {
+            return Err(Error::new("invalid attention windows".into()));
+        }
+        let rows = self.rows / windows;
+        let device = &self.query.0.device;
+        let copy = |source: &Buffer, parts: &[usize], bytes: usize| -> Result<Buffer> {
+            // copy_bytes addresses with 32 bits.
+            if parts
+                .iter()
+                .any(|&from| u32::try_from(from + bytes).is_err())
+            {
+                return Err(Error::new(
+                    "attention windows past 4 GiB: lower --batch-size".into(),
+                ));
+            }
+            let out = device.alloc(parts.len() * bytes, None)?;
+            for (part, &from) in parts.iter().enumerate() {
+                out.copy_range(source, from, part * bytes, bytes)?;
+            }
+            Ok(out)
+        };
+        let values = rows * self.width();
+        let bytes = values * if self.half { 2 } else { 4 };
+        let take = |source: &Buffer| copy(source, &[index * bytes], bytes);
+        let quantized = self
+            .quantized
+            .as_ref()
+            .map(|quantized| -> Result<QuantizedQueryKeys> {
+                // One FP32 scale a token and head, every query's before every key's.
+                let scales = rows * self.heads * 4;
+                let first = index * scales;
+                Ok(QuantizedQueryKeys {
+                    query: copy(&quantized.query, &[index * values], values)?,
+                    key: copy(&quantized.key, &[index * values], values)?,
+                    scales: copy(
+                        &quantized.scales,
+                        &[first, windows * scales + first],
+                        scales,
+                    )?,
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            query: take(&self.query)?,
+            key: take(&self.key)?,
+            value: take(&self.value)?,
+            rows,
+            heads: self.heads,
+            dim: self.dim,
+            half: self.half,
+            quantized,
+        })
+    }
+
     /// Dense attention of every row over every row.
     pub(crate) fn attend(&self) -> Result<Array> {
         self.attend_separately(1)
@@ -1947,6 +2042,29 @@ pub(crate) fn convert(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rel_l1_delta_matches_the_host() {
+        let device = Device::shared().unwrap();
+        // More than two threadgroups' worth, the last one partly filled.
+        let (rows, cols) = (301, 513);
+        let values = |step: usize| -> Vec<f32> {
+            (0..rows * cols)
+                .map(|i| ((i * step) % 251) as f32 / 251.0 - 0.5)
+                .collect()
+        };
+        let (a, b) = (values(31), values(17));
+        let upload = |x: &[f32]| Array::from_f32(&device, rows, cols, x).unwrap();
+        let difference: f64 = a.iter().zip(&b).map(|(a, b)| (a - b).abs() as f64).sum();
+        let magnitude: f64 = b.iter().map(|b| b.abs() as f64).sum();
+        let expected = difference / magnitude;
+        let actual = upload(&a).rel_l1_delta(&upload(&b)).unwrap() as f64;
+        assert!(
+            (actual - expected).abs() <= expected * 1e-5,
+            "{actual} against {expected}"
+        );
+        assert_eq!(upload(&b).rel_l1_delta(&upload(&b)).unwrap(), 0.0);
+    }
     use mmh3_core::numeric::{f32_to_bf16, f32_to_f16};
 
     /// `Packing::GatedPlain` matches `swiglu()` followed by `Packing::Plain` bit-for-bit across

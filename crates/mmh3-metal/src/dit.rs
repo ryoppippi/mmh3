@@ -3,7 +3,7 @@
 use crate::{
     AttentionPrecision, Device, Error, Result,
     model::Weights,
-    ops::{Array, PackedRows, RowMap, attends_in_half},
+    ops::{Array, AttentionInputs, PackedRows, RowMap, attends_in_half},
     shard::ShardContext,
     sparse::SparsePass,
     streaming::{Pass, Stream, fits},
@@ -48,14 +48,122 @@ pub struct MetalDit {
     veda: Option<VedaWeights>,
     /// The sigmas a run samples on, which decide the output heads of a DiT with one per step.
     sample_sigmas: Vec<f32>,
+    block_cache: RefCell<Option<BlockCache>>,
+}
+
+/// First-block caching: a step whose first block changes its rows about as much as that of the
+/// last full step did reuses what the middle blocks added then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockCacheConfig {
+    /// The largest relative L1 change of the first block's update that still reuses; 0 disables.
+    pub threshold: f32,
+    /// Final blocks that run on every step.
+    pub tail_blocks: usize,
+    /// The most consecutive steps that reuse before one runs in full.
+    pub max_consecutive: usize,
+    /// 0 reuses the last residual; 1 extrapolates it from the last two while they stay close.
+    pub order: usize,
+}
+
+struct BlockCache {
+    config: BlockCacheConfig,
+    /// The next call's step and number of steps, which a call without them never reuses or records.
+    step: Option<(usize, usize)>,
+    /// The seed of a batch the next call runs.
+    seed: usize,
+    seeds: Vec<BlockCacheState>,
+    hits: usize,
+}
+
+/// What one seed's last full step left behind.
+#[derive(Default)]
+struct BlockCacheState {
+    /// The rows and whether they are in VSA's order, which a residual only fits.
+    shape: Option<(usize, bool)>,
+    step: usize,
+    first_delta: Option<Array>,
+    residual: Option<Array>,
+    previous_residual: Option<Array>,
+    consecutive: usize,
+}
+
+/// The largest relative change between two residuals that still extrapolates them.
+const EXTRAPOLATE_WITHIN: f32 = 0.25;
+
+impl BlockCache {
+    /// What the middle blocks of this step may add instead of running, with the change measured.
+    fn reuse(
+        &mut self,
+        seed: usize,
+        step: usize,
+        shape: (usize, bool),
+        first_delta: &Array,
+    ) -> Result<Option<(Array, f32)>> {
+        if self.seeds.len() <= seed {
+            self.seeds.resize_with(seed + 1, Default::default);
+        }
+        let state = &mut self.seeds[seed];
+        if state.shape != Some(shape) || state.step + 1 != step {
+            *state = BlockCacheState::default();
+        }
+        state.shape = Some(shape);
+        state.step = step;
+
+        let (Some(before), Some(residual)) = (&state.first_delta, &state.residual) else {
+            return Ok(None);
+        };
+        if step == 0 || state.consecutive >= self.config.max_consecutive {
+            return Ok(None);
+        }
+        let change = first_delta.rel_l1_delta(before)?;
+        if change.is_nan() || change > self.config.threshold {
+            return Ok(None);
+        }
+        let residual = match &state.previous_residual {
+            Some(previous) if residual.rel_l1_delta(previous)? <= EXTRAPOLATE_WITHIN => {
+                let half = vec![0.5; residual.shape()[1]];
+                let half = Array::from_f32(residual.device(), 1, half.len(), &half)?;
+                residual.add_scaled(&residual.sub(previous)?, &half)?
+            }
+            _ => residual.clone(),
+        };
+        state.consecutive += 1;
+        self.hits += 1;
+        Ok(Some((residual, change)))
+    }
+
+    /// Keeps a full step's first update and middle residual for the steps after it.
+    fn record(&mut self, seed: usize, first_delta: Array, residual: Array) {
+        let state = &mut self.seeds[seed];
+        state.previous_residual = state.residual.take().filter(|_| self.config.order == 1);
+        state.first_delta = Some(first_delta);
+        state.residual = Some(residual);
+        state.consecutive = 0;
+    }
+}
+
+/// Attention one window of `inputs` at a time, for the passes that take one sequence a call.
+fn attend_each(
+    inputs: &AttentionInputs,
+    windows: usize,
+    mut attend: impl FnMut(usize, &AttentionInputs) -> Result<Array>,
+) -> Result<Array> {
+    if windows == 1 {
+        return attend(0, inputs);
+    }
+    let parts = (0..windows)
+        .map(|index| attend(index, &inputs.window(index, windows)?))
+        .collect::<Result<Vec<_>>>()?;
+    Array::concat(&parts, false)
 }
 
 #[derive(Clone, Copy)]
 enum BlockAttention<'a> {
     Windows(usize),
-    Pass(&'a SparsePass),
-    /// Veda, with the block's index.
-    Veda(&'a VedaPass<'a>, usize),
+    /// A sparse pass for each seed of the call.
+    Pass(&'a [SparsePass]),
+    /// Veda for each seed of the call, with the block's index.
+    Veda(&'a [VedaPass<'a>], usize),
 }
 
 /// Refined prompt states retained on the GPU for an entire sampling run.
@@ -95,7 +203,8 @@ impl PreparedText<'_> {
     }
 
     /// Runs one sampling step for independent seeds of the same text, shape and schedule.
-    /// Dense packed projections use the combined rows. Sparse routing and MPS run per seed.
+    /// Packed projections use the combined rows, and sparse attention routes each seed on its
+    /// own. MPS projections and block caching run per seed.
     pub fn forward_batch(
         &self,
         batch: &[DitInputs],
@@ -244,6 +353,7 @@ impl MetalDit {
             stream: stream.map(RefCell::new),
             veda: None,
             sample_sigmas: Vec::new(),
+            block_cache: RefCell::new(None),
         })
     }
 
@@ -313,6 +423,47 @@ impl MetalDit {
     /// the heads each step spans, as `DitConfig::step_heads` says.
     pub fn set_sample_sigmas(&mut self, sigmas: &[f32]) {
         self.sample_sigmas = sigmas.to_vec();
+    }
+
+    /// Sets or clears block caching, forgetting anything cached.
+    pub fn set_block_cache(&self, config: Option<BlockCacheConfig>) {
+        *self.block_cache.borrow_mut() =
+            config
+                .filter(|config| config.threshold > 0.0)
+                .map(|config| BlockCache {
+                    config,
+                    step: None,
+                    seed: 0,
+                    seeds: Vec::new(),
+                    hits: 0,
+                });
+    }
+
+    pub fn reset_block_cache(&self) {
+        if let Some(cache) = self.block_cache.borrow_mut().as_mut() {
+            cache.step = None;
+            cache.seed = 0;
+            cache.seeds.clear();
+        }
+    }
+
+    /// Says which step of a sampling run the next call takes. The first and last always run in
+    /// full.
+    pub fn begin_step(&self, step_index: usize, total_steps: usize) {
+        if step_index == 0 || step_index + 1 >= total_steps {
+            self.reset_block_cache();
+        }
+        if let Some(cache) = self.block_cache.borrow_mut().as_mut() {
+            cache.step = Some((step_index, total_steps));
+        }
+    }
+
+    /// The calls that reused cached blocks since `set_block_cache`.
+    pub fn block_cache_hits(&self) -> usize {
+        self.block_cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |cache| cache.hits)
     }
 
     /// The video output layers of a step at `sigma`, each with its weight.
@@ -517,14 +668,28 @@ impl MetalDit {
             )?
         };
         let attended = match attention {
-            Some(BlockAttention::Pass(sparse)) => {
+            Some(BlockAttention::Pass(passes)) => {
                 let gate = format!("{prefix}.attn.to_gate_compress");
-                let gate = (sparse.is_vsa() && self.weights.contains(&format!("{gate}.weight")))
+                let gate = (passes[0].is_vsa() && self.weights.contains(&format!("{gate}.weight")))
                     .then(|| project(&gate))
                     .transpose()?;
-                sparse.attend(&inputs, gate.as_ref())?
+                attend_each(&inputs, passes.len(), |index, window| {
+                    let gate = match &gate {
+                        Some(gate) if passes.len() > 1 => {
+                            let [rows, width] = gate.shape();
+                            let rows = rows / passes.len();
+                            Some(gate.slice(index * rows, rows, 0, width)?)
+                        }
+                        gate => gate.clone(),
+                    };
+                    passes[index].attend(window, gate.as_ref())
+                })?
             }
-            Some(BlockAttention::Veda(veda, layer)) => veda.attend(&inputs, layer)?,
+            Some(BlockAttention::Veda(passes, layer)) => {
+                attend_each(&inputs, passes.len(), |index, window| {
+                    passes[index].attend(window, layer)
+                })?
+            }
             Some(BlockAttention::Windows(count)) => inputs.attend_separately(count)?,
             None => inputs.attend()?,
         };
@@ -955,6 +1120,15 @@ impl MetalDit {
     ) -> Result<Vec<(DitOutput, Option<DwdFeatures>)>> {
         let inputs = &batch[0];
         let count = batch.len();
+        // Taken here so that no later call inherits the step of this one.
+        let (cache_step, cache_seed, caching) = match self.block_cache.borrow_mut().as_mut() {
+            Some(cache) => (
+                cache.step.take(),
+                std::mem::take(&mut cache.seed),
+                Some(cache.config),
+            ),
+            None => (None, 0, None),
+        };
         debug_assert!(capture.is_empty() || count == 1);
         let c = &self.config;
         if inputs.context.shape.len() != 2
@@ -998,15 +1172,27 @@ impl MetalDit {
                 w.linear_precision,
                 crate::LinearPrecision::Int8 | crate::LinearPrecision::Fp16
             ) && (0..c.layers).all(|layer| {
+                let gate = format!("blocks.{layer}.attn.to_gate_compress");
                 ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"]
                     .iter()
                     .all(|part| w.is_int8(&format!("blocks.{layer}.{part}")))
+                    && (!matches!(method, Some(SparseMethod::Vsa { .. }))
+                        || !w.contains(&format!("{gate}.weight"))
+                        || w.is_int8(&gate))
             })
         };
-        if count > 1 && (method.is_some() || !packed()) {
+        // A block is skipped for a whole call, and one seed's change must not decide another's.
+        if count > 1 && (caching.is_some() || !packed()) {
             return batch
                 .iter()
-                .map(|item| self.forward_inner(item, capture, sparse, text, None, dwd))
+                .enumerate()
+                .map(|(seed, item)| {
+                    if let Some(cache) = self.block_cache.borrow_mut().as_mut() {
+                        cache.step = cache_step;
+                        cache.seed = seed;
+                    }
+                    self.forward_inner(item, capture, sparse, text, None, dwd)
+                })
                 .collect();
         }
         // A sole worker still owes the leader packed rows. It has no peers, so
@@ -1040,22 +1226,23 @@ impl MetalDit {
                 "DWD requires local video rows in canvas order".into(),
             ));
         }
-        let sparse = match (method, &plan) {
-            (Some(SparseMethod::Sol { tau }), _) => Some(SparsePass::sol(
-                d,
-                layout.len(),
-                c.heads,
-                tau,
-                SparseSinks::for_layout(&layout),
-            )?),
-            (Some(SparseMethod::Vsa { sparsity }), Some(plan)) => Some(SparsePass::vsa(
-                d,
-                plan,
-                c.heads,
-                plan.kept_video_tiles(sparsity),
-            )?),
-            _ => None,
-        };
+        let sparse = (0..count)
+            .map(|_| match (method, &plan) {
+                (Some(SparseMethod::Sol { tau }), _) => SparsePass::sol(
+                    d,
+                    layout.len(),
+                    c.heads,
+                    tau,
+                    SparseSinks::for_layout(&layout),
+                )
+                .map(Some),
+                (Some(SparseMethod::Vsa { sparsity }), Some(plan)) => {
+                    SparsePass::vsa(d, plan, c.heads, plan.kept_video_tiles(sparsity)).map(Some)
+                }
+                _ => Ok(None),
+            })
+            .filter_map(Result::transpose)
+            .collect::<Result<Vec<_>>>()?;
         let veda = match method {
             Some(SparseMethod::Veda {
                 sparsity,
@@ -1066,23 +1253,20 @@ impl MetalDit {
                         "Veda attention needs a predictor, which the DiT does not have".into(),
                     )
                 })?;
-                Some(VedaPass::new(
-                    weights,
-                    &layout,
-                    sparsity,
-                    reference_sparsity,
-                )?)
+                (0..count)
+                    .map(|_| VedaPass::new(weights, &layout, sparsity, reference_sparsity))
+                    .collect::<Result<Vec<_>>>()?
             }
-            _ => None,
+            _ => Vec::new(),
         };
         let block_attention = |layer: usize| {
-            if count > 1 {
-                return Some(BlockAttention::Windows(count));
+            if !sparse.is_empty() {
+                Some(BlockAttention::Pass(&sparse))
+            } else if !veda.is_empty() {
+                Some(BlockAttention::Veda(&veda, layer))
+            } else {
+                (count > 1).then_some(BlockAttention::Windows(count))
             }
-            sparse
-                .as_ref()
-                .map(BlockAttention::Pass)
-                .or(veda.as_ref().map(|veda| BlockAttention::Veda(veda, layer)))
         };
         let video_rows = layout.segment(SegmentKind::Video);
         // The rows this rank carries. Without a shard that is every row, and nothing below knows
@@ -1233,7 +1417,25 @@ impl MetalDit {
                     && !w.contains(&format!("{p}.norm2.bias"))
             });
         let mut pending: Option<(Array, Array)> = None;
+        // Blocks 1..middle_end are the ones a cached step skips. A step records what a later one
+        // may reuse, so the first step records and the last has no use for either.
+        let caching = match (caching, cache_step) {
+            (Some(config), Some((step, steps)))
+                if step + 1 < steps && !dwd && !return_rows && capture.is_empty() =>
+            {
+                let middle_end = c.layers.saturating_sub(config.tail_blocks);
+                (middle_end > 1).then_some((step, steps, middle_end))
+            }
+            _ => None,
+        };
+        let initial = caching.map(|_| hidden.clone());
+        // The rows after block 0 and its update, on a step that runs the middle blocks.
+        let mut first: Option<(Array, Array)> = None;
+        let mut skip_until = 0;
         for layer in 0..c.layers {
+            if layer < skip_until {
+                continue;
+            }
             let p = format!("blocks.{layer}");
             if let Some(pass) = &mut pass {
                 pass.enter(refiner + layer)?;
@@ -1318,6 +1520,52 @@ impl MetalDit {
                     states[video].copy_from_slice(&restored);
                 }
                 blocks.push((layer, states));
+            }
+
+            let Some((step, steps, middle_end)) = caching else {
+                continue;
+            };
+            if layer != 0 && layer + 1 != middle_end {
+                continue;
+            }
+            if let Some((delta, gates)) = pending.take() {
+                hidden = hidden.add_gated(&delta, &gates, &rows, 5)?;
+            }
+            if layer != 0 {
+                if let Some((after_first, first_delta)) = first.take()
+                    && let Some(cache) = self.block_cache.borrow_mut().as_mut()
+                {
+                    cache.record(cache_seed, first_delta, hidden.sub(&after_first)?);
+                }
+                continue;
+            }
+            let delta = hidden.sub(initial.as_ref().expect("kept for a cached run"))?;
+            let reused = match self.block_cache.borrow_mut().as_mut() {
+                Some(cache) => {
+                    cache.reuse(cache_seed, step, (layout.len(), plan.is_some()), &delta)?
+                }
+                None => None,
+            };
+            let Some((residual, change)) = reused else {
+                first = Some((hidden.clone(), delta));
+                continue;
+            };
+            println!(
+                "step {}/{steps}: block cache hit (rel_l1={change:.4}, skipped blocks \
+                 1..{middle_end})",
+                step + 1
+            );
+            hidden = hidden.add(&residual)?;
+            skip_until = middle_end;
+            // A pass reads its blocks in the order it was given, so the tail takes its own.
+            if pass.is_some() {
+                drop(pass);
+                pass = stream
+                    .as_mut()
+                    .map(|stream| {
+                        stream.pass(w, (middle_end..c.layers).map(|layer| refiner + layer))
+                    })
+                    .transpose()?;
             }
         }
 
@@ -1418,10 +1666,10 @@ impl MetalDit {
                     blocks: std::mem::take(&mut blocks),
                     video,
                     audio,
-                    routed_fraction: match &veda {
+                    routed_fraction: match veda.get(index) {
                         Some(veda) => veda.kept_fraction()?,
                         None => sparse
-                            .as_ref()
+                            .get(index)
                             .map(SparsePass::routed_fraction)
                             .transpose()?
                             .flatten(),

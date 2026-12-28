@@ -656,6 +656,27 @@ void product_whole_depth(thread vec<int, 8> (&acc)[PRODUCT_FRAGMENT_ROWS][PRODUC
     }
 }
 
+// product_whole_depth of at most PRODUCT_GROUP_ROWS rows. `rows_at` point at each of the lane's
+// rows, those past the last one at the last, so that the loads need no checks.
+void product_small_depth(thread vec<int, 8> (&acc)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAGMENT_COLS],
+                         device const int8_t *thread (&rows_at)[PRODUCT_FRAGMENT_ROWS][2],
+                         device const int8_t *b, int K, int depth, short2 at) {
+    _Pragma("clang loop unroll_count(4)") for (int k = 0; k < PRODUCT_DEPTH; k += FRAGMENT) {
+        vec<int8_t, 8> left[PRODUCT_FRAGMENT_ROWS], right[PRODUCT_FRAGMENT_COLS];
+        _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
+            _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i)
+                _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j)
+                    left[m][i * 4 + j] = rows_at[m][i][depth + k + fragment_column(j)];
+        _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n)
+            right[n] =
+                load_block<false, true, int8_t>(b + n * FRAGMENT * K + depth + k, K, 0, 0, at);
+        _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
+            _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; n += 2)
+                multiply_fragments<true, int8_t, int8_t, int>(acc[m][n], acc[m][n + 1], left[m],
+                                                              right[n], right[n + 1]);
+    }
+}
+
 // A LoRA's up projection of its down projection's result `mid`, FP32 products added to a SIMD
 // group's outputs. `mid` can pass FP16's largest value, 65504, in the MLPs of the last blocks,
 // where it would turn into infinity, and the rank is too small a depth for FP16 to save any time.
@@ -683,11 +704,15 @@ void lora_up(thread fragment_float (&result)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAG
 // until they end there and writes only those of its own outputs it did not move over, so it reads
 // whole fragments and the product needs no checked loads, which slow the loop down by a tenth even
 // where they never run. Without INSIDE, the checked loads take any shape.
-template <bool INSIDE, bool HALVES>
+//
+// SMALL_M takes at most PRODUCT_GROUP_ROWS rows, at least PRODUCT_GROUP_COLS weights and whole
+// PRODUCT_DEPTHs. The tile of 128 rows would leave half its SIMD groups without rows of their own,
+// so here all eight take the same rows and a threadgroup answers 8 × PRODUCT_GROUP_COLS columns.
+template <bool INSIDE, bool HALVES, bool SMALL_M = false>
 void int8_product(device int8_t *a, device int8_t *b, device float *c, device const float *scales,
                   device const float *outputs, device const float *bias, device float *mid,
                   device half *up, constant uint *p, uint g, uint simd, uint lane) {
-    constexpr int GROUP_COLUMNS = PRODUCT_TILE / PRODUCT_GROUP_COLS;
+    constexpr int GROUP_COLUMNS = PRODUCT_TILE / PRODUCT_GROUP_COLS, SMALL_GROUPS = 8;
     const int M = p[0], N = p[1], K = p[2], rank = p[4];
     const uint flags = p[3];
     const int tiles = (N + PRODUCT_TILE - 1) / PRODUCT_TILE;
@@ -695,12 +720,14 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
     const int band = g / (BAND * tiles), in_band = g % (BAND * tiles);
     const int band_rows = min(BAND, row_tiles - band * BAND);
     // The group's own first output row and column, and those it reads from.
-    const int own_row = (band * BAND + in_band % band_rows) * PRODUCT_TILE +
-                        int(simd / GROUP_COLUMNS) * PRODUCT_GROUP_ROWS;
-    const int own_col =
-        (in_band / band_rows) * PRODUCT_TILE + int(simd % GROUP_COLUMNS) * PRODUCT_GROUP_COLS;
+    const int own_row = SMALL_M ? 0
+                                : (band * BAND + in_band % band_rows) * PRODUCT_TILE +
+                                      int(simd / GROUP_COLUMNS) * PRODUCT_GROUP_ROWS;
+    const int own_col = SMALL_M ? (int(g) * SMALL_GROUPS + int(simd)) * PRODUCT_GROUP_COLS
+                                : (in_band / band_rows) * PRODUCT_TILE +
+                                      int(simd % GROUP_COLUMNS) * PRODUCT_GROUP_COLS;
     const int row = INSIDE ? min(own_row, M - PRODUCT_GROUP_ROWS) : own_row;
-    const int col = INSIDE ? min(own_col, N - PRODUCT_GROUP_COLS) : own_col;
+    const int col = INSIDE || SMALL_M ? min(own_col, N - PRODUCT_GROUP_COLS) : own_col;
     // A group past the last rows or columns still takes every depth, since the eight take it
     // together; its checked loads read nothing, or with INSIDE it reads the last outputs again.
     const int rows = M - row, cols = N - col;
@@ -717,8 +744,18 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
     const int weight_col = HALVES ? col / 2 : col;
     const int weight_step = HALVES ? N / 2 : FRAGMENT;
     device const int8_t *left = a + max(row, 0) * K, *right = b + max(weight_col, 0) * K;
+    device const int8_t *rows_at[PRODUCT_FRAGMENT_ROWS][2];
+    if constexpr (SMALL_M) {
+        _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
+            _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) rows_at[m][i] =
+                a + min(m * FRAGMENT + at.y + i * 8, M - 1) * K + at.x;
+    }
     for (int depth = 0; depth < K; depth += PRODUCT_DEPTH) {
         threadgroup_barrier(mem_flags::mem_none);
+        if constexpr (SMALL_M) {
+            product_small_depth(acc, rows_at, right, K, depth, at);
+            continue;
+        }
         if (INSIDE) {
             product_whole_depth(acc, left + depth, right + depth, K, at, weight_step);
             continue;
@@ -790,7 +827,7 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
     }
 }
 
-#define INT8_PRODUCT(NAME, INSIDE, HALVES)                                                         \
+#define INT8_PRODUCT(NAME, INSIDE, HALVES, SMALL_M)                                                \
     [[kernel, max_total_threads_per_threadgroup(256)]] void NAME(                                  \
         device int8_t *a [[buffer(0)]], device int8_t *b [[buffer(1)]],                            \
         device float *c [[buffer(2)]], device const float *scales [[buffer(3)]],                   \
@@ -798,12 +835,14 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
         device float *mid [[buffer(6)]], device half *up [[buffer(7)]],                            \
         constant uint *p [[buffer(8)]], uint g [[threadgroup_position_in_grid]],                   \
         uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {   \
-        int8_product<INSIDE, HALVES>(a, b, c, scales, outputs, bias, mid, up, p, g, simd, lane);   \
+        int8_product<INSIDE, HALVES, SMALL_M>(a, b, c, scales, outputs, bias, mid, up, p, g, simd, \
+                                              lane);                                               \
     }
-INT8_PRODUCT(mpp_int8, false, false)
-INT8_PRODUCT(mpp_int8_inside, true, false)
-INT8_PRODUCT(mpp_int8_halves, false, true)
-INT8_PRODUCT(mpp_int8_halves_inside, true, true)
+INT8_PRODUCT(mpp_int8, false, false, false)
+INT8_PRODUCT(mpp_int8_inside, true, false, false)
+INT8_PRODUCT(mpp_int8_halves, false, true, false)
+INT8_PRODUCT(mpp_int8_halves_inside, true, true, false)
+INT8_PRODUCT(mpp_int8_small_m, false, false, true)
 #undef INT8_PRODUCT
 
 // Fused INT8 qkv_proj + per-head Q/K RMSNorm + RoPE + FP16 packing for 128-dim heads.
@@ -1016,9 +1055,12 @@ mpp_video_convolution(device const half *x [[buffer(0)]], device const half *w [
         _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n)
             acc[m][n] = 0;
     const int kernel_taps = taps * size * size;
+    const int only_kt = zero_padding ? taps / 2 : taps - 1;
     for (int tap = 0; tap < kernel_taps; ++tap) {
-        threadgroup_barrier(mem_flags::mem_none);
         const int kt = tap / (size * size), ky = tap / size % size, kx = tap % size;
+        if (input_frames == 1 && output_frames == 1 && kt != only_kt)
+            continue;
+        threadgroup_barrier(mem_flags::mem_none);
         // Where each of the lane's rows reads this tap, and whether it is a frame of its sequence
         // rather than the zeros before it.
         device const half *source[PRODUCT_FRAGMENT_ROWS][2];

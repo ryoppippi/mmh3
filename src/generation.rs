@@ -71,6 +71,14 @@ pub const OPTIONS: &[&str] = &[
     "veda-reference-sparsity",
     "vram-budget",
     "devices",
+    #[cfg(feature = "metal")]
+    "block-cache",
+    #[cfg(feature = "metal")]
+    "block-cache-tail",
+    #[cfg(feature = "metal")]
+    "block-cache-max-skip",
+    #[cfg(feature = "metal")]
+    "block-cache-order",
 ];
 
 /// The options that stand alone, taking nothing after them.
@@ -678,6 +686,9 @@ pub(crate) fn sample_videos(
     let has_references = !(settings.references.is_empty()
         && settings.sounds.is_empty()
         && settings.clips.is_empty());
+    // A wrong setting is refused before anything is read.
+    #[cfg(feature = "metal")]
+    let block_cache = crate::metal::block_cache(options)?;
     let dwd = options.contains_key("dwd");
     if dwd
         && (has_references
@@ -777,6 +788,10 @@ pub(crate) fn sample_videos(
     let (config, gated) = dit_shape(options, dit_file)?;
     #[cfg(any(feature = "cuda", feature = "metal"))]
     let hands_out = !prepared_workers.is_empty();
+    #[cfg(feature = "metal")]
+    if hands_out && block_cache.is_some() {
+        eprintln!("warning: --block-cache does not apply to steps taken by a worker");
+    }
     // The prompt is encoded before the DiT is read, so the text encoder is gone by the time the
     // DiT arrives and the device holds one checkpoint at a time. The pictures, clips and sounds
     // encode in between, so that a DiT that does not fit keeps back what they leave free.
@@ -957,9 +972,13 @@ pub(crate) fn sample_videos(
         }
         #[cfg(feature = "metal")]
         let prepared = match &dit {
-            Some(dit) => Some(crate::resident::with_room(|| {
-                Ok(dit.prepare_text(&context)?)
-            })?),
+            Some(dit) => {
+                // Set on every run, since a kept DiT still holds the last one's setting.
+                dit.set_block_cache(block_cache);
+                Some(crate::resident::with_room(|| {
+                    Ok(dit.prepare_text(&context)?)
+                })?)
+            }
             None => None,
         };
         for step in phase {
@@ -1022,6 +1041,10 @@ pub(crate) fn sample_videos(
                             let prepared = prepared
                                 .as_ref()
                                 .ok_or("a step to take here and no DiT to take it")?;
+                            if let Some(dit) = &dit {
+                                let (index, total) = phase_step(step, draft_steps, steps);
+                                dit.begin_step(index, total);
+                            }
                             if dwd && step + 1 == steps {
                                 let (outputs, features) =
                                     prepared.forward_dwd(&inputs, step_sparse.as_ref())?;
@@ -1099,6 +1122,17 @@ pub(crate) fn initial_shape(mut shape: Vec<usize>, draft_steps: usize) -> Vec<us
         shape[3] /= 2;
     }
     shape
+}
+
+/// Where `step` lies among the steps of its canvas and how many those are. Block caching runs
+/// the first and last of them in full, so a draft ends on a step computed whole.
+#[cfg(feature = "metal")]
+pub(crate) fn phase_step(step: usize, draft_steps: usize, steps: usize) -> (usize, usize) {
+    if step < draft_steps {
+        (step, draft_steps)
+    } else {
+        (step - draft_steps, steps - draft_steps)
+    }
 }
 
 pub(crate) fn phase_attention(

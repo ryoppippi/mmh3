@@ -28,6 +28,7 @@ pub const USAGE: &str = "usage:
              [--attention-precision PRECISION] [--linear-precision PRECISION] [--vram-budget GB] [--consistent]
              [--attention dense|sol] [--sparse-tau X] [--sparse-start X] [--draft-steps N] [--latent-upscaler FILE]
              [--renoise-sigma X] [--steps N] [--shift X] [--patch FILE] [--lora FILE] [--lora-strength X] [--lora-mode adapter|merge]
+             [--block-cache THRESHOLD] [--block-cache-tail N] [--block-cache-max-skip N] [--block-cache-order 0|1]
 
 image generates a picture with MiniMax H3 Image from a prompt, used as given. The model expects a detailed English
 description of the whole picture. Checkpoints default to their ComfyUI names inside a models directory laid out like
@@ -54,6 +55,10 @@ sigmas below X. The draft may then take every step.
 checkpoint was distilled for, as a few-step LoRA such as PDMD's wants. A step then projects through the output heads
 of the distilled sigmas it spans, weighted by how much of it each one covers. --patch and --lora apply as they do to
 mmh3 generate.
+On Metal, --block-cache X, such as 0.06 to 0.15, skips the middle DiT blocks of a step whose first block changes the
+rows by a relative L1 of at most X from the last full step, adding what they added then. The first and last steps run
+in full, as do the last --block-cache-tail blocks of every step, 2 by default, and at most --block-cache-max-skip
+steps in a row skip, 1 by default. --block-cache-order 1 extrapolates what is added from the last two full steps.
 --save-context also writes the text encoder's states of the prompt, which --context takes in place of the prompt
 and its encoder on the next run.";
 
@@ -259,6 +264,14 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             "lora",
             "lora-strength",
             "lora-mode",
+            #[cfg(feature = "metal")]
+            "block-cache",
+            #[cfg(feature = "metal")]
+            "block-cache-tail",
+            #[cfg(feature = "metal")]
+            "block-cache-max-skip",
+            #[cfg(feature = "metal")]
+            "block-cache-order",
         ],
         &["consistent"],
         USAGE,
@@ -277,6 +290,8 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     // A wrong precision is refused before anything is read.
     #[cfg(feature = "metal")]
     crate::metal::step_precision(&options)?;
+    #[cfg(feature = "metal")]
+    let block_cache = crate::metal::block_cache(&options)?;
 
     let out = Path::new(options.get("out").ok_or(USAGE)?);
     if !out
@@ -551,6 +566,9 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     // Metal refines the prompt once for every step.
     #[cfg(feature = "metal")]
     let prepared = held.with_room(|| dit.prepare_text(&inputs.context))?;
+    // Set on every run, since a kept DiT still holds the last one's setting.
+    #[cfg(feature = "metal")]
+    dit.set_block_cache(block_cache);
     for step in 0..steps {
         let started = Instant::now();
         let step_sparse = crate::generation::phase_attention(sparse, step < draft_steps)
@@ -561,7 +579,11 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             #[cfg(feature = "cuda")]
             return dit.forward(&inputs, &[], step_sparse.as_ref());
             #[cfg(feature = "metal")]
-            return prepared.forward(&inputs, &[], step_sparse.as_ref());
+            {
+                let (index, total) = crate::generation::phase_step(step, draft_steps, steps);
+                dit.begin_step(index, total);
+                prepared.forward(&inputs, &[], step_sparse.as_ref())
+            }
         })?;
         let sigma = sigmas[step];
         let update = crate::generation::SamplingStep {

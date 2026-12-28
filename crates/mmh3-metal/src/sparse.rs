@@ -445,6 +445,30 @@ mod tests {
         assert!(difference < 3e-2, "VSA: {difference} from the reference");
     }
 
+    /// A batch attends each seed's rows on their own, so a window has to carry that seed's INT8
+    /// queries, keys and scales.
+    #[test]
+    fn a_window_attends_as_its_rows_do_in_a_batch() {
+        let device = Device::new().unwrap();
+        if !device.supports_tensor_ops() {
+            return;
+        }
+        let (rows, heads, windows) = (96, 2, 3);
+        let (quantized, _) = quantized_inputs(&device, rows * windows, heads, [1, 2, 3]);
+        let joint = quantized
+            .attend_separately(windows)
+            .unwrap()
+            .to_f32()
+            .unwrap();
+        let apart: Vec<f32> = (0..windows)
+            .flat_map(|index| {
+                let window = quantized.window(index, windows).unwrap();
+                window.attend().unwrap().to_f32().unwrap()
+            })
+            .collect();
+        assert_eq!(apart, joint);
+    }
+
     #[test]
     fn sol_attn_matches_the_reference() {
         let device = Device::new().unwrap();

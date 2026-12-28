@@ -1,11 +1,14 @@
 //! Application-level selection and validation of the Metal backend.
 use crate::{
-    cli::option_float,
+    cli::{option_float, option_number},
     models::{model_file, option_path},
 };
 use mmh3_core::dit::veda::{VEDA_PREDICTOR_FILE, VedaPredictor};
 use mmh3_core::safetensors::SafeTensors;
-use mmh3_metal::{AttentionPrecision, LinearPrecision, dit::MetalDit};
+use mmh3_metal::{
+    AttentionPrecision, LinearPrecision,
+    dit::{BlockCacheConfig, MetalDit},
+};
 use std::{collections::HashMap, error::Error, path::Path};
 
 /// Reject what this machine cannot do when it runs the steps itself.
@@ -103,6 +106,40 @@ pub fn linear_precision(options: &HashMap<&str, &str>) -> Result<LinearPrecision
         }
         None => default_linear_precision(),
     })
+}
+
+/// `--block-cache` and its settings, or None when it is left out or 0.
+pub(crate) fn block_cache(
+    options: &HashMap<&str, &str>,
+) -> Result<Option<BlockCacheConfig>, Box<dyn Error>> {
+    if !options.contains_key("block-cache")
+        && let Some(name) = [
+            "block-cache-tail",
+            "block-cache-max-skip",
+            "block-cache-order",
+        ]
+        .into_iter()
+        .find(|name| options.contains_key(name))
+    {
+        return Err(format!("--{name} needs --block-cache").into());
+    }
+
+    let threshold = option_float(options, "block-cache", 0.0)?;
+    if threshold < 0.0 {
+        return Err("--block-cache must be at least 0".into());
+    }
+    let tail_blocks = option_number(options, "block-cache-tail", 2)?;
+    let max_consecutive = option_number(options, "block-cache-max-skip", 1)?;
+    let order = option_number(options, "block-cache-order", 0)?;
+    if order > 1 {
+        return Err("--block-cache-order must be 0 or 1".into());
+    }
+    Ok((threshold > 0.0).then_some(BlockCacheConfig {
+        threshold,
+        tail_blocks,
+        max_consecutive,
+        order,
+    }))
 }
 
 pub(crate) fn step_precision(

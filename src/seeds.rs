@@ -170,6 +170,7 @@ impl Batch {
             dwd,
         } = sampling;
         let steps = schedule.steps();
+        dit.set_block_cache(crate::metal::block_cache(options)?);
         let mut size = self.size.min(self.seeds.len());
         if size > 1 {
             let scale = if draft_steps > 0 { 2 } else { 1 };
@@ -211,6 +212,8 @@ impl Batch {
                 }
                 let routing = crate::generation::phase_attention(sparse, step < draft_steps)
                     .filter(|s| s.applies_to_step(step, steps));
+                let (index, total) = crate::generation::phase_step(step, draft_steps, steps);
+                dit.begin_step(index, total);
                 results =
                     prepared.forward_batch(&inputs, routing.as_ref(), dwd && step + 1 == steps)?;
                 let update = crate::generation::SamplingStep {
