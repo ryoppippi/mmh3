@@ -156,7 +156,7 @@ fn load_model(card: h3gpu.Device, o: h3cli.Options, move identity: ModelIdentity
 
 fn ResidentModel.sample(mut m: ResidentModel, card: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationShape,
     prompt: EncodedPrompt, seeds: [u64]) -> Vec<Trajectory>
-    needs { h3server.Status, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
+    needs { h3numeric.HostMath, h3server.Status, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
     fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     if !same_prompt(m.refined,prompt.identity) {
         m.refined = .None
@@ -275,7 +275,7 @@ fn ResidentDevice.ready(mut r: ResidentDevice, o: h3cli.Options, shape: h3layout
 
 // A failed run may have been short of the memory that the DiT holds, so only a finished one keeps it.
 fn ResidentDevice.sample(mut r: ResidentDevice, o: h3cli.Options, shape: h3layout.GenerationShape, prompt: EncodedPrompt, seeds: [u64]) -> Vec<Trajectory>
-    needs { h3server.Status, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
+    needs { h3numeric.HostMath, h3server.Status, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
     fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     let .Some(m) = r.model.take() else { fail h3graph.Problem { message: "no resident DiT" } }
     errdefer close_model(.Some(move m))

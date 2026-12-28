@@ -22,13 +22,14 @@ fn array(mut g: h3graph.Graph, key: str, shape: [u64]) -> h3graph.Buffer fails {
     g.array(key)?
 }
 
-fn linear(mut g: h3graph.Graph, name: str, x: h3graph.Buffer) -> h3graph.Buffer fails { h3graph.Problem } {
+fn projection_width(g: h3graph.Graph, name: str, inputs: u64) -> u64 fails { h3graph.Problem } {
     let s = g.shape("$name.weight")?
-    if s.len() != 2 { fail h3graph.Problem { message: "invalid linear layer $name" } }
-    let w = array(mut g, "$name.weight", [s[0], x.cols])?
-    let b = array(mut g, "$name.bias", [s[0]])?
-    let y = g.matmul(x, w)?
-    g.add(y, b)?
+    if s.len() != 2 || s[0] == 0 || s[0] > 4294967295 / inputs {
+        fail h3graph.Problem { message: "invalid linear layer $name" }
+    }
+    let _ = check(g, "$name.weight", [s[0], inputs])?
+    let _ = check(g, "$name.bias", [s[0]])?
+    s[0]
 }
 
 fn halves(mut g: h3graph.Graph, pixels: u64, channels: u64) -> h3graph.Buffer fails { h3graph.Problem } {
@@ -62,20 +63,16 @@ fn conv(mut g: h3graph.Graph, name: str, x: h3graph.Buffer, clip: Clip, inputs: 
     y
 }
 
-fn norm(mut g: h3graph.Graph, name: str, x: h3graph.Buffer, modulation: Option<h3graph.Buffer>) -> h3graph.Buffer fails { h3graph.Problem } {
+fn norm_vector(mut g: h3graph.Graph, key: str, c: u64, folded: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    if !folded { return array(mut g, key, [c])? }
+    let _ = check(g, key, [c])?
+    g.input(key, 1, c)?
+}
+
+fn norm(mut g: h3graph.Graph, name: str, x: h3graph.Buffer, folded: bool) -> h3graph.Buffer fails { h3graph.Problem } {
     let c = x.cols
-    let weight = array(mut g, "$name.weight", [c])?
-    let bias = array(mut g, "$name.bias", [c])?
-    if modulation is .Some(m) {
-        if m.cols != 2 * c { fail h3graph.Problem { message: "invalid modulation for $name" } }
-        let scale = g.slice(m, 0, 1, 0, c)?
-        let shift = g.slice(m, 0, 1, c, c)?
-        let ones = g.floats(1, c, Vec.filled<f32>(c, 1.0))?
-        let factor = g.add(ones, scale)?
-        weight = g.mul(weight, factor)?
-        let scaled = g.mul(bias, factor)?
-        bias = g.add(scaled, shift)?
-    }
+    let weight = norm_vector(mut g, "$name.weight", c, folded)?
+    let bias = norm_vector(mut g, "$name.bias", c, folded)?
     let chunks = (x.rows + 1023) / 1024
     let partial = g.empty(chunks, 64)?
     let stats = g.empty(1, 64)?

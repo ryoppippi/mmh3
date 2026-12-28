@@ -1,6 +1,11 @@
 namespace h3upscale
 
-fn blocks(mut g: h3graph.Graph, prefix: str, input: h3graph.Buffer, clip: Clip, embedding: h3graph.Buffer) -> h3graph.Buffer fails { h3graph.Problem } {
+pub struct Plan {
+    output: h3graph.Buffer
+    residuals: Vec<str>
+}
+
+fn blocks(mut g: h3graph.Graph, prefix: str, input: h3graph.Buffer, clip: Clip, width: u64, mut residuals: Vec<str>) -> h3graph.Buffer fails { h3graph.Problem } {
     let x = input
     let c = x.cols
     let index: u64 = 0
@@ -15,7 +20,7 @@ fn blocks(mut g: h3graph.Graph, prefix: str, input: h3graph.Buffer, clip: Clip, 
             let s = g.shape(key)?
             if s.len() != 5 { fail h3graph.Problem { message: "wrong rank for $key" } }
             let k = s[2]
-            let y = norm(mut g, "$name.norm", x, .None)?
+            let y = norm(mut g, "$name.norm", x, false)?
             let w = array(mut g, key, [c, 1, k, 1, 1])?
             let b = array(mut g, "$name.dwconv.bias", [c])?
             let z = halves(mut g, x.rows, c)?
@@ -23,10 +28,13 @@ fn blocks(mut g: h3graph.Graph, prefix: str, input: h3graph.Buffer, clip: Clip, 
                 [x.len().to_u32(), (clip.h * clip.w).to_u32(), c.to_u32(), clip.t.to_u32(), k.to_u32()], x.len(), false)?
             x = conv(mut g, "$name.pwconv", z, clip, c, c, .Some(x))?
         } else {
-            let y = norm(mut g, "$name.in_layers.0", x, .None)?
+            let y = norm(mut g, "$name.in_layers.0", x, false)?
             let inner = conv(mut g, "$name.in_layers.2", y, clip, c, c, .None)?
-            let modulation = linear(mut g, "$name.emb_layers.1", embedding)?
-            let z = norm(mut g, "$name.out_norm", inner, .Some(modulation))?
+            if projection_width(g, "$name.emb_layers.1", width)? != 2 * c {
+                fail h3graph.Problem { message: "invalid modulation for $name" }
+            }
+            residuals.push(name.clone())
+            let z = norm(mut g, "$name.out_norm", inner, true)?
             x = conv(mut g, "$name.out_layers.2", z, clip, c, c, .Some(x))?
         }
         index += 1
@@ -43,7 +51,7 @@ fn blocks(mut g: h3graph.Graph, prefix: str, input: h3graph.Buffer, clip: Clip, 
     x
 }
 
-pub fn upscale(mut g: h3graph.Graph, latent: h3graph.Buffer, frames: u64, height: u64, width: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+pub fn upscale(mut g: h3graph.Graph, latent: h3graph.Buffer, frames: u64, height: u64, width: u64) -> Plan fails { h3graph.Problem } {
     let n = extent(24, frames, height, width)?
     if height < 2 || width < 2 || latent.rows != 24 || latent.cols != n / 24 || latent.bytes != n * 4 {
         fail h3graph.Problem { message: "expected a planar FP32 H3 latent of at least 2 by 2" }
@@ -57,23 +65,21 @@ pub fn upscale(mut g: h3graph.Graph, latent: h3graph.Buffer, frames: u64, height
     let small = Clip { t: frames, h: height, w: width }
     let large = Clip { t: frames, h: 2 * height, w: 2 * width }
     let count = extent(c, frames, large.h, large.w)?
-    let one = g.floats(1, 1, [1.0])?
-    let first = linear(mut g, "embed.0", one)?
-    let activated = g.unary(first, 1, 0.0)?
-    let second = linear(mut g, "embed.2", activated)?
-    let embedding = g.unary(second, 1, 0.0)?
+    let hidden_width = projection_width(g, "embed.0", 1)?
+    let embedding = projection_width(g, "embed.2", hidden_width)?
+    let residuals = Vec.new<str>()
     let stats = g.floats(2, 24, statistics())?
     let rows = halves(mut g, latent.cols, 32)?
     g.run("h3_upscale_rows", [latent, stats, rows], [rows.len().to_u32(), rows.rows.to_u32()], rows.len(), false)?
     let start = conv(mut g, "conv_in", rows, small, 24, c, .None)?
-    let hidden = blocks(mut g, "in_blocks", start, small, embedding)?
+    let hidden = blocks(mut g, "in_blocks", start, small, embedding, mut residuals)?
     let resized = halves(mut g, count / c, c)?
     g.run("latent_upscaler_resize", [hidden, resized],
         [count.to_u32(), height.to_u32(), width.to_u32(), c.to_u32(), large.h.to_u32(), large.w.to_u32()], count, false)?
-    let enlarged = blocks(mut g, "out_blocks", resized, large, embedding)?
-    let normalised = norm(mut g, "norm_out", enlarged, .None)?
+    let enlarged = blocks(mut g, "out_blocks", resized, large, embedding, mut residuals)?
+    let normalised = norm(mut g, "norm_out", enlarged, false)?
     let output = conv(mut g, "conv_out", normalised, large, c, 24, .None)?
     let result = g.empty(24, output.rows)?
     g.run("h3_upscale_latent", [output, stats, result], [output.len().to_u32(), output.rows.to_u32()], output.len(), false)?
-    result
+    Plan { output: result, residuals: move residuals }
 }

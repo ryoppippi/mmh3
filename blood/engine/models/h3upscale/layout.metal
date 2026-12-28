@@ -11,7 +11,16 @@ kernel void h3_upscale_latent(device const half *x [[buffer(0)]],
                               device const float *stats [[buffer(1)]],
                               device float *y [[buffer(2)]], constant uint *p [[buffer(3)]],
                               uint i [[thread_position_in_grid]]) {
+    // The sampler expects the product rounded to FP32 before adding the mean.
+#ifdef __METAL_VERSION__
+    #pragma clang fp contract(off)
+#endif
     if (i >= p[0]) return;
     const uint c = i % 24;
-    y[c * p[1] + i / 24] = float(x[i]) * stats[24 + c] + stats[c];
+#ifdef __CUDA_ARCH__
+    const float scaled = __fmul_rn(float(x[i]), stats[24 + c]);
+#else
+    const float scaled = float(x[i]) * stats[24 + c];
+#endif
+    y[c * p[1] + i / 24] = scaled + stats[c];
 }
