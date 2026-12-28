@@ -52,6 +52,7 @@ pub fn decode_chunk(mut g: h3graph.Graph, latent: h3graph.Buffer, frames: u64, h
 
 struct Prepared { grid: Grid, decoder: Decoder, input: h3graph.Buffer }
 
+@derive(Copy)
 enum Target { All(h3graph.Buffer), Chunk(u64) }
 
 fn Prepared.render(p: Prepared, mut g: h3graph.Graph, layout: Geometry, target: Target, limit: u64) -> h3graph.Buffer fails { h3graph.Problem } {
@@ -80,7 +81,7 @@ fn Prepared.draw(p: Prepared, mut g: h3graph.Graph, layout: Geometry, target: Ta
             g = move candidate
             return result
         }
-        limit /= 2
+        limit -= 1
     }
     p.render(mut g, layout, target, limit)?
 }
@@ -95,7 +96,11 @@ fn Decoder.tile_limit(d: Decoder, g: h3graph.Graph, count: u64) -> u64 fails { h
     for i in 0..d.layers {
         let p = "decoder.transformer_blocks.$i"
         for part in ["attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2"] {
-            if !h3linear.can_stack_rows(g, "${p}.${part}", tokens * limit)? { return 1 }
+            let name = "${p}.${part}"
+            while !h3linear.can_stack_rows(g, name, tokens * limit)? {
+                limit -= 1
+                if limit == 1 { return 1 }
+            }
         }
     }
     limit

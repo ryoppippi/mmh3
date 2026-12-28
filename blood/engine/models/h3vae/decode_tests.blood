@@ -289,3 +289,52 @@ test "video chunks reduce the group to fit the scheduled peak and retain the sep
         assert packed == (if enabled { 2 } else { 0 })
     }
 }
+
+priv fn video_plan_peak(mode: Precision, limit: u64) -> u64 fails { h3graph.Problem } {
+    let g = packed_video()
+    let x = g.input("latent", 24, 12 * 13 * 25)?
+    let layout = geometry(12, 13, 25, 4)?
+    let out = g.empty(3, layout.time.frames * layout.plane)?
+    let p = prepare(mut g, x, 12, 13, 25, 128, 32, mode, layout)?
+    let result = p.render(mut g, layout, .All(out), limit)?
+    g.schedule([result])?.peak
+}
+
+test "the whole clip selects the largest group that fits including retained canvases" {
+    let mode = Precision { accelerated: true, half_attention: true, fused_qkv: true, available: std.u64.MAX }
+    let room = video_plan_peak(mode, 5)?
+    assert video_plan_peak(mode, 6)? > room
+    let g = packed_video()
+    let x = g.input("latent", 24, 12 * 13 * 25)?
+    let y = decode_using(mut g, x, 12, 13, 25, 128, 32, Precision { available: room, ..mode })?
+    assert g.schedule([y])?.peak == room
+    let batches: Vec<u32> = []
+    for op in g.ops {
+        if op is .Kernel { name, params, .. } {
+            if name == "video_unpatch" { batches.push(params[5]) }
+        }
+    }
+    assert batches.len() == 4
+    assert batches[0] == 5 && batches[1] == 3 && batches[2] == 5 && batches[3] == 3
+}
+
+test "video limits respect attention precision, packed products and adapter row bounds" {
+    let mode = Precision { accelerated: true, half_attention: true, fused_qkv: true, available: std.u64.MAX }
+    let g = packed_video()
+    let x = g.input("latent", 24, 7 * 13 * 25)?
+    let layout = geometry(7, 13, 25, 4)?
+    let p = prepare(mut g, x, 7, 13, 25, 128, 32, mode, layout)?
+    let d = p.decoder
+    assert d.tile_limit(g, 8)? == 6
+    d.precision.available = 0
+    assert d.tile_limit(g, 8)? == 1
+    d.precision.available = std.u64.MAX
+    d.precision.half_attention = false
+    assert d.tile_limit(g, 8)? == 1
+    d.precision.half_attention = true
+    let rank = 2147483647u64 / (453 * 4)
+    tensor(mut g, "lora.decoder.transformer_blocks.0.ff.w2.down", [rank, 1024])
+    assert d.tile_limit(g, 8)? == 4
+    tensor(mut g, "decoder.transformer_blocks.0.attn.to_out.weight", [256, 256])
+    assert d.tile_limit(g, 8)? == 1
+}
