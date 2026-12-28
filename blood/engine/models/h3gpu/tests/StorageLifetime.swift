@@ -33,7 +33,11 @@ private enum StorageLifetime {
             precondition(buffer != nil)
             let smaller = gpuAlloc(device, 24 << 20, nil, budget)!
             precondition(buffer == nil, "Idle scratch crowded out a host buffer")
+            autoreleasepool {
+                buffer = Unmanaged<AnyObject>.fromOpaque(smaller).takeUnretainedValue()
+            }
             gpuFree(device, smaller)
+            precondition(buffer != nil)
             gpuDestroy(device)
             if buffer != nil {
                 print("The Metal allocation outlived its device and its last owner")

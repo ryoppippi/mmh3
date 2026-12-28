@@ -137,13 +137,13 @@ unsafe extern "C" {
         context: *mut c_void,
         bytes: usize,
         data: *const c_void,
-        limit: usize,
+        limit: u64,
     ) -> *mut c_void;
     fn mmh3_metal_scratch(
         context: *mut c_void,
         bytes: usize,
         capacity: *mut usize,
-        limit: usize,
+        limit: u64,
     ) -> *mut c_void;
     fn mmh3_metal_storage(
         buffer: *mut c_void,
@@ -425,7 +425,7 @@ impl Device {
         // and another thread must count this allocation even while it is waiting for that lock.
         reserve(bytes)?;
         let mut capacity = bytes;
-        let limit = LIMIT.load(Ordering::Relaxed);
+        let limit = LIMIT.load(Ordering::Relaxed) as u64;
         let context = self.0.0.as_ptr();
         // SAFETY: the context owns the queue. The native call copies any initial data and
         // writes the optional capacity before returning. It retains neither address.

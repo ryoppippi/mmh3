@@ -41,6 +41,19 @@ priv fn check_scratch(d: h3gpu.Device, files: h3gpu.Files, width: u64)
     assert after[2] == before[2] + 1
 }
 
+priv fn check_pool_pressure(mut d: h3gpu.Device, files: h3gpu.Files)
+    needs { h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
+    d.limit(32.0 / 1024.0)?
+    let before = d.stats()
+    for mib in [32u64, 32, 24, 32] {
+        let g = h3graph.Graph.new()
+        let _ = g.raw(mib * 1048576)?
+        let _ = d.execute(files,g,Map.new(),[])?
+    }
+    assert d.stats()[2] == before[2] + 1
+    d.limit(0.0)?
+}
+
 priv fn check_capacity(mut d: h3gpu.Device, files: h3gpu.Files)
     needs { h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
     let previous = d.budget
@@ -184,6 +197,7 @@ pub fn main() fails { h3graph.Problem, std.sys.IoError } {
         check_adjacent_graphs(mut d)?
         if h3gpu.Gpu.backend() == 1 {
             check_capacity(mut d,files)?
+            check_pool_pressure(mut d,files)?
             let file = files.add(args[0])?
             let before = d.stats()
             for offset in [0u64,4u64] {

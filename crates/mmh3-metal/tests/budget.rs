@@ -32,17 +32,22 @@ fn an_allocation_past_the_limit_finds_no_memory() {
     // Keep this in the same test: the limit and the allocation count belong to the process.
     concurrent_allocations_respect_the_limit(&device);
     large_scratch_accounts_for_its_capacity();
-    fixed_budget_reclaims_idle_buffers_before_a_miss();
+    for drain_between_allocations in [true, false] {
+        fixed_budget_reclaims_idle_buffers_before_a_miss(drain_between_allocations);
+    }
 }
 
-fn fixed_budget_reclaims_idle_buffers_before_a_miss() {
+fn fixed_budget_reclaims_idle_buffers_before_a_miss(drain_between_allocations: bool) {
     let device = Device::new().unwrap();
     let cols = 1 << 20;
     mmh3_metal::set_allocation_limit(32 << 20);
     for rows in [8, 8, 6, 8] {
         drop(Array::zeros(&device, rows, cols).unwrap());
-        device.synchronize().unwrap();
+        if drain_between_allocations {
+            device.synchronize().unwrap();
+        }
     }
+    device.synchronize().unwrap();
     mmh3_metal::set_allocation_limit(0);
     assert_eq!(device.stats().buffer_reuses, 1);
     assert_eq!(mmh3_metal::allocated_bytes(), 0);
