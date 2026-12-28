@@ -96,7 +96,7 @@ impl PreparedText<'_> {
     }
 
     /// Runs one sampling step for independent seeds of the same text, shape and schedule.
-    /// Dense packed projections use the combined rows. Sparse routing and MPS run per seed.
+    /// Packed projections share rows across seeds. Each seed retains its own attention and routes.
     pub fn forward_batch(
         &self,
         batch: &[DitInputs],
@@ -384,11 +384,14 @@ impl MetalDit {
         tokens * (c.hidden * 32 + c.inner() * 30 + c.ffn * 16)
     }
 
+    fn max_projection_rows(&self) -> usize {
+        let c = &self.config;
+        i32::MAX as usize / (2 * c.ffn).max(3 * c.inner()).max(c.hidden)
+    }
+
     /// Estimate how many copies of a layout fit together, allowing the model to stream.
     pub fn batch_capacity(&self, layout: &PackedLayout) -> Result<usize> {
-        let c = &self.config;
-        let widest = (2 * c.ffn).max(3 * c.inner()).max(c.hidden);
-        let rows = (crate::free_bytes()? / self.work_bytes(1)).min(i32::MAX as usize / widest);
+        let rows = (crate::free_bytes()? / self.work_bytes(1)).min(self.max_projection_rows());
         Ok((rows / layout.len().max(1)).max(1))
     }
 
@@ -1052,12 +1055,23 @@ impl MetalDit {
                 w.linear_precision,
                 crate::LinearPrecision::Int8 | crate::LinearPrecision::Fp16
             ) && (0..c.layers).all(|layer| {
+                let packed = |part: &str| {
+                    let name = format!("blocks.{layer}.{part}");
+                    w.is_int8(&name) && !w.adapter_reads_rows(&name)
+                };
                 ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"]
-                    .iter()
-                    .all(|part| w.is_int8(&format!("blocks.{layer}.{part}")))
+                    .into_iter()
+                    .all(packed)
+                    && (!matches!(method, Some(SparseMethod::Vsa { .. }))
+                        || !w.contains(&format!("blocks.{layer}.attn.to_gate_compress.weight"))
+                        || packed("attn.to_gate_compress"))
             })
         };
-        if count > 1 && (method.is_some() || !packed()) {
+        if count > 1
+            && (matches!(method, Some(SparseMethod::Veda { .. }))
+                || layout.len() > self.max_projection_rows() / count
+                || !packed())
+        {
             return batch
                 .iter()
                 .map(|item| self.forward_inner(item, capture, sparse, text, None, dwd))
@@ -1091,18 +1105,20 @@ impl MetalDit {
             ));
         }
         let sparse = match (method, &plan) {
-            (Some(SparseMethod::Sol { tau }), _) => Some(SparsePass::sol(
+            (Some(SparseMethod::Sol { tau }), _) => Some(SparsePass::sol_windows(
                 d,
                 layout.len(),
                 c.heads,
                 tau,
                 SparseSinks::for_layout(&layout),
+                count,
             )?),
-            (Some(SparseMethod::Vsa { sparsity }), Some(plan)) => Some(SparsePass::vsa(
+            (Some(SparseMethod::Vsa { sparsity }), Some(plan)) => Some(SparsePass::vsa_windows(
                 d,
                 plan,
                 c.heads,
                 plan.kept_video_tiles(sparsity),
+                count,
             )?),
             _ => None,
         };
@@ -1126,7 +1142,7 @@ impl MetalDit {
             _ => None,
         };
         let block_attention = |layer: usize| {
-            if count > 1 {
+            if count > 1 && sparse.is_none() {
                 return Some(BlockAttention::Windows(count));
             }
             sparse
@@ -1471,7 +1487,7 @@ impl MetalDit {
                         Some(veda) => veda.kept_fraction()?,
                         None => sparse
                             .as_ref()
-                            .map(SparsePass::routed_fraction)
+                            .map(|pass| pass.window_routed_fraction(index))
                             .transpose()?
                             .flatten(),
                     },
