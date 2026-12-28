@@ -93,7 +93,6 @@ priv fn load(d: Device, files: Files, id: u64, offset: u64, size: u64, key: str)
     let buf = Gpu.alloc(d.ctx, size, .None)
     if buf == 0 { fail h3graph.Problem { message: "cannot allocate $size bytes for $key" } }
     errdefer Gpu.release(d.ctx, buf)
-    Gpu.mark_weight(buf)
     let base = Gpu.storage(buf, size)
     if base == 0 { fail h3graph.Problem { message: "no shared storage for $key" } }
     if !Reader.read(files.fds[id], base, offset, size) {

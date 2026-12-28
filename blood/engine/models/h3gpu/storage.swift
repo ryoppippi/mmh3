@@ -48,8 +48,8 @@ public func gpuStorage(_ pointer: UnsafeMutableRawPointer, _ length: Int) -> Uns
     }
 }
 
-// Mark checkpoint weight allocations so runtime.swift returns them to Metal instead of
-// crowding the activation buffer pool.
+// Only resident weights bypass reuse. Streamed tensors can reuse the same storage
+// once their command buffer has completed.
 @_cdecl("mmh3_gpu_mark_weight")
 public func gpuMarkWeight(_ pointer: UnsafeMutableRawPointer) {
     autoreleasepool {

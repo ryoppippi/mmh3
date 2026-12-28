@@ -22,7 +22,7 @@ private enum StorageLifetime {
             precondition(result == 137)
             gpuMarkWeight(handle)
             gpuFree(device, handle)
-            // Weight buffers must not stay in the activation pool after release.
+            // Evicting resident weights must give their memory back to Metal.
             precondition(buffer == nil, "Weight allocation lingered in activation pool")
             gpuDestroy(device)
             if buffer != nil {

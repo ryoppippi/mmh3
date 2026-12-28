@@ -4,7 +4,8 @@ pub fn main() fails { h3graph.Problem, std.sys.IoError } {
     provide { std.sys.Host, std.tasks.PoolTasks, h3gpu.Serial, h3gpu.Gpu, h3gpu.Disk } {
         let args = std.os.args()
         if args.len() != 2 { fail h3graph.Problem { message: "expected the paths of ops.metal and matmul.metal" } }
-        let d = h3gpu.Device.open(std.sys.Fs.read(args[0])?, std.sys.Fs.read(args[1])?)?
+        let ops = std.sys.Fs.read(args[0])?
+        let d = h3gpu.Device.open(ops, std.sys.Fs.read(args[1])?)?
         defer h3gpu.Device.close(move d)
         let files = h3gpu.Files.new()
         defer h3gpu.Files.close(move files)
@@ -19,6 +20,18 @@ pub fn main() fails { h3graph.Problem, std.sys.IoError } {
         let values = d.execute(files, g, inputs, [z, y])?
         assert values[0] == [52.0, -19.0, -19.0, -14.0]
         assert values[1] == [26.0, 7.0, -26.0, -7.0]
+        if h3gpu.Gpu.backend() == 1 {
+            let file = files.add(args[0])?
+            let before = d.stats()
+            for offset in [0u64,4u64] {
+                let graph = h3graph.Graph.new()
+                let row = graph.bind(1,1,4,.Checkpoint { file, offset, key: "streamed" })?
+                let result = d.execute(files,graph,Map.new(),[row])?
+                assert result[0][0].to_bits() == std.bytes.load_u32_le(ops,offset)
+            }
+            let after = d.stats()
+            assert after[2] > before[2]
+        }
         let stats = d.stats()
         std.sys.Stdio.eprintln("GPU arithmetic OK, tensor operations ${d.fast}, ${stats[0]} command buffers")
     }
