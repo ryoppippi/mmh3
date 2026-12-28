@@ -60,6 +60,20 @@ With automatic sizing, a large temporary can reuse up to twice its logical size
 if the working set has space for the extra capacity after all retained and
 incoming weights.
 
+## Dense CUDA attention
+
+On CUDA, use `--attention dense --attention-precision bf16` to run the local
+denoiser and its token refiner with the BF16 attention kernels used by Rust.
+The image command already selects dense attention. For video, select it explicitly
+because a checkpoint with gates can otherwise select sparse attention.
+The graph rejects this option on Metal or with workers. The default is FP16.
+Prompt encoding and decoding still use their existing precision.
+
+Build for the target GPU, for example `make -C blood CUDA_ARCH=sm_89 app tools`
+on Linux with the CUDA toolkit. The native attention code needs a machine target.
+The graph and launch arguments have host tests. Numerical parity and speed on
+NVIDIA hardware remain unverified.
+
 ## Worker placement
 
 Use `--devices 1` with `image`, `generate` or `server` to select the second visible CUDA

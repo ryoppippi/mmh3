@@ -247,3 +247,43 @@ test "prepared half inputs attend without another preparation" {
     } catch { h3graph.Problem { .. } => true }
     assert wrong
 }
+
+test "dense BF16 preserves fused strides and separates seed windows" {
+    let g = h3graph.Graph.new()
+    let x = g.empty(258,768)?
+    let q = g.empty(1,128)?
+    let k = g.empty(1,128)?
+    let rope = g.empty(258,48)?
+    let eps: f32 = 0.00001
+    let out = dense_bf16(mut g,x,2,q,k,eps,.Some(rope),2)?
+    assert out.rows == 258 && out.cols == 256 && out.bytes == 4*out.len()
+    let packed = kernel(g,"to_bf16",[258*768,0],258*768,false)
+    let norm = kernel(g,"mpp_qk_norm_rope_bf16",[258,2,48,eps.to_bits()],129,true)
+    assert packed[0] == x && packed[1] == norm[0] && norm[0].bytes == 2*x.len()
+    assert norm.len() == 4 && norm[1].bytes == 256 && norm[2].bytes == 256 && norm[3] == rope
+    let args = kernel(g,"mpp_attention_bf16_128",[258,2,2],8,true)
+    assert args[0] == norm[0] && args[1].bytes == 2*out.len()
+    let unpacked = kernel(g,"from_bf16",[258*256,0],258*256,false)
+    assert unpacked[0] == args[1] && unpacked[1] == out
+}
+
+test "the BF16 refiner omits rotary embeddings and rejects incompatible inputs before binding" {
+    let g = h3graph.Graph.new()
+    let x = g.empty(5,384)?
+    let w = g.empty(1,128)?
+    let bad = g.empty(5,65)?
+    let eps: f32 = 0.00001
+    let start = g.ops.len()
+    for windows in [0u64,2,65536] {
+        assert (try dense_bf16(mut g,x,1,w,w,eps,.None,windows)).is_err()
+    }
+    assert (try dense_bf16(mut g,x,1,w,w,eps,.Some(bad),1)).is_err()
+    assert (try dense_bf16(mut g,x,1,w,w,eps,.Some(w),1)).is_err()
+    assert (try dense_bf16(mut g,x,1,bad,w,eps,.None,1)).is_err()
+    assert (try dense_bf16(mut g,x,2,w,w,eps,.None,1)).is_err()
+    assert (try dense_bf16(mut g,x,1,w,w,0.0,.None,1)).is_err()
+    assert g.ops.len() == start
+    let _ = dense_bf16(mut g,x,1,w,w,eps,.None,1)?
+    let norm = kernel(g,"mpp_qk_norm_rope_bf16",[5,1,0,eps.to_bits()],2,true)
+    assert norm.len() == 3
+}

@@ -24,7 +24,7 @@ pub fn schedule(o: h3cli.Options, model: Model) -> h3sampler.Schedule fails { h3
 }
 
 pub fn setting(o: h3cli.Options, grid: h3sampler.Schedule, i: u64, tokens: u64, gated: bool) -> Step fails { h3graph.Problem } {
-    let cfg = Step { sigma: grid.video[i], next: grid.video[i+1], half: o.half_attention(), int8_attention: o.attention_precision == "int8-fp16" }
+    let cfg = Step { sigma: grid.video[i], next: grid.video[i+1], precision: denoiser_precision(o)? }
     if o.command == "generate" {
         cfg.video_shift = o.shift_video
         cfg.audio_shift = o.shift_audio
@@ -195,7 +195,7 @@ fn Denoiser.read_prompt(mut dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.W
     let tokens = prompt.len() / dit.model.text_cols
     let g = dit.base.clone()
     let raw = g.floats(tokens, dit.model.text_cols, prompt.clone())?
-    let refined = refine(mut g, dit.model, raw, Attention { half: o.half_attention(), int8: o.attention_precision == "int8-fp16", fused_qkv: d.fused_qkv })?
+    let refined = refine(mut g, dit.model, raw, Attention { precision: denoiser_precision(o)?, fused_qkv: d.fused_qkv })?
     dit.text = if dit.keep {
         let result = weights.prepare(d,g,Map.new(),[refined])?
         result.pop() ?? fail h3graph.Problem { message: "missing prompt projection" }
@@ -267,7 +267,7 @@ fn packed_projection(g: h3graph.Graph, name: str) -> bool fails { h3graph.Proble
 }
 
 fn Denoiser.window_count(dit: Denoiser, layout: h3layout.PackedLayout, cfg: Step, count: u64, available: u64) -> u64 fails { h3graph.Problem } {
-    if count < 2 || layout.has_conditions() || !cfg.half { return 1 }
+    if count < 2 || layout.has_conditions() || cfg.precision == .Fp32 { return 1 }
     let .Some(method) = cfg.sparse else { return count }
     if available == 0 || method is .Veda { .. } { return 1 }
     let channels: u64 = 0

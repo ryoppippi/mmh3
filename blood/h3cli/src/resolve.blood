@@ -156,8 +156,15 @@ pub fn graph_precision(o: Options, backend: str, tensor_ops: bool) -> Precision 
     if !tensor_ops { fail bad("the graph requires INT8 tensor operations") }
     if backend != "cuda" && backend != "metal" { fail bad("unknown graph backend $backend") }
     if o.lora_mode != "adapter" { fail bad("the graph requires --lora-mode adapter") }
-    return Precision {
-        attention: choice(o.raw, "attention-precision", "fp16", ["fp16","fp32","int8-fp16"])?,
-        linear: choice(o.raw, "linear-precision", "int8", ["int8"])?,
+    let attention = if o.attention_precision.is_empty() { "fp16" } else { o.attention_precision.clone() }
+    match attention {
+        "fp16" | "fp32" | "int8-fp16" => ()
+        "bf16" => {
+            if backend != "cuda" || o.attention != "dense" || !o.workers.is_empty() {
+                fail bad("BF16 requires local CUDA denoising with --attention dense")
+            }
+        }
+        _ => fail bad("unsupported graph attention precision $attention")
     }
+    Precision { attention, linear: choice(o.raw, "linear-precision", "int8", ["int8"])? }
 }

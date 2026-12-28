@@ -213,7 +213,7 @@ fn do_step(s: ActiveStep, mut m: ResidentModel, mut weights: h3gpu.Weights, d: h
     let split = 24*s.shape.latent_frames*(s.shape.height/16)*(s.shape.width/16)*4
     if data.len() != split + s.shape.audio_frames*64*4 { fail invalid_work("wrong number of latent bytes") }
     let samples = Samples { video: from_wire(data[0..split])?, audio: from_wire(data[split..])?, features: [] }
-    let cfg = Step { sigma: step.sigma, next: 0.0, video_shift: s.video_shift, audio_shift: s.audio_shift, half: d.fast,
+    let cfg = Step { sigma: step.sigma, next: 0.0, video_shift: s.video_shift, audio_shift: s.audio_shift, precision: if d.fast { .Fp16 } else { .Fp32 },
         sparse: session_attention(s.sparse,step.step,s.steps,s.layout.len())? }
     let tr = Trajectory { seed: 0, rng: h3sampler.NormalSampler.new(0), samples: move samples }
     if !s.whole { cfg.rank = .Some(s.span) }

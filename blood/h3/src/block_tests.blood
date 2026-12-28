@@ -47,6 +47,19 @@ test "self attention falls back for short sequences and INT8 scores" {
     assert count(short, "mpp_int8_qkv_inside") == 0 && count(short, "attention_inputs") == 1
     let quantised = attention_graph()
     let y = quantised.input("tokens", 129, 256)?
-    let _ = self_attention(mut quantised, .Plain(y), "b", 2, .None, Attention { fused_qkv: true, int8: true }, 0)?
+    let _ = self_attention(mut quantised, .Plain(y), "b", 2, .None, Attention { fused_qkv: true, precision: .Int8Fp16 }, 0)?
     assert count(quantised, "mpp_int8_qkv_inside") == 0 && count(quantised, "mpp_attention_int8_128") == 1
+}
+
+test "dense CUDA BF16 bypasses both FP16 preparation paths" {
+    for fused in [false,true] {
+        let g = attention_graph()
+        let x = g.input("tokens", 129, 256)?
+        let mode = Attention { precision: .Bf16, fused_qkv: fused }
+        let out = self_attention(mut g,.Plain(x),"b",2,.None,mode,0)?
+        assert out.rows == 129 && out.cols == 256
+        assert count(g,"mpp_attention_bf16_128") == 1 && count(g,"mpp_qk_norm_rope_bf16") == 1
+        assert count(g,"mpp_int8_qkv_inside") == 0 && count(g,"attention_inputs") == 0
+        assert count(g,"mpp_attention_unmasked_128") == 0
+    }
 }
