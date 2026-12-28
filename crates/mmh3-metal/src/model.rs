@@ -3,12 +3,14 @@ use crate::{
     ops::{Array, Finish, Lora, PackedRows, Packing, SwiGlu, convert, dtype_code},
 };
 use mmh3_core::{
+    numeric::{bf16_to_f32, f16_to_f32},
     safetensors::{DType, SafeTensors, TensorInfo, check_int8_convrot},
     streaming::{Arrangement, Files, UnitReader},
     tensor::Tensor,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct Weight {
@@ -39,6 +41,7 @@ enum Adapter {
 
 impl Adapter {
     /// `down` is `rank × inputs` and `up` is `outputs × rank`, row-major.
+    #[cfg(test)]
     fn new(
         device: &Device,
         down: (&[f32], usize, usize),
@@ -49,6 +52,10 @@ impl Adapter {
     ) -> Result<Self> {
         let down = Array::from_f32(device, down.1, down.2, down.0)?;
         let up = Array::from_f32(device, up.1, up.2, up.0)?;
+        Self::from_arrays(down, up, scale, half, convrot)
+    }
+
+    fn from_arrays(down: Array, up: Array, scale: f32, half: bool, convrot: bool) -> Result<Self> {
         if !half {
             return Ok(Self::Fp32 { down, up, scale });
         }
@@ -168,6 +175,61 @@ impl Concatenated {
             })
             .collect()
     }
+}
+
+/// A LoRA layer that fits the model, its projections still in the file.
+struct LoraLayer<'a> {
+    name: String,
+    down: (&'a [u8], DType),
+    up: (&'a [u8], DType),
+    rank: usize,
+    inputs: usize,
+    outputs: usize,
+    scale: f32,
+    convrot: bool,
+}
+
+/// A LoRA's tensor `name`, which `Tensor::load` must be able to read.
+fn lora_tensor<'a>(file: &'a SafeTensors, name: &str) -> Result<&'a TensorInfo> {
+    let info = file
+        .get(name)
+        .ok_or_else(|| Error::new(format!("missing LoRA tensor {name}")))?;
+    match info.dtype {
+        DType::F32 | DType::BF16 | DType::F16 => Ok(info),
+        other => Err(Error::new(format!(
+            "tensor {} has unsupported dtype {other}",
+            info.name
+        ))),
+    }
+}
+
+/// `Tensor::load`'s FP32 values of a floating-point tensor, written straight into host memory the
+/// GPU reads where it lies, and how many there are.
+fn widen((bytes, dtype): (&[u8], DType)) -> Result<(Arc<Region>, usize)> {
+    let count = match dtype {
+        DType::F32 => bytes.len() / 4,
+        _ => bytes.len() / 2,
+    };
+    let mut region = Region::new(count * 4)?;
+    let out = Region::bytes_mut(&mut region).expect("nothing else holds a new region");
+    let out = &mut out[..count * 4];
+    let halves = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| u16::from_le_bytes(b));
+    let floats = out.as_chunks_mut::<4>().0.iter_mut();
+    match dtype {
+        DType::F32 => out.copy_from_slice(bytes),
+        DType::BF16 => floats
+            .zip(halves)
+            .for_each(|(out, bits)| *out = bf16_to_f32(bits).to_le_bytes()),
+        DType::F16 => floats
+            .zip(halves)
+            .for_each(|(out, bits)| *out = f16_to_f32(bits).to_le_bytes()),
+        _ => unreachable!("add_lora refuses other types"),
+    }
+    Ok((region, count))
 }
 
 pub(crate) struct Weights {
@@ -1170,7 +1232,9 @@ impl Weights {
             return Err(Error::new("LoRA strength must be finite".into()));
         }
 
-        let mut adapters = Vec::new();
+        // Every layer is checked before any is read, and the projections are then widened a
+        // layer a thread, since that is most of what loading a LoRA takes.
+        let mut layers = Vec::new();
         const PREFIX: &str = "diffusion_model.";
         for info in file.tensors() {
             let Some(layer) = info
@@ -1181,18 +1245,10 @@ impl Weights {
                 continue;
             };
 
-            let load = |name: &str| -> Result<Tensor> {
-                Tensor::load(
-                    file,
-                    file.get(name)
-                        .ok_or_else(|| Error::new(format!("missing LoRA tensor {name}")))?,
-                )
-                .map_err(Error::new)
-            };
-
-            let down = load(&info.name)?;
-            let up = load(&format!("{PREFIX}{layer}.lora_B.weight"))?;
-            let alpha = load(&format!("{PREFIX}{layer}.alpha"))?;
+            let down = lora_tensor(file, &info.name)?;
+            let up = lora_tensor(file, &format!("{PREFIX}{layer}.lora_B.weight"))?;
+            let alpha = Tensor::load(file, lora_tensor(file, &format!("{PREFIX}{layer}.alpha"))?)
+                .map_err(Error::new)?;
             let shape = self.shape(&format!("{layer}.weight"))?;
             if down.shape.len() != 2
                 || up.shape.len() != 2
@@ -1210,17 +1266,61 @@ impl Weights {
                 return Err(Error::new(format!("{layer} already has a LoRA")));
             }
 
-            adapters.push((
-                layer.to_owned(),
-                Adapter::new(
-                    &self.device,
-                    (&down.data, down.shape[0], down.shape[1]),
-                    (&up.data, up.shape[0], up.shape[1]),
-                    strength * alpha.data[0] / down.shape[0] as f32,
-                    self.device.supports_tensor_ops(),
-                    self.is_int8(layer) && shape[1].is_multiple_of(256),
-                )?,
-            ));
+            layers.push(LoraLayer {
+                name: layer.to_owned(),
+                down: (file.data(down), down.dtype),
+                up: (file.data(up), up.dtype),
+                rank: down.shape[0],
+                inputs: down.shape[1],
+                outputs: up.shape[0],
+                scale: strength * alpha.data[0] / down.shape[0] as f32,
+                convrot: self.is_int8(layer) && shape[1].is_multiple_of(256),
+            });
+        }
+
+        let half = self.device.supports_tensor_ops();
+        let array = |(region, count): (Arc<Region>, usize), rows, cols| -> Result<Array> {
+            if count == 0 || count > u32::MAX as usize {
+                return Err(Error::new("Metal array shape is empty or too large".into()));
+            }
+            Ok(Array {
+                buffer: self.device.wrap(&region, 0, count * 4)?,
+                rows,
+                cols,
+            })
+        };
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(16);
+        let mut adapters = Vec::with_capacity(layers.len());
+        // A batch at a time, so that only its FP32 projections wait for the GPU.
+        for batch in layers.chunks(threads) {
+            let widened: Vec<_> = std::thread::scope(|scope| {
+                let workers: Vec<_> = batch
+                    .iter()
+                    .map(|layer| {
+                        let (down, up) = (layer.down, layer.up);
+                        scope.spawn(move || Ok::<_, Error>((widen(down)?, widen(up)?)))
+                    })
+                    .collect();
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().expect("a LoRA worker panicked"))
+                    .collect()
+            });
+            for (layer, widened) in batch.iter().zip(widened) {
+                let (down, up) = widened?;
+                adapters.push((
+                    layer.name.clone(),
+                    Adapter::from_arrays(
+                        array(down, layer.rank, layer.inputs)?,
+                        array(up, layer.outputs, layer.rank)?,
+                        layer.scale,
+                        half,
+                        layer.convrot,
+                    )?,
+                ));
+            }
         }
 
         let count = adapters.len();

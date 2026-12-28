@@ -6,8 +6,8 @@
 
 use crate::{Buffer, Device, Error, Result};
 use mmh3_core::latent_upscaler::{self as upscaler, BlockKind, GROUPS, NORM_EPSILON};
-use mmh3_core::numeric::{f16_to_f32, f32_to_f16};
-use mmh3_core::safetensors::SafeTensors;
+use mmh3_core::numeric::{bf16_to_f32, f16_to_f32, f32_to_f16};
+use mmh3_core::safetensors::{DType, SafeTensors};
 use mmh3_core::tensor::Tensor;
 
 /// Channels the products take at a time, which every convolution's inputs are padded to a
@@ -49,7 +49,24 @@ struct Convolution {
 
 impl Convolution {
     fn load(device: &Device, file: &SafeTensors, name: &str) -> Result<Self> {
-        let weight = load(file, &format!("{name}.weight"))?;
+        // The weight is read as `load` reads it, but widened only as it is reordered.
+        let weight_name = format!("{name}.weight");
+        let weight = file
+            .get(&weight_name)
+            .ok_or_else(|| Error::new(format!("the latent upscaler has no {weight_name}")))?;
+        let widen: fn(&[u8], usize) -> f32 = match weight.dtype {
+            DType::F32 => {
+                |b, i| f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])
+            }
+            DType::BF16 => |b, i| bf16_to_f32(u16::from_le_bytes([b[2 * i], b[2 * i + 1]])),
+            DType::F16 => |b, i| f16_to_f32(u16::from_le_bytes([b[2 * i], b[2 * i + 1]])),
+            other => {
+                return Err(Error::new(format!(
+                    "tensor {} has unsupported dtype {other}",
+                    weight.name
+                )));
+            }
+        };
         let bias = load(file, &format!("{name}.bias"))?;
         let [outputs, sources, kernel, height, width] = weight.shape[..] else {
             return Err(Error::new(format!("{name} is not a Conv3d")));
@@ -60,16 +77,28 @@ impl Convolution {
         let taps = kernel * kernel * kernel;
         let inputs = sources.next_multiple_of(CHANNEL_CHUNK);
         let columns = taps * inputs;
-        let mut reordered = vec![0.0f32; outputs * columns];
-        for output in 0..outputs {
-            for input in 0..sources {
-                for tap in 0..taps {
-                    reordered[output * columns + tap * inputs + input] =
-                        weight.data[(output * sources + input) * taps + tap];
-                }
+        let data = file.data(weight);
+        let mut weight = vec![0u8; outputs * columns * 2];
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(16);
+        let share = outputs.div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            for (index, part) in weight.chunks_mut((share * columns * 2).max(1)).enumerate() {
+                scope.spawn(move || {
+                    for (offset, row) in part.chunks_exact_mut(columns * 2).enumerate() {
+                        let output = index * share + offset;
+                        for input in 0..sources {
+                            for tap in 0..taps {
+                                let value = widen(data, (output * sources + input) * taps + tap);
+                                let at = 2 * (tap * inputs + input);
+                                row[at..at + 2].copy_from_slice(&f32_to_f16(value).to_le_bytes());
+                            }
+                        }
+                    }
+                });
             }
-        }
-        let weight = half_bytes(reordered);
+        });
         Ok(Convolution {
             weight: device.alloc(weight.len(), Some(&weight))?,
             bias: device.alloc(outputs * 4, Some(&float_bytes(&bias.data)))?,
