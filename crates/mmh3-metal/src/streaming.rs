@@ -460,7 +460,7 @@ impl Stream {
             let mut pass = self.pass(weights, 0..count)?;
             for index in 0..count {
                 pass.enter(index)?;
-                pass.leave(index);
+                pass.leave();
             }
         }
         self.settled = Some(work);
@@ -555,6 +555,7 @@ impl Stream {
             stream: self,
             weights,
             queue,
+            current: None,
             next: 0,
             loading: VecDeque::new(),
             ready: HashMap::new(),
@@ -569,6 +570,7 @@ pub(crate) struct Pass<'a> {
     stream: &'a mut Stream,
     weights: &'a Weights,
     queue: Vec<usize>,
+    current: Option<usize>,
     /// The first unit of the queue not asked for yet.
     next: usize,
     /// Units asked for whose answers have not come yet, oldest first.
@@ -622,9 +624,11 @@ impl Pass<'_> {
 
     /// Brings `index`'s tensors to the device, before the work that reads them is encoded.
     pub(crate) fn enter(&mut self, index: usize) -> Result<()> {
+        self.leave();
+        self.current = Some(index);
         for part in self.stream.parts(index) {
             if let Err(e) = self.enter_part(part) {
-                self.leave(index);
+                self.leave();
                 return Err(e);
             }
         }
@@ -681,8 +685,11 @@ impl Pass<'_> {
         self.request()
     }
 
-    /// Lets go of `index`'s tensors. The work already encoded keeps their buffers until it is done.
-    pub(crate) fn leave(&mut self, index: usize) {
+    /// Work already encoded keeps the current unit's buffers until it is done.
+    pub(crate) fn leave(&mut self) {
+        let Some(index) = self.current.take() else {
+            return;
+        };
         for part in self.stream.parts(index) {
             if !self.stream.loaded[part] {
                 let unit = &self.stream.units[part];
@@ -697,6 +704,7 @@ impl Drop for Pass<'_> {
     /// Waits for the reads still under way, so that the next pass reads only its own answers, and
     /// takes back their regions. A read that failed leaves one to make again.
     fn drop(&mut self) {
+        self.leave();
         while let Some(index) = self.loading.pop_front() {
             let loader = self
                 .stream
@@ -757,7 +765,7 @@ mod tests {
         {
             let mut pass = stream.pass(&weights, [last]).unwrap();
             pass.enter(last).unwrap();
-            pass.leave(last);
+            pass.leave();
         }
         select(&mut stream, 0).unwrap();
         assert_eq!(stream.units.len(), 2 * count);
@@ -782,6 +790,20 @@ mod tests {
         stream.keep_fitting(&weights, 0);
         assert!(split < unsplit);
         assert_eq!(stream.total(), count * split);
+        // An exchange can fail after the block enters and skip the normal leave.
+        {
+            let mut pass = stream.pass(&weights, [last]).unwrap();
+            pass.enter(last).unwrap();
+        }
+        assert!(weights.array(&format!("{last}.norm")).is_err());
+        assert!(
+            weights
+                .array(&format!("{last}.projection"))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("missing tensor")
+        );
         for _ in 0..2 {
             let mut pass = stream.pass(&weights, 0..count).unwrap();
             for i in 0..count {
@@ -790,7 +812,7 @@ mod tests {
                 let projection = format!("{i}.projection");
                 assert!(weights.array(&norm).is_ok());
                 assert!(weights.array(&projection).is_err());
-                pass.leave(i);
+                pass.leave();
                 assert!(weights.array(&norm).is_err());
             }
         }
@@ -843,7 +865,7 @@ mod tests {
         stream.units[1] = good;
         let mut pass = stream.pass(&weights, [0]).unwrap();
         pass.enter(0).unwrap();
-        pass.leave(0);
+        pass.leave();
     }
 
     #[test]
@@ -885,7 +907,7 @@ mod tests {
             assert_eq!(pass.loading.len(), REGIONS);
             for index in 0..count {
                 pass.enter(index).unwrap();
-                pass.leave(index);
+                pass.leave();
             }
         }
         stream.settle(&weights, 1).unwrap();

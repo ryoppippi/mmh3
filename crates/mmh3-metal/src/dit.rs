@@ -918,7 +918,7 @@ impl MetalDit {
             )?)?;
             text = text.add(&self.mlp(&w.norm(&text, &format!("{p}.norm2"), c.norm_eps)?, &p)?)?;
             if let Some(pass) = &mut pass {
-                pass.leave(layer);
+                pass.leave();
             }
         }
         drop(pass);
@@ -1353,7 +1353,7 @@ impl MetalDit {
                 hidden = hidden.add_gated(&self.mlp(&norm, &p)?, &m, &rows, 5)?;
             }
             if let Some(pass) = &mut pass {
-                pass.leave(refiner + layer);
+                pass.leave();
             }
 
             if capture.contains(&layer) {
@@ -2094,7 +2094,7 @@ mod tests {
                     found == expected,
                     "{precision:?} projection differs for heads {heads:?}"
                 );
-                pass.leave(layer);
+                pass.leave();
             }
         }
     }
