@@ -8,7 +8,7 @@ private enum StorageLifetime {
         autoreleasepool {
             let device = gpuCreate("#include <metal_stdlib>\nkernel void noop() {}", "")!
             let bytes = 4096
-            let handle = gpuAlloc(device, bytes, nil)!
+            let handle = gpuAlloc(device, bytes, nil, 0)!
             weak var buffer: AnyObject?
             autoreleasepool {
                 buffer = Unmanaged<AnyObject>.fromOpaque(handle).takeUnretainedValue()
@@ -24,6 +24,16 @@ private enum StorageLifetime {
             gpuFree(device, handle)
             // Evicting resident weights must give their memory back to Metal.
             precondition(buffer == nil, "Weight allocation lingered in activation pool")
+            let budget: UInt64 = 32 << 20
+            let idle = gpuScratch(device, 32 << 20, false, budget)!
+            autoreleasepool {
+                buffer = Unmanaged<AnyObject>.fromOpaque(idle).takeUnretainedValue()
+            }
+            gpuFree(device, idle)
+            precondition(buffer != nil)
+            let smaller = gpuAlloc(device, 24 << 20, nil, budget)!
+            precondition(buffer == nil, "Idle scratch crowded out a host buffer")
+            gpuFree(device, smaller)
             gpuDestroy(device)
             if buffer != nil {
                 print("The Metal allocation outlived its device and its last owner")

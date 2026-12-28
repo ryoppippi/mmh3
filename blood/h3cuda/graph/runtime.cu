@@ -119,7 +119,7 @@ void mmh3_gpu_stats(Context *ctx, uint64_t *counts) {
     counts[3] = ctx->peak;
 }
 
-Buffer *mmh3_gpu_alloc(Context *ctx, size_t bytes, const void *data) {
+Buffer *mmh3_gpu_alloc(Context *ctx, size_t bytes, const void *data, uint64_t) {
     if (!ctx || !bytes)
         return nullptr;
     auto *b = new (std::nothrow) Buffer{ctx, bytes};
@@ -143,8 +143,8 @@ Buffer *mmh3_gpu_alloc(Context *ctx, size_t bytes, const void *data) {
     return b;
 }
 
-Buffer *mmh3_gpu_scratch(Context *ctx, size_t bytes, bool) {
-    return mmh3_gpu_alloc(ctx, bytes, nullptr);
+Buffer *mmh3_gpu_scratch(Context *ctx, size_t bytes, bool, uint64_t limit) {
+    return mmh3_gpu_alloc(ctx, bytes, nullptr, limit);
 }
 
 void *mmh3_gpu_storage(Buffer *b, size_t bytes) {

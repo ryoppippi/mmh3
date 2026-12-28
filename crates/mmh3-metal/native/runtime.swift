@@ -288,7 +288,7 @@ private final class Context {
         return pool.remove(at: index).buffer
     }
 
-    func allocate(_ bytes: Int, access: Access) throws -> MTLBuffer? {
+    func allocate(_ bytes: Int, access: Access, limit: UInt64) throws -> MTLBuffer? {
         if let executionError { throw executionError }
         try reapCompleted()
         guard bytes > 0, bytes <= device.maxBufferLength else {
@@ -301,7 +301,9 @@ private final class Context {
             if let hit = take(bytes, access: access) { return hit }
         }
 
-        let share = Int(device.recommendedMaxWorkingSetSize)
+        // The host counts live buffers. Released ones can still occupy pages in the
+        // pool or in an unfinished command when the next shape needs different sizes.
+        let share = Int(min(device.recommendedMaxWorkingSetSize, limit == 0 ? .max : limit))
         makeRoom(for: bytes, within: share)
         if device.currentAllocatedSize + bytes > share, pending != nil || !inFlight.isEmpty {
             try synchronize()
@@ -593,28 +595,34 @@ private enum Access {
 }
 
 @_cdecl("mmh3_metal_alloc")
-func metalAlloc(_ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: UnsafeRawPointer?)
+func metalAlloc(
+    _ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: UnsafeRawPointer?, _ limit: UInt64
+)
     -> UnsafeMutableRawPointer?
 {
-    allocate(pointer, bytes, data, access: .host, capacity: nil)
+    allocate(pointer, bytes, data, access: .host, capacity: nil, limit: limit)
 }
 
 @_cdecl("mmh3_metal_scratch")
-func metalScratch(_ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ capacity: UnsafeMutablePointer<Int>?)
+func metalScratch(
+    _ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ capacity: UnsafeMutablePointer<Int>?, _ limit: UInt64
+)
     -> UnsafeMutableRawPointer?
 {
-    allocate(pointer, bytes, nil, access: capacity == nil ? .scratch : .flexible, capacity: capacity)
+    allocate(
+        pointer, bytes, nil, access: capacity == nil ? .scratch : .flexible, capacity: capacity, limit: limit
+    )
 }
 
 private func allocate(
     _ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: UnsafeRawPointer?,
-    access: Access, capacity: UnsafeMutablePointer<Int>?
+    access: Access, capacity: UnsafeMutablePointer<Int>?, limit: UInt64
 ) -> UnsafeMutableRawPointer? {
     autoreleasepool {
         locked(pointer) { ctx in
             let result: MTLBuffer
             do {
-                guard let allocation = try ctx.allocate(bytes, access: access) else {
+                guard let allocation = try ctx.allocate(bytes, access: access, limit: limit) else {
                     _ = fail(
                         BridgeError.message("Metal buffer allocation failed (\(bytes) bytes)"),
                         outOfMemory: true

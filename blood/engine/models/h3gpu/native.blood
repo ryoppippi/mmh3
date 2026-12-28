@@ -11,10 +11,10 @@ pub extern service Gpu {
     fn sync(ctx: u64) -> i32 = "mmh3_gpu_synchronize"
     fn memory(@ptr mut counts: [u64]) -> i32 = "mmh3_gpu_memory_info"
     fn stats(ctx: u64, @ptr mut counts: [u64]) = "mmh3_gpu_stats"
-    fn scratch(ctx: u64, size: u64, flexible: bool) -> u64 = "mmh3_gpu_scratch"
-    fn alloc(ctx: u64, size: u64, @ptr data: Option<[u8]>) -> u64 = "mmh3_gpu_alloc"
-    fn upload_f32(ctx: u64, size: u64, @ptr data: [f32]) -> u64 = "mmh3_gpu_alloc"
-    fn upload_u32(ctx: u64, size: u64, @ptr data: [u32]) -> u64 = "mmh3_gpu_alloc"
+    fn scratch(ctx: u64, size: u64, flexible: bool, limit: u64) -> u64 = "mmh3_gpu_scratch"
+    fn alloc(ctx: u64, size: u64, @ptr data: Option<[u8]>, limit: u64) -> u64 = "mmh3_gpu_alloc"
+    fn upload_f32(ctx: u64, size: u64, @ptr data: [f32], limit: u64) -> u64 = "mmh3_gpu_alloc"
+    fn upload_u32(ctx: u64, size: u64, @ptr data: [u32], limit: u64) -> u64 = "mmh3_gpu_alloc"
     fn release(ctx: u64, buf: u64) = "mmh3_gpu_free"
     fn read_bytes(buf: u64, @ptr mut data: [u8], size: u64) -> i32 = "mmh3_gpu_read"
     fn write(buf: u64, @ptr data: [u8], size: u64) -> i32 = "mmh3_gpu_write"
@@ -23,7 +23,15 @@ pub extern service Gpu {
     fn product(ctx: u64, a: u64, b: u64, c: u64, m: u64, n: u64, k: u64, stride: u64, offset: u64, half: bool) -> i32 = "mmh3_gpu_matmul"
 }
 
-pub linear struct Device { priv ctx: u64, fast: bool, fused_qkv: bool = false, budget: u64 = 0 }
+pub linear struct Device {
+    priv ctx: u64,
+    fast: bool,
+    fused_qkv: bool = false,
+    budget: u64 = 0,
+    // A resident server can temporarily subtract retained weights from the graph
+    // budget. The native allocator already sees those weights on the device.
+    priv pool_limit: u64 = 0,
+}
 
 priv fn terminated(data: [u8]) -> Vec<u8> fails { h3graph.Problem } {
     let bytes = Vec.with_capacity<u8>(data.len() + 1)
@@ -59,6 +67,7 @@ pub fn Device.limit(mut d: Device, gib: f32) fails { h3graph.Problem } {
         fail h3graph.Problem { message: "invalid memory limit" }
     }
     d.budget = (gib.to_f64() * 1073741824.0).to_u64()
+    d.pool_limit = d.budget
 }
 
 fn checked_memory(status: i32, data: [u64; 2]) -> [u64; 2] fails { h3graph.Problem } {

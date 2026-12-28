@@ -19,24 +19,24 @@ priv fn grab(d: Device, size: u64, access: Access, source: h3graph.Source, input
     let handle = match source {
         .Empty => {
             if access is .Host {
-                allocate({ => Gpu.alloc(d.ctx, size, .None) },reclaim)
+                allocate({ => Gpu.alloc(d.ctx, size, .None, d.pool_limit) },reclaim)
             } else {
-                allocate({ => Gpu.scratch(d.ctx, size, access is .Flexible) },reclaim)
+                allocate({ => Gpu.scratch(d.ctx, size, access is .Flexible, d.pool_limit) },reclaim)
             }
         }
         .Checkpoint { .. } => fail h3graph.Problem { message: "unbound checkpoint" }
         .Floats(v) => {
             if v.len() * 4 != size { fail h3graph.Problem { message: "wrong float allocation size" } }
-            allocate({ => Gpu.upload_f32(d.ctx, size, v.view_of()) },reclaim)
+            allocate({ => Gpu.upload_f32(d.ctx, size, v.view_of(), d.pool_limit) },reclaim)
         }
         .Words(v) => {
             if v.len() * 4 != size { fail h3graph.Problem { message: "wrong word allocation size" } }
-            allocate({ => Gpu.upload_u32(d.ctx, size, v) },reclaim)
+            allocate({ => Gpu.upload_u32(d.ctx, size, v, d.pool_limit) },reclaim)
         }
         .Input(key) => {
             let .Some(v) = inputs.get_view(key) else { fail h3graph.Problem { message: "missing graph input $key" } }
             if v.len() * 4 != size { fail h3graph.Problem { message: "wrong input size for $key" } }
-            allocate({ => Gpu.upload_f32(d.ctx, size, v.view_of()) },reclaim)
+            allocate({ => Gpu.upload_f32(d.ctx, size, v.view_of(), d.pool_limit) },reclaim)
         }
     }
     if handle == 0 { fail h3graph.Problem { message: "GPU allocation of $size bytes failed" } }

@@ -133,8 +133,18 @@ unsafe extern "C" {
     fn mmh3_metal_name(context: *mut c_void) -> *const c_char;
     fn mmh3_metal_submit(context: *mut c_void) -> i32;
     fn mmh3_metal_synchronize(context: *mut c_void) -> i32;
-    fn mmh3_metal_alloc(context: *mut c_void, bytes: usize, data: *const c_void) -> *mut c_void;
-    fn mmh3_metal_scratch(context: *mut c_void, bytes: usize, capacity: *mut usize) -> *mut c_void;
+    fn mmh3_metal_alloc(
+        context: *mut c_void,
+        bytes: usize,
+        data: *const c_void,
+        limit: usize,
+    ) -> *mut c_void;
+    fn mmh3_metal_scratch(
+        context: *mut c_void,
+        bytes: usize,
+        capacity: *mut usize,
+        limit: usize,
+    ) -> *mut c_void;
     fn mmh3_metal_storage(
         buffer: *mut c_void,
         bytes: usize,
@@ -415,6 +425,7 @@ impl Device {
         // and another thread must count this allocation even while it is waiting for that lock.
         reserve(bytes)?;
         let mut capacity = bytes;
+        let limit = LIMIT.load(Ordering::Relaxed);
         let context = self.0.0.as_ptr();
         // SAFETY: the context owns the queue. The native call copies any initial data and
         // writes the optional capacity before returning. It retains neither address.
@@ -424,15 +435,16 @@ impl Device {
                     context,
                     bytes,
                     data.map_or(std::ptr::null(), |data| data.as_ptr().cast()),
+                    limit,
                 ),
                 Storage::Scratch => {
                     // A larger buffer could crowd out later allocations under a fixed budget.
-                    let actual = if LIMIT.load(Ordering::Relaxed) == 0 {
+                    let actual = if limit == 0 {
                         &raw mut capacity
                     } else {
                         std::ptr::null_mut()
                     };
-                    mmh3_metal_scratch(context, bytes, actual)
+                    mmh3_metal_scratch(context, bytes, actual, limit)
                 }
             }
         })
