@@ -13,6 +13,8 @@ pub const CAPABILITY_ENCODE_TEXT: u32 = 1 << 0;
 pub const CAPABILITY_DECODE_VIDEO: u32 = 1 << 1;
 pub const CAPABILITY_DECODE_AUDIO: u32 = 1 << 2;
 pub const CAPABILITY_DIT_SHARD: u32 = 1 << 3;
+/// The peer listener, unlike a wildcard listener reached over loopback, can only take local calls.
+pub const PEER_LISTENER_LOOPBACK: u32 = 1 << 4;
 pub const TRANSPORT_TCP: u32 = 1 << 0;
 pub const TRANSPORT_RDMA: u32 = 1 << 1;
 

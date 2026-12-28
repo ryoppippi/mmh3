@@ -200,11 +200,19 @@ fn loopback(addr: std.sys.SocketAddr) -> bool {
     }
 }
 
-fn check_route(addresses: [std.sys.SocketAddr], rank: u64, source: std.sys.SocketAddr) fails { Remote } {
+pub fn listener_flags(bind: std.sys.SocketAddr) -> u32 {
+    if loopback(canonical(bind)) { h3wire.PEER_LISTENER_LOOPBACK } else { 0u32 }
+}
+
+fn check_route(addresses: [std.sys.SocketAddr], flags: [u32], rank: u64, source: std.sys.SocketAddr) fails { Remote } {
     // Only the lower rank dials. A remote caller needs a matching interface.
     for peer in rank+1..addresses.len() {
         let addr = addresses[peer]
-        if addr.port() > 0 && loopback(addr) && source.is_v4() != addr.is_v4() {
+        if addr.port() == 0 || !loopback(addr) { continue }
+        if flags[peer] & h3wire.PEER_LISTENER_LOOPBACK != 0 {
+            fail Remote { message: "rank $rank cannot dial loopback-only rank $peer, use a reachable worker interface" }
+        }
+        if source.is_v4() != addr.is_v4() {
             fail Remote { message: "rank $rank needs a matching address family for local rank $peer" }
         }
     }
@@ -223,7 +231,7 @@ fn peer_listens(addresses: [std.sys.SocketAddr], rank: u64, local: std.sys.Socke
         // Loopback names the recipient itself. A remote rank needs the address
         // the leader uses on its connection to that rank.
         let host = if loopback(addr) {
-            if i == rank { continue }
+            if i == rank || (!nearby && i < rank) { continue }
             if nearby { addr.text() } else { local.with_port(addr.port()).text() }
         } else { addr.text() }
         result.push(h3wire.PeerListen { rank: i.to_u32(), address: host })
@@ -234,6 +242,7 @@ fn peer_listens(addresses: [std.sys.SocketAddr], rank: u64, local: std.sys.Socke
 pub fn relay_regions(mut workers: [Worker]) needs { std.sys.Net, Route } fails { std.sys.IoError, std.Malformed, Remote } {
     check(workers.len() > 0 && workers.len() <= 4096)?
     let addresses = Vec.new<std.sys.SocketAddr>()
+    let flags = Vec.new<u32>()
     let regions = Vec.new<h3wire.RemoteRegion>()
     let here = false
     for i in 0..workers.len() {
@@ -245,6 +254,7 @@ pub fn relay_regions(mut workers: [Worker]) needs { std.sys.Net, Route } fails {
         let addr = canonical(workers[i].address.with_port(info.listen_port.to_u16()))
         if addr.port() > 0 && loopback(addr) { here = true }
         addresses.push(addr)
+        flags.push(workers[i].welcome.capabilities)
     }
     // The region bytes are identical for every recipient. Only the listeners
     // can depend on which interface the leader uses to reach a rank.
@@ -254,7 +264,7 @@ pub fn relay_regions(mut workers: [Worker]) needs { std.sys.Net, Route } fails {
         let mine = addresses[i]
         let local = if here && !loopback(mine) {
             let source = canonical(Route.local_address(workers[i].fd)?)
-            check_route(addresses,i,source)?
+            check_route(addresses,flags,i,source)?
             source
         } else { mine }
         routes.push(local)
