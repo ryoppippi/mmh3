@@ -1,0 +1,39 @@
+{
+  "purpose": "One-step worker interoperability fixtures. Compare a run with the same partition only. This is not a multi-machine speed measurement or a visual quality score.",
+  "hardware": "Separate processes on a single Apple M5 Max, Metal, 128 GiB unified memory, protocol 5.",
+  "builds": "Development builds with the prompt boundary and calibration fixes, before the final memory-query error handling. The shared runs used the host sources in 1d78e02. The skewed runs used the corresponding worker changes before parent integration.",
+  "arguments": [
+    "generate",
+    "--models",
+    "models",
+    "--width",
+    "320",
+    "--height",
+    "192",
+    "--frames",
+    "22",
+    "--steps",
+    "1",
+    "--prompt",
+    "A small bright red wooden boat drifts down a calm river under a stone bridge. The camera slowly tracks the boat from the bank. Sunlight glitters on the ripples. Only splashing water and birds chirping are audible.",
+    "--seed",
+    "1"
+  ],
+  "output": [
+    "--ffmpeg",
+    "-loglevel",
+    "error",
+    "-c:v",
+    "rawvideo",
+    "-threads",
+    "1",
+    "-c:a",
+    "pcm_f32le",
+    "-f",
+    "nut"
+  ],
+  "hashes": "FFmpeg streamhash SHA256 over raw decoded video and float32 PCM separately. See tools/benchmark_seeds.py.",
+  "shared": "No workers, one worker, or two workers rated equally via the same machine speed entry. With two ranks the 541 rows split after row count 270. Heads split 28 and 28.",
+  "skewed": "Two synthetic machine speed entries. Product 1 and 16 TOPS, attention 3 and 1 TOPS, copy 400 GB/s each. The unconstrained cut after 31 rows would split the 47-token prompt. The corrected cut is 47 rows, and attention uses 42 and 14 heads.",
+  "reference": "Rows with Rust in every populated column serve as a reference for the same rank layout. Empty worker columns denote local generation or a single worker."
+}
