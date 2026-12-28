@@ -168,29 +168,43 @@ pub fn Weights.output(mut w: Weights, d: Device, g: h3graph.Graph, out: h3graph.
 @derive(Copy)
 enum WeightUse { Sampler, Setup, Independent }
 
-fn Cache.streams(c: Cache, g: h3graph.Graph, plan: h3graph.Schedule, room: u64) -> bool {
-    if plan.traffic == 0 { return false }
-    if plan.traffic > room || c.bytes > room { return true }
-    if c.bytes <= room-plan.traffic { return false }
-    let left = room-c.bytes
+struct Reservation { sampler: u64, streaming: bool }
+
+// A single checkpoint span can be bound by several operations. Count it
+// once whether the first binding hits a resident handle or reads the file.
+fn Cache.demand(c: Cache, g: h3graph.Graph, room: u64) -> Option<u64> {
+    if c.bytes > room { return .None }
+    let missing = Map.new<(u64,u64,u64),bool>()
+    let bytes = c.bytes
     for i in 0..g.ops.len() {
         if g.ops[i] is .Bind { buf, source } && source is .Checkpoint { file, offset, .. } {
-            if c.buffers.contains((file,offset,buf.bytes)) { continue }
-            if buf.bytes > left { return true }
-            left -= buf.bytes
+            let span = (file,offset,buf.bytes)
+            if c.buffers.contains(span) || missing.contains(span) { continue }
+            if buf.bytes > room-bytes { return .None }
+            missing.insert(span,true)
+            bytes += buf.bytes
         }
     }
-    false
+    .Some(bytes)
 }
 
-fn WeightUse.streams(usage: WeightUse, sampler: Cache, setup: Cache, g: h3graph.Graph, plan: h3graph.Schedule, room: u64) -> bool {
+fn WeightUse.reservation(usage: WeightUse, sampler: Cache, setup: Cache, g: h3graph.Graph, plan: h3graph.Schedule,
+    room: u64, pooled: bool) -> Reservation {
+    if !pooled {
+        let reserve = if usage is .Sampler { std.num.max(plan.traffic,sampler.bytes) } else { sampler.bytes }
+        return Reservation { sampler: reserve, streaming: false }
+    }
     // The sampler can displace setup weights. Independent graphs never
     // borrow handles, even when file numbers coincide across Files instances.
-    match usage {
-        .Sampler => sampler.streams(g,plan,room),
-        .Setup => setup.streams(g,plan,room-std.num.min(room,sampler.bytes)),
-        .Independent => plan.reads > 0
+    if usage is .Sampler {
+        if sampler.demand(g,room) is .Some(bytes) {
+            return Reservation { sampler: bytes, streaming: false }
+        }
+        return Reservation { sampler: room, streaming: plan.reads > 0 }
     }
+    let left = room-std.num.min(room,sampler.bytes)
+    let streaming = plan.reads > 0 && (usage is .Independent || setup.demand(g,left) is .None)
+    Reservation { sampler: sampler.bytes, streaming }
 }
 
 fn retention_limit(g: h3graph.Graph, plan: h3graph.Schedule, room: u64, caps: [u64; 2]) -> u64 {
@@ -239,16 +253,17 @@ fn Weights.admit(mut w: Weights, d: Device, g: h3graph.Graph, outputs: [h3graph.
     if w.ctx != d.ctx { fail h3graph.Problem { message: "wrong device for resident weights" } }
     let plan = g.schedule(outputs)?
     let available = room(d, plan, w.cache.bytes+w.setup.bytes)?
+    let pooled = d.pool_limit != 0 && available > 0 && Gpu.backend() == 1
+    let reserved = usage.reservation(w.cache,w.setup,g,plan,available,pooled)
     let limit = available
-    if d.pool_limit != 0 && available > 0 && Gpu.backend() == 1 && usage.streams(w.cache,w.setup,g,plan,available) {
+    if reserved.streaming {
         let caps: [u64; 2] = [0,0]
         Gpu.pool_limits(d.ctx,mut caps)
         limit = retention_limit(g,plan,available,caps)
     }
     // A prompt runs once, whereas every sampler step needs the diffusion weights.
     // Evict only between graphs, before any live binding can borrow a handle.
-    let reserve = if usage is .Sampler { std.num.max(plan.traffic,w.cache.bytes) } else { w.cache.bytes }
-    w.setup.trim(d.ctx,limit-std.num.min(reserve,limit))
+    w.setup.trim(d.ctx,limit-std.num.min(reserved.sampler,limit))
     w.cache.limit = limit-w.setup.bytes
     w.cache.trim(d.ctx,w.cache.limit)
     w.setup.limit = limit-w.cache.bytes
@@ -269,8 +284,8 @@ test "streamed weights leave space for exact lengths and the next checkpoint rea
     assert retention_limit(g,plan,0,[512,8]) == 0
     assert retention_limit(g,plan,200,[0,0]) == 200
     let empty = Cache { buffers: Map.new() }
-    assert !empty.streams(g,plan,288)
-    assert empty.streams(g,plan,287)
+    assert empty.demand(g,288) is .Some(_)
+    assert empty.demand(g,287) is .None
 }
 
 test "retention counts overlapping buffers of one length independently" {
@@ -295,15 +310,15 @@ test "a disjoint resident span cannot pay for the next graph" {
     let plan = g.schedule([])?
     assert plan.peak == 64 && plan.traffic == 256
     let empty = Cache { buffers: Map.new(), keep: true }
-    assert !WeightUse.Sampler.streams(resident,empty,g,plan,256)
-    assert WeightUse.Setup.streams(resident,empty,g,plan,256)
-    assert WeightUse.Independent.streams(resident,empty,g,plan,512)
-    assert !WeightUse.Setup.streams(empty,resident,g,plan,256)
+    assert !WeightUse.Sampler.reservation(resident,empty,g,plan,256,true).streaming
+    assert WeightUse.Setup.reservation(resident,empty,g,plan,256,true).streaming
+    assert WeightUse.Independent.reservation(resident,empty,g,plan,512,true).streaming
+    assert !WeightUse.Setup.reservation(empty,resident,g,plan,256,true).streaming
     let _ = resident.buffers.remove((1,0,64))
     resident.buffers.insert((2,0,64),5)
-    assert WeightUse.Sampler.streams(resident,empty,g,plan,256)
-    assert WeightUse.Setup.streams(empty,resident,g,plan,256)
-    assert !resident.streams(g,plan,320)
+    assert WeightUse.Sampler.reservation(resident,empty,g,plan,256,true).streaming
+    assert WeightUse.Setup.reservation(empty,resident,g,plan,256,true).streaming
+    assert resident.demand(g,320) is .Some(_)
     assert retention_limit(g,plan,256,[256,4]) == 192
 }
 
@@ -316,6 +331,39 @@ test "a pool cannot reserve unavailable slots or a second read for a single chec
     assert retention_limit(g,plan,320,[256,1]) == 240
     assert retention_limit(g,plan,320,[64,4]) == 272
     assert retention_limit(g,plan,320,[0,0]) == 320
+}
+
+test "a disjoint sampler evicts setup before streaming a weight that fits" {
+    let g = h3graph.Graph.new()
+    for offset in [0u64,64] {
+        let _ = g.bind(1,64,64,.Checkpoint { file: 2, offset, key: "new" })?
+    }
+    let sampler = Cache { buffers: Map.new(), bytes: 128, keep: true }
+    sampler.buffers.insert((1,0,128),11)
+    let setup = Cache { buffers: Map.new(), bytes: 128, keep: true }
+    setup.buffers.insert((3,0,128),12)
+    let plan = g.schedule([])?
+    let r = WeightUse.Sampler.reservation(sampler,setup,g,plan,256,true)
+    assert !r.streaming && r.sampler == 256
+    let automatic = WeightUse.Sampler.reservation(sampler,setup,g,plan,256,false)
+    assert !automatic.streaming && automatic.sampler == 128
+}
+
+test "a checkpoint bound twice reserves only one allocation before and after a hit" {
+    let g = h3graph.Graph.new()
+    for key in ["first","again"] {
+        let _ = g.bind(1,96,96,.Checkpoint { file: 1, offset: 0, key: key.clone() })?
+    }
+    let plan = g.schedule([])?
+    assert plan.traffic == 192
+    let sampler = Cache { buffers: Map.new(), keep: true }
+    let setup = Cache { buffers: Map.new(), keep: true }
+    let cold = WeightUse.Sampler.reservation(sampler,setup,g,plan,96,true)
+    assert !cold.streaming && cold.sampler == 96
+    sampler.buffers.insert((1,0,96),7)
+    sampler.bytes = 96
+    let hot = WeightUse.Sampler.reservation(sampler,setup,g,plan,96,true)
+    assert !hot.streaming && hot.sampler == 96
 }
 
 test "retaining a small weight preserves room for the queued read" {
