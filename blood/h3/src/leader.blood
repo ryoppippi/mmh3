@@ -32,7 +32,7 @@ fn remote_prompt(o: h3cli.Options, ids: [u32]) -> Option<Vec<f32>>
     for id in ids { packet.push(id) }
     let reply = h3net.encode_text(mut node,h3wire.EncodeText { checkpoint,ids: move packet }) ??
         fail h3graph.Problem { message: "worker did not return prompt states" }
-    if reply.value.tokens != ids.len() || reply.value.hidden != 5120 {
+    if reply.value.tokens != ids.len() || reply.value.hidden != CONTEXT_WIDTH {
         fail h3graph.Problem { message: "invalid Qwen response dimensions" }
     }
     .Some(from_wire(reply.body[reply.position..]) ?? fail h3graph.Problem { message: "invalid prompt states" })

@@ -8,24 +8,38 @@ struct WorkerPrompt {
     output: h3net.Output<h3wire.TextStates>
 }
 
+priv fn verify_encoder(offer: Offer, mut saved: Option<WorkerPrompt>) needs { std.sys.Fs } fails { h3net.Remote } {
+    errdefer {
+        if saved is .Some(p) {
+            if p.source.path == offer.path { saved = .None }
+        }
+    }
+    offer.verify()?
+}
+
 fn worker_text(mut saved: Option<WorkerPrompt>, offers: [Offer], request: h3wire.EncodeText,
     encode: (str, [u32]) -> Option<Vec<f32>> from { encode })
     -> h3net.Output<h3wire.TextStates> needs { std.sys.Fs } fails { h3net.Remote } {
-    let offer = offered(offers,request.checkpoint,h3wire.CAPABILITY_ENCODE_TEXT)?
+    let offer = select_offer(offers,request.checkpoint,h3wire.CAPABILITY_ENCODE_TEXT)?
+    verify_encoder(offer,mut saved)?
     let n = request.ids.len()
     if n == 0 || n > 32768 { fail invalid_work("invalid prompt length") }
     if saved is .Some(p) {
-        if p.source.path == offer.path && same_version(p.source.version,offer.version) && p.ids == request.ids {
+        if p.source.checkpoint.role == offer.checkpoint.role && p.source.checkpoint.digest == offer.checkpoint.digest &&
+            p.source.path == offer.path && same_version(p.source.version,offer.version) && p.ids == request.ids {
             return p.output.clone()
         }
     }
-    let states = encode(offer.path,request.ids) ?? fail invalid_work("prompt encoding failed")
-    let _ = offered(offers,request.checkpoint,h3wire.CAPABILITY_ENCODE_TEXT)?
-    if states.is_empty() || states.len()%n != 0 { fail invalid_work("invalid prompt states") }
-    let value = h3wire.TextStates { tokens: n, hidden: states.len()/n }
+    let encoded = encode(offer.path,request.ids)
+    verify_encoder(offer,mut saved)?
+    let states = move encoded ?? fail invalid_work("prompt encoding failed")
+    if states.len() != n * CONTEXT_WIDTH { fail invalid_work("invalid prompt states") }
+    for x in states {
+        if !x.is_finite() { fail invalid_work("non-finite prompt states") }
+    }
+    let value = h3wire.TextStates { tokens: n, hidden: CONTEXT_WIDTH }
     let output = h3net.Output { value, payload: wire_floats(states) }
-    // Keep at most one 4096-token Qwen context, even for a model with wider states.
-    if n <= 4096 && output.payload.len() <= 4096 * 5120 * 4 {
+    if n <= 4096 {
         saved = .Some(WorkerPrompt { source: move offer, ids: request.ids.clone(), output: output.clone() })
     } else {
         saved = .None

@@ -172,7 +172,7 @@ fn serve_calls(queue: std.sync.Channel<Call>, cancel: std.tasks.CancelToken, idl
         let Call { slot, op, reply } = move call
         defer std.sync.Sink.release(move reply)
         let result = try { execute(slot, op, mut owner)? } catch { Remote { message } => Answer.Error(Remote { message }) }
-        if idle_ns > 0 && !(result is .Welcome(_)) && !(result is .Error(_)) {
+        if idle_ns > 0 && !(op is .Prepare(_)) && !(result is .Welcome(_)) && !(result is .Error(_)) {
             last = .Some(now())
         }
         let _ = reply.send(move result)

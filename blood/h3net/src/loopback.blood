@@ -386,8 +386,13 @@ priv fn timed_requests() needs { Model, std.tasks.Tasks } fails { Remote } {
     let prompt = h3wire.EncodeText { checkpoint: fixture_checkpoint(), ids: [42] }
     advance(100)
     let _ = Model.encode_text(prompt)?
-    advance(40)
+    advance(20)
     let _ = Model.select(0, true)?
+    advance(10)
+    Model.prepare(fixture_checkpoint())
+    advance(10)
+    let empty = h3wire.EncodeText { checkpoint: fixture_checkpoint(), ids: [] }
+    assert (try Model.encode_text(empty)).is_err()
     advance(30)
     let _ = Model.encode_text(prompt)?
     advance(5)

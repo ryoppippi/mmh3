@@ -59,15 +59,24 @@ fn catalogue(dir: str, tensor_ops: bool) -> Vec<Offer> needs { std.sys.Fs } fail
     offers
 }
 
-fn offered(offers: [Offer], request: h3wire.Checkpoint, unit: u32) -> Offer needs { std.sys.Fs } fails { h3net.Remote } {
+fn select_offer(offers: [Offer], request: h3wire.Checkpoint, unit: u32) -> Offer fails { h3net.Remote } {
     for o in offers {
         if o.unit != unit || request.role != o.checkpoint.role { continue }
         if request.digest != 0 && request.digest != o.checkpoint.digest { continue }
-        let version = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(o.path)) ?? fail h3net.Remote { message: "checkpoint unavailable" }
-        if !same_version(o.version, version) { fail h3net.Remote { message: "checkpoint changed, reconnect" } }
         return o.clone()
     }
     fail h3net.Remote { message: "no matching checkpoint for this operation" }
+}
+
+fn Offer.verify(o: Offer) needs { std.sys.Fs } fails { h3net.Remote } {
+    let version = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(o.path)) ?? fail h3net.Remote { message: "checkpoint unavailable" }
+    if !same_version(o.version, version) { fail h3net.Remote { message: "checkpoint changed, reconnect" } }
+}
+
+fn offered(offers: [Offer], request: h3wire.Checkpoint, unit: u32) -> Offer needs { std.sys.Fs } fails { h3net.Remote } {
+    let o = select_offer(offers,request,unit)?
+    o.verify()?
+    move o
 }
 
 fn wire_floats(data: [f32]) -> Vec<u8> {

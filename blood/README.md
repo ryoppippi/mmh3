@@ -59,8 +59,9 @@ seed alone can reuse the encoded prompt. The worker retains at most 4096 tokens 
 of encoded states. Longer prompts are served without caching.
 
 Use `worker --idle-unload SECONDS` to release the cached prompt after a quiet period.
-The default of zero keeps it until the next successful encoding or shutdown. Probes do
-not extend the timeout, and expiry waits for an active shard session to finish.
+A value of zero (the default) disables expiry. The worker drops the entry if it detects
+a change to the encoder. Probes and checkpoint hints leave the timeout unchanged.
+Expiry waits for an active shard session to finish.
 
 ## Tests
 
