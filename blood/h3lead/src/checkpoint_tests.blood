@@ -1,4 +1,4 @@
-namespace h3
+namespace h3lead
 
 priv fn gate_base() -> h3graph.Graph fails { std.Malformed, h3graph.Problem } {
     let h = h3file.parse(r#"{"blocks.0.attn.qkv_proj.weight":{"dtype":"I8","shape":[1536,256],"data_offsets":[0,393216]},"blocks.0.attn.qkv_proj.comfy_quant":{"dtype":"U8","shape":[72],"data_offsets":[393216,393288]}}"#, 0, 393288)?
@@ -7,10 +7,16 @@ priv fn gate_base() -> h3graph.Graph fails { std.Malformed, h3graph.Problem } {
     g
 }
 
+priv fn apply_patch(mut g: h3graph.Graph, h: h3file.Index) needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+    let fd = std.sys.Fs.open("patch",.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    adapter_from(mut g,h,1,fd,1.0)?
+}
+
 priv fn rejected_patch(move g: h3graph.Graph, source: str) -> bool needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     let h = h3file.parse(source,0,133120)?
     try {
-        adapter(mut g,h,1,"patch",1.0)?
+        apply_patch(mut g,h)?
         false
     } catch { h3graph.Problem { .. } => true, _ => ? }
 }
@@ -20,7 +26,7 @@ test "FastH3 supplies a new ConvRot gate with scales and no layout tensor" {
         std.sys.Fs.write("patch",[])?
         let source = r#"{"diffusion_model.blocks.0.attn.to_gate_compress.weight":{"dtype":"I8","shape":[512,256],"data_offsets":[0,131072]},"diffusion_model.blocks.0.attn.to_gate_compress.weight_scale":{"dtype":"F32","shape":[512,1],"data_offsets":[131072,133120]}}"#
         let g = gate_base()?
-        adapter(mut g,h3file.parse(source,0,133120)?,1,"patch",1.0)?
+        apply_patch(mut g,h3file.parse(source,0,133120)?)?
         assert g.kind("blocks.0.attn.to_gate_compress.weight")? == "I8"
         assert g.shape("blocks.0.attn.to_gate_compress.weight_scale")? == [512u64,1u64]
         assert rejected_patch(move g,source)?

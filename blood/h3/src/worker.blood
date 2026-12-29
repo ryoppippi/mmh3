@@ -24,19 +24,19 @@ fn worker_text(mut saved: PromptCache<WorkerPrompt>, offers: [Offer], request: h
     if n == 0 || n > 32768 { fail invalid_work("invalid prompt length") }
     if saved.hit({ p =>
         p.source.checkpoint.role == offer.checkpoint.role && p.source.checkpoint.digest == offer.checkpoint.digest &&
-        p.source.path == offer.path && same_version(p.source.version,offer.version) && p.ids == request.ids
+        p.source.path == offer.path && h3lead.same_version(p.source.version,offer.version) && p.ids == request.ids
     }) {
         return saved.entries[0].output.clone()
     }
     let encoded = encode(offer.path,request.ids)
     verify_encoder(offer,mut saved)?
     let states = move encoded ?? fail invalid_work("prompt encoding failed")
-    if states.len() != n * CONTEXT_WIDTH { fail invalid_work("invalid prompt states") }
+    if states.len() != n * h3lead.CONTEXT_WIDTH { fail invalid_work("invalid prompt states") }
     for x in states {
         if !x.is_finite() { fail invalid_work("non-finite prompt states") }
     }
-    let value = h3wire.TextStates { tokens: n, hidden: CONTEXT_WIDTH }
-    let output = h3net.Output { value, payload: wire_floats(states) }
+    let value = h3wire.TextStates { tokens: n, hidden: h3lead.CONTEXT_WIDTH }
+    let output = h3net.Output { value, payload: h3lead.wire_floats(states) }
     if n <= 4096 {
         saved.keep(WorkerPrompt { source: move offer, ids: request.ids.clone(), output: output.clone() }, { p => p.ids.len() })
     } else {
@@ -67,7 +67,7 @@ priv fn verify_decoder(mut media: MediaCache, offer: Offer, role: h3server.Model
     errdefer media.forget_source(role,offer.path)
     offer.verify()?
     for source in media.sources {
-        if source.role == role && source.file.path == offer.path && !same_version(source.file.version,offer.version) {
+        if source.role == role && source.file.path == offer.path && !h3lead.same_version(source.file.version,offer.version) {
             fail invalid_work("checkpoint changed, reconnect")
         }
     }
@@ -95,7 +95,7 @@ fn worker_video(mut media: MediaCache, d: h3gpu.Device, offers: [Offer], r: h3wi
     if h > h3net.BODY_LIMIT/256/w/reply { fail invalid_work("video reply too large") }
     let size = if r.tile_size == 0 { 256u64 } else { r.tile_size.to_u64() }
     let overlap = if r.tile_overlap == 0 { 32u64 } else { r.tile_overlap.to_u64() }
-    let latent = from_wire(data)?
+    let latent = h3lead.from_wire(data)?
     verify_decoder(mut media,offer,.VideoVae)?
     let g = h3graph.Graph.new()
     let pixels = try {
@@ -103,7 +103,7 @@ fn worker_video(mut media: MediaCache, d: h3gpu.Device, offers: [Offer], r: h3wi
         let precision = vae_precision(d, d.fast, d.fast)
         let (i,output) = media.plan(offer.path,.VideoVae,.Some(offer.version),{ header,id =>
             try {
-                index(mut g,header,id,"")?
+                h3lead.index(mut g,header,id,"")?
                 if whole {
                     h3vae.decode_using(mut g,x,frames,h,w,size,overlap,precision)?
                 } else {
@@ -131,7 +131,7 @@ fn worker_frames(mut media: MediaCache, offer: Offer, value: h3wire.Frames, pixe
         // A failed first response never starts the idle timer.
         errdefer media.forget_source(.VideoVae,offer.path)
         h3media.yuv420(pixels,value.width.to_u64(),value.height.to_u64(),value.frames.to_u64()) ?? fail invalid_work("video conversion failed")
-    } else { wire_floats(pixels) }
+    } else { h3lead.wire_floats(pixels) }
     h3net.Output { value, payload }
 }
 
@@ -168,13 +168,13 @@ priv layer Inference(slot: u32, count: u32, card: h3gpu.Device, models: str, off
         if request.shape[0] != 32 || request.shape[1] != 2 || n == 0 || n > h3net.BODY_LIMIT/6400 {
             fail invalid_work("invalid audio latent shape")
         }
-        let data = from_wire(latent)?
+        let data = h3lead.from_wire(latent)?
         let samples: Result<Vec<f32>,h3net.Remote> = std.sync.Shared.with_mutex(state, { mut held =>
             try worker_audio(mut held.media,card,offer,n,data)
         })
         let pcm = move samples?
         let value = h3wire.Samples { shape: [2,(n*800).to_u32()] }
-        h3net.Output { value, payload: wire_floats(pcm) }
+        h3net.Output { value, payload: h3lead.wire_floats(pcm) }
     }
     fn decode_video(request: h3wire.DecodeVideo, latent: [u8]) -> Vec<u8> fails { h3net.Remote } {
         let reply: Result<h3net.Output<h3wire.Frames>,h3net.Remote> = std.sync.Shared.with_mutex(state, { mut held =>

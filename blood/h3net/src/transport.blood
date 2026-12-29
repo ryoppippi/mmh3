@@ -30,23 +30,32 @@ fn read_bytes(fd: std.os.Fd, size: u64, allow_eof: bool) -> Vec<u8> needs { std.
     data.into_vec()
 }
 
-fn send(fd: std.os.Fd, kind: h3wire.Kind, request: u64, descriptor: [u8], payload: [u8], limit: u64) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+fn envelope(kind: h3wire.Kind, request: u64, descriptor: [u8], payload: [u8], limit: u64) -> Vec<u8> fails { std.Malformed } {
     check(descriptor.len() <= limit && payload.len() <= limit - descriptor.len())?
-    let head = h3wire.encode_header(h3wire.Header { kind, request, length: descriptor.len() + payload.len() })
+    h3wire.encode_header(h3wire.Header { kind, request, length: descriptor.len() + payload.len() })
+}
+
+fn send(fd: std.os.Fd, kind: h3wire.Kind, request: u64, descriptor: [u8], payload: [u8], limit: u64) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let head = envelope(kind,request,descriptor,payload,limit)?
     std.sys.Net.send(fd, head)?
     if descriptor.len() > 0 { std.sys.Net.send(fd, descriptor)? }
     if payload.len() > 0 { std.sys.Net.send(fd, payload)? }
 }
 
+fn response(bytes: [u8], kind: h3wire.Kind, request: u64, limit: u64) -> h3wire.Header fails { std.Malformed } {
+    let h = h3wire.decode_header(bytes,BODY_LIMIT)?
+    check(h.request == request)?
+    if h.kind == .Error { check(h.length <= CONTROL_LIMIT)? }
+    else { check(h.kind == kind && h.length <= limit)? }
+    h
+}
+
 fn expect_length(fd: std.os.Fd, kind: h3wire.Kind, request: u64, limit: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
-    let header = h3wire.decode_header(read_bytes(fd, h3wire.HEADER_BYTES, false)?, BODY_LIMIT)?
-    check(header.request == request)?
+    let header = response(read_bytes(fd,h3wire.HEADER_BYTES,false)?,kind,request,limit)?
     if header.kind == .Error {
-        check(header.length <= CONTROL_LIMIT)?
-        let message = std.bytes.to_str(read_bytes(fd, header.length, false)?)?
+        let message = std.bytes.to_str(read_bytes(fd,header.length,false)?)?
         fail Remote { message }
     }
-    check(header.kind == kind && header.length <= limit)?
     header.length
 }
 

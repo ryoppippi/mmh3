@@ -28,7 +28,7 @@ fn encoder_bench(root: str, r: Request)
     let weights = h3gpu.Weights.new(d,h3gpu.Files.new())
     defer h3gpu.Weights.close(move weights)
     let g = h3graph.Graph.new()
-    h3.index(mut g,h3.checkpoint(r.weights)?,weights.files.add(r.weights)?,"")?
+    h3lead.index(mut g,h3lead.checkpoint(r.weights)?,weights.files.add(r.weights)?,"")?
     let p = posterior(mut g,gradient(width,height,frames)?,true)?
     line("$width × $height, $frames frames in 256 × 256 tiles, ${p.frames} latent frames, $iterations runs")?
     let best = std.u64.MAX

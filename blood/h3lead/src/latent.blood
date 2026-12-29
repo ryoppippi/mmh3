@@ -1,4 +1,4 @@
-namespace h3
+namespace h3lead
 
 @inline(always)
 priv fn copy_two(input: [f32], mut dest: [f32], i: u64, w: u64, j: u64, width: u64) {

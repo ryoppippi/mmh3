@@ -58,8 +58,8 @@ fn text_encoder(root: str, mut r: Request)
     defer h3gpu.Files.close(move files)
     let g = h3graph.Graph.new()
     let id = files.add(r.weights)?
-    let header = h3.checkpoint(r.weights)?
-    h3.index(mut g,header,id,"model.")?
+    let header = h3lead.checkpoint(r.weights)?
+    h3lead.index(mut g,header,id,"model.")?
     let features = Vec.new<h3qwen.Picture>()
     let names = Vec.new<str>()
     let outputs = Vec.new<h3graph.Buffer>()
@@ -69,7 +69,7 @@ fn text_encoder(root: str, mut r: Request)
                 g.tensors.insert(t.name.clone(),h3graph.Tensor { shape: t.shape.clone(), dtype: t.dtype.clone(), file: id, offset: t.offset, bytes: t.length })
             }
         }
-        let table = h3.load_values(r.weights,"visual.pos_embed.weight")?
+        let table = h3lead.load_values(r.weights,"visual.pos_embed.weight")?
         if table.len() != 2304*1152 { fail problem("invalid visual position table") }
         for i in 0..grids.len() {
             let grid = grids[i]

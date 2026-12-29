@@ -102,7 +102,7 @@ fn join_mesh(mut mesh: Mesh, table: h3wire.SessionTable) needs { std.sys.Net, st
         close_peer_socket(std.mem.replace(mut mesh.peers[peer],.Some(move fd)))
     }
     for peer in rank+1..ranks {
-        let address = endpoint(addresses[peer]) ?? fail invalid_work("invalid address for rank $peer")
+        let address = h3lead.endpoint(addresses[peer]) ?? fail invalid_work("invalid address for rank $peer")
         let fd = h3net.dial_peer(address,mesh.shard.rank,mesh.token) ?? fail invalid_work("cannot reach rank $peer")
         close_peer_socket(std.mem.replace(mut mesh.peers[peer],.Some(move fd)))
     }

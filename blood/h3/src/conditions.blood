@@ -7,10 +7,10 @@ fn sound(d: h3gpu.Device, path: str, data: Vec<f32>) -> Vec<f32>
     let g = h3graph.Graph.new()
     let files = h3gpu.Files.new()
     defer h3gpu.Files.close(move files)
-    index(mut g,checkpoint(path)?,files.add(path)?,"")?
+    h3lead.index(mut g,h3lead.checkpoint(path)?,files.add(path)?,"")?
     let waveform = g.floats(2,data.len()/2,data.clone())?
     let output = h3audio.encode(mut g,waveform)?
-    audio_rows(run_one(d,files,g,Map.new(),output)?,32)?
+    h3lead.audio_rows(run_one(d,files,g,Map.new(),output)?,32)?
 }
 
 fn complete_patches(data: Vec<f32>, w: u64, h: u64) -> Vec<f32> fails { h3graph.Problem } {
@@ -42,7 +42,7 @@ fn picture_rows(d: h3gpu.Device, path: str, frames: [h3media.Picture], mut sampl
     let g = h3graph.Graph.new()
     let files = h3gpu.Files.new()
     defer h3gpu.Files.close(move files)
-    index(mut g,checkpoint(path)?,files.add(path)?,"")?
+    h3lead.index(mut g,h3lead.checkpoint(path)?,files.add(path)?,"")?
     let x = g.floats(frames.len()*w*h,3,move pixels)?
     let p = if frames.len() == 1 { h3reference.encode_picture(mut g,x,h,w)? } else { h3reference.encode_clip(mut g,x,frames.len(),h,w)? }
     let values = d.execute(files,g,Map.new(),p.outputs())?
@@ -51,10 +51,10 @@ fn picture_rows(d: h3gpu.Device, path: str, frames: [h3media.Picture], mut sampl
     let extra = noise.samples(latent.len())
     let t = h3layout.VIDEO_CONDITION_TIMESTEP
     for i in 0..latent.len() { latent[i] = t*latent[i]+(1.0-t)*extra[i] }
-    video_rows(latent,p.width/2*2,24)?
+    h3lead.video_rows(latent,p.width/2*2,24)?
 }
 
-fn Conditions.encode(mut c: Conditions, d: h3gpu.Device, o: h3cli.Options, media: Media)
+fn encode_conditions(mut c: h3lead.Conditions, d: h3gpu.Device, o: h3cli.Options, media: Media)
     needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     let edit = o.command == "image"
@@ -94,14 +94,14 @@ fn Conditions.encode(mut c: Conditions, d: h3gpu.Device, o: h3cli.Options, media
     }
 }
 
-fn conditioning(d: h3gpu.Device, mut o: h3cli.Options, root: str) -> (h3layout.GenerationShape,Vec<f32>,Conditions)
-    needs { std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, std.sys.Fs, std.sys.Process, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
+fn conditioning(d: h3gpu.Device, mut o: h3cli.Options, root: str) -> (h3layout.GenerationShape,Vec<f32>,h3lead.Conditions)
+    needs { h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, std.sys.Fs, std.sys.Process, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem, h3media.Error, h3cli.Error } {
     let media = read_media(mut o)?
-    let shape = dimensions(o)?
-    let conditions = Conditions {}
+    let shape = h3lead.dimensions(o)?
+    let conditions = h3lead.Conditions {}
     let context = multimodal(d,o,root,media,mut conditions)?
-    conditions.encode(d,o,media)?
+    encode_conditions(mut conditions,d,o,media)?
     (shape,move context,move conditions)
 }
 

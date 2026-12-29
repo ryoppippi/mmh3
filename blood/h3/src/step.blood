@@ -1,14 +1,5 @@
 namespace h3
 
-@derive(Copy)
-pub struct Step {
-    sigma: f32, next: f32, video_shift: f32 = 1.0, audio_shift: f32 = 1.0
-    dwd: bool = false, sparse: Option<h3layout.SparseMethod> = .None
-    precision: AttentionPrecision = .Fp16, windows: u64 = 1
-    rank: Option<h3wire.ShardSpan> = .None
-    fused_qkv: bool = false
-}
-
 pub struct ResultRows {
     outputs: Vec<h3graph.Buffer>
     weights: Vec<f32>
@@ -96,7 +87,7 @@ fn carried(s: h3layout.Segment, rank: Option<h3wire.ShardSpan>) -> h3layout.Segm
     h3layout.Segment { start: first-lo,end: last-lo,kind: s.kind }
 }
 
-pub fn step(mut g: h3graph.Graph, model: Model, layout: h3layout.PackedLayout, cfg: Step, text: h3graph.Buffer) -> ResultRows fails { h3graph.Problem } {
+pub fn step(mut g: h3graph.Graph, model: h3lead.Model, layout: h3layout.PackedLayout, cfg: h3lead.Step, text: h3graph.Buffer) -> ResultRows fails { h3graph.Problem } {
     if !(cfg.sigma >= 0.0 && cfg.sigma <= 1.0) || !(cfg.next >= 0.0 && cfg.next < cfg.sigma) ||
         !(cfg.video_shift > 0.0 && cfg.audio_shift > 0.0) || text.rows != layout.segment(.Text).len() || text.cols != model.width ||
         (model.audio_cols == 0) != (layout.audio_frames == 0) {

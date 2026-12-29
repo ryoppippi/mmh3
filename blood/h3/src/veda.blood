@@ -5,7 +5,7 @@ fn predictor(mut g: h3graph.Graph, mut files: h3gpu.Files, path: str, layers: u6
     let h = h3file.open(path)?
     let plans = h3veda.bundle(h.metadata, layers, heads)?
     let id = files.add(path)?
-    for t in h.tensors { register(mut g, "veda.${t.name}", t, id)? }
+    for t in h.tensors { h3lead.register(mut g, "veda.${t.name}", t, id)? }
     plans
 }
 
@@ -30,7 +30,7 @@ fn span(layout: h3layout.PackedLayout, segment: h3layout.Segment) -> Option<h3ve
     .Some(h3veda.Span { start: segment.start, grid: h3veda.Grid { t: n / area, h: area / w, w } })
 }
 
-fn veda_pass(mut g: h3graph.Graph, layout: h3layout.PackedLayout, model: Model,
+fn veda_pass(mut g: h3graph.Graph, layout: h3layout.PackedLayout, model: h3lead.Model,
     sparsity: f64, reference_sparsity: f64) -> h3veda.Pass fails { h3graph.Problem } {
     let refs = Vec.new<h3veda.Span>()
     if reference_sparsity > 0.0 {

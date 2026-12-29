@@ -31,7 +31,7 @@ fn save(o: h3cli.Options, shape: h3layout.GenerationShape, move video: Vec<f32>,
     ], metadata)?
 }
 
-fn latent(root: str, args: [str]) needs { std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
+fn latent(root: str, args: [str]) needs { h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
     fails { h3media.Error, h3cli.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
     let o = options(args)?
     resolve_latent(mut o)?

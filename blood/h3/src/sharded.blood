@@ -37,7 +37,7 @@ fn StepState.unload(mut state: StepState) needs { h3gpu.Gpu, h3gpu.Disk } {
 }
 
 fn Denoiser.clear_request(mut dit: Denoiser) {
-    dit.conditions = Conditions {}
+    dit.conditions = h3lead.Conditions {}
     dit.text = []
     dit.tokens = 0
     dit.grid = h3sampler.Schedule { video: [], audio: [] }
@@ -78,7 +78,7 @@ fn resolve_digest(models: str, dirs: [str], wanted: u64, role: str) -> ModelFile
             let path = std.path.join(base,entry.name)
             let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? continue
             if info.kind != .File { continue }
-            let (digest,version) = identify(path) ?? continue
+            let (digest,version) = h3lead.identify(path) ?? continue
             if digest == wanted { return ModelFile { role: role.clone(),path,version } }
         }
     }
@@ -138,7 +138,7 @@ fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str,
     }
     if stale { close_model(mut state.media.weights,state.model.take()) }
     if request.ranks > 1 && request.sparse.method != h3wire.DENSE { fail invalid_work("multiple ranks require dense attention") }
-    let (shape,prompt,conditions) = decode_session_inputs(request,data) ?? fail invalid_work("invalid model inputs")
+    let (shape,prompt,conditions) = h3lead.decode_session_inputs(request,data) ?? fail invalid_work("invalid model inputs")
     let (o,wanted) = session_options(models,request,shape)?
     let layout = conditions.layout(shape,request.context_shape[0].to_u64()) ?? fail invalid_work("invalid step layout")
     let m = try {
@@ -193,29 +193,15 @@ priv layer Peers(mesh: Mesh): h3gpu.Collective needs { std.sys.Net } {
     }
 }
 
-fn session_attention(s: h3wire.SparseSettings, i: u32, steps: u32, tokens: u64)
-    -> Option<h3layout.SparseMethod> fails { h3net.Remote } {
-    if !s.start_fraction.is_finite() || s.start_fraction < 0.0 || s.start_fraction > 1.0 ||
-        !s.tau.is_finite() || !s.vsa_sparsity.is_finite() || s.vsa_sparsity < 0.0 || s.vsa_sparsity > 1.0 {
-        fail invalid_work("invalid sparse settings")
-    }
-    if i.to_f32() < s.start_fraction * steps.to_f32() || tokens < s.min_tokens.to_u64() { return .None }
-    match s.method {
-        h3wire.SOL => .Some(.Sol { tau: s.tau })
-        h3wire.VSA => .Some(.Vsa { sparsity: s.vsa_sparsity })
-        _ => .None
-    }
-}
-
 fn do_step(s: ActiveStep, mut m: ResidentModel, mut weights: h3gpu.Weights, d: h3gpu.Device, step: h3wire.StepShard, data: [u8]) -> h3net.Output<h3wire.VelocityPart>
     needs { std.sys.Net, h3gpu.Gpu, h3gpu.Reader } fails { h3net.Remote } {
     if !step.sigma.is_finite() || step.sigma < 0.0 || step.sigma > 1.0 || step.step >= s.steps { fail invalid_work("out of range sampler step") }
     let split = 24*s.shape.latent_frames*(s.shape.height/16)*(s.shape.width/16)*4
     if data.len() != split + s.shape.audio_frames*64*4 { fail invalid_work("wrong number of latent bytes") }
-    let samples = Samples { video: from_wire(data[0..split])?, audio: from_wire(data[split..])?, features: [] }
-    let cfg = Step { sigma: step.sigma, next: 0.0, video_shift: s.video_shift, audio_shift: s.audio_shift, precision: if d.fast { .Fp16 } else { .Fp32 },
-        sparse: session_attention(s.sparse,step.step,s.steps,s.layout.len())? }
-    let tr = Trajectory { seed: 0, rng: h3sampler.NormalSampler.new(0), samples: move samples }
+    let samples = h3lead.Samples { video: h3lead.from_wire(data[0..split])?, audio: h3lead.from_wire(data[split..])?, features: [] }
+    let cfg = h3lead.Step { sigma: step.sigma, next: 0.0, video_shift: s.video_shift, audio_shift: s.audio_shift, precision: if d.fast { .Fp16 } else { .Fp32 },
+        sparse: h3lead.session_attention(s.sparse,step.step,s.steps,s.layout.len())? }
+    let tr = h3lead.Trajectory { seed: 0, rng: h3sampler.NormalSampler.new(0), samples: move samples }
     if !s.whole { cfg.rank = .Some(s.span) }
     let (rows,outputs) = provide { Peers(s.mesh) } {
         try {
