@@ -98,7 +98,8 @@ fn worker_video(mut media: MediaCache, d: h3gpu.Device, offers: [Offer], r: h3wi
     let latent = h3lead.from_wire(data)?
     verify_decoder(mut media,offer,.VideoVae)?
     let g = h3graph.Graph.new()
-    let pixels = try {
+    let value = h3wire.Frames { frames: count.to_u32(),height: (h*16).to_u32(),width: (w*16).to_u32() }
+    let payload = try {
         let x = g.floats(24,frames*h*w,move latent)?
         let precision = vae_precision(d, d.fast, d.fast)
         let (i,output) = media.plan(offer.path,.VideoVae,.Some(offer.version),{ header,id =>
@@ -111,7 +112,12 @@ fn worker_video(mut media: MediaCache, d: h3gpu.Device, offers: [Offer], r: h3wi
                 }
             }
         })?
-        media.run(d,i,g,Map.new(),output)?
+        if whole {
+            media.yuv(d,i,mut g,output,w*16,h*16,count)?
+        } else {
+            let canvas = media.run(d,i,g,Map.new(),output)?
+            h3lead.wire_floats(canvas)
+        }
     } catch {
         h3graph.Problem { .. } => {
             verify_decoder(mut media,offer,.VideoVae)?
@@ -120,19 +126,8 @@ fn worker_video(mut media: MediaCache, d: h3gpu.Device, offers: [Offer], r: h3wi
         std.sys.IoError { .. } => fail invalid_work("video checkpoint unavailable"),
         std.Malformed { .. } => fail invalid_work("invalid video checkpoint"),
     }
-    let value = h3wire.Frames { frames: count.to_u32(),height: (h*16).to_u32(),width: (w*16).to_u32() }
-    worker_frames(mut media,offer,value,pixels,whole)?
-}
-
-fn worker_frames(mut media: MediaCache, offer: Offer, value: h3wire.Frames, pixels: [f32], whole: bool)
-    -> h3net.Output<h3wire.Frames> needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk } fails { h3net.Remote } {
     verify_decoder(mut media,offer,.VideoVae)?
-    let payload = if whole {
-        // A failed first response never starts the idle timer.
-        errdefer media.forget_source(.VideoVae,offer.path)
-        h3media.yuv420(pixels,value.width.to_u64(),value.height.to_u64(),value.frames.to_u64()) ?? fail invalid_work("video conversion failed")
-    } else { h3lead.wire_floats(pixels) }
-    h3net.Output { value, payload }
+    h3net.Output { value, payload: move payload }
 }
 
 priv layer Inference(slot: u32, count: u32, card: h3gpu.Device, models: str, offers: [Offer], steps: bool, speed: Option<h3wire.Speed>, process: u64, token: str, address: std.sys.SocketAddr,
