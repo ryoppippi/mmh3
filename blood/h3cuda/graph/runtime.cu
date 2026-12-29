@@ -231,8 +231,8 @@ int mmh3_gpu_dispatch(Context *ctx, const char *name, Buffer *const *buffers, si
             for (size_t i = 0; i < n; ++i)
                 sizes[i] = buffers[i]->bytes;
             if (sparse)
-                return status(launch_sparse(ctx->int8_fp8, name, b, sizes, n, p, words, count, group, groups,
-                                            ctx->stream),
+                return status(launch_sparse(ctx->int8_fp8, name, b, sizes, n, p, words, count,
+                                            group, groups, ctx->stream),
                               name);
             if (quantized)
                 return status(launch_int8_fp8(ctx->int8_fp8, b, sizes, n, p, words, count, group,
