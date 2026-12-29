@@ -3,8 +3,8 @@
 #include "attention_workspace.cuh"
 #include <cstddef>
 
-inline bool quantized_workspace(void *data, size_t bytes, size_t tokens, size_t heads, size_t blocks,
-                                Mmh3QuantizedWorkspace &workspace) {
+inline bool quantized_workspace(void *data, size_t bytes, size_t tokens, size_t heads,
+                                size_t blocks, Mmh3QuantizedWorkspace &workspace) {
     const size_t elements = tokens * heads * 128, scales = blocks * heads;
     const size_t values = scales * 64 * 128;
     if (bytes != 2 * elements + values + sizeof(float) * (3 * scales + heads))
