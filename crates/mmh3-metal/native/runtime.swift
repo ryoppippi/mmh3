@@ -458,10 +458,24 @@ func metalName(_ pointer: UnsafeMutableRawPointer) -> UnsafePointer<CChar> {
 
 @_cdecl("mmh3_metal_synchronize")
 func metalSynchronize(_ pointer: UnsafeMutableRawPointer) -> Int32 {
+    submit(pointer, wait: true)
+}
+
+@_cdecl("mmh3_metal_submit")
+func metalSubmit(_ pointer: UnsafeMutableRawPointer) -> Int32 {
+    submit(pointer, wait: false)
+}
+
+private func submit(_ pointer: UnsafeMutableRawPointer, wait: Bool) -> Int32 {
     autoreleasepool {
         locked(pointer) { ctx in
             do {
-                try ctx.synchronize()
+                if wait {
+                    try ctx.synchronize()
+                } else {
+                    try ctx.flush(leaving: ctx.inFlightLimit)
+                    try ctx.reapCompleted()
+                }
                 return 0
             } catch {
                 return fail(error)
