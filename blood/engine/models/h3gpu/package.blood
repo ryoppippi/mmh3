@@ -3,7 +3,7 @@ Package {
     entry: "h3gpu.probe.main"
     deps: [Dep { name: "h3graph" }]
     ffi: Ffi {
-        symbols: ["mmh3_gpu_*", "open", "pread", "close"]
+        symbols: ["mmh3_gpu_*", "mmh3_bench_mma_peak", "mmh3_bench_memory_copy", "open", "pread", "close"]
         macos: Link {
             libs: ["mmh3gpu"]
             lib_dirs: ["lib"]

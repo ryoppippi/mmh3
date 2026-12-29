@@ -36,6 +36,8 @@ Checks report cosine similarity, relative L2, maximum absolute error and scale o
 
 `encoder` uses a moving RGB gradient and the reference encoder's fixed 256-pixel tiles. It times execution and posterior transfers with the same weight cache across iterations. The first run includes loading weights.
 
-`attention`, `vsa`, `gemm` and `memory` measure whole graph submissions, including allocations, uploads and synchronisation. These numbers cannot be compared directly with CUDA event timings. VSA supports `fp16`, `int8-fp16` and `fp32`. GEMM measures the four DiT projection shapes using FP32. Memory measures the copy kernel. The graph exposes no cuBLASLt candidate search, cudaMemcpy comparison, register-only MMA benchmark or CUDA shard exchange check.
+`attention`, `vsa`, `gemm` and Metal `memory` measure whole graph submissions, including allocations, uploads and synchronisation. These numbers cannot be compared directly with CUDA event timings. VSA supports `fp16`, `int8-fp16` and `fp32`. GEMM measures the four DiT projection shapes using FP32. Metal measures the copy kernel only. The graph exposes no cuBLASLt candidate search or CUDA shard exchange check.
+
+On CUDA, `bench memory [--megabytes 2048] [--iterations 20]` uses CUDA events to compare a vectorised copy kernel with device-to-device `cudaMemcpy`, counting reads and writes. It allocates two buffers of the requested size. `bench mma [--iterations 4096]` measures register-only throughput for eight independent chains per warp. Build with `CUDA_ARCH=sm_89` or newer on compatible hardware for the two FP8 forms. The default `sm_80` target runs BF16, FP16 and INT8.
 
 Run `blood test h3tools --timeout 180` from the Blood workspace with the native runtime archive present. The tests use synthetic tensors and temporary files. Actual model accuracy and performance require separate hardware runs.

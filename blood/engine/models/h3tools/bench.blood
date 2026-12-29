@@ -22,7 +22,7 @@ fn encoder_bench(root: str, r: Request)
     let width = r.number("width",1344)?
     let height = r.number("height",768)?
     let frames = r.number("frames",124)?
-    let iterations = r.number("iterations",1)?
+    let iterations = r.iterations
     let d = h3.device(root)?
     defer h3gpu.Device.close(move d)
     let weights = h3gpu.Weights.new(d,h3gpu.Files.new())
@@ -58,12 +58,74 @@ fn synthetic(mut g: h3graph.Graph, rows: u64, cols: u64, seed: u64) -> h3graph.B
     g.floats(rows,cols,rng.samples(rows*cols))?
 }
 
+fn native_bench(r: Request, backend: u32) -> bool fails { h3graph.Problem } {
+    if backend == 2 {
+        if r.iterations > 2147483647 { fail problem("iterations exceed the CUDA int range") }
+        return true
+    }
+    if r.mode == "mma" { fail problem("bench mma requires CUDA") }
+    if r.megabytes > 4095 { fail problem("copy_bytes requires 1 to 4095 MiB") }
+    false
+}
+
+fn bench_error(status: i32, buf: [u8]) -> h3graph.Problem {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    if n == 0 { return problem("CUDA benchmark failed ($status)") }
+    problem(std.text.from_utf8_slice(buf[0..n]) ?? "invalid CUDA benchmark error")
+}
+
+fn rate(x: f32) -> str fails { h3graph.Problem } {
+    if !x.is_finite() || x <= 0.0 { fail problem("invalid CUDA throughput") }
+    std.text.fmt_f32_fixed_ties_even(x,1)
+}
+
+fn mma_result(kind: u64, status: i32, throughput: f32, error: [u8]) -> str fails { h3graph.Problem } {
+    if status == -1 && (kind == 3 || kind == 4) {
+        let detail = bench_error(status,error).message
+        return "unavailable ($detail)"
+    }
+    if status != 0 { fail bench_error(status,error) }
+    let result = ""
+    std.text.push_pad_start(mut result,rate(throughput)?,7,std.text.Char(32))
+    "$result T/s"
+}
+
+fn cuda_bench(r: Request) needs { h3gpu.Gpu, std.sys.Stdio } fails { h3graph.Problem, std.sys.IoError } {
+    let iterations = r.iterations.to_i32()
+    let result: [f32; 1] = [0.0]
+    let error = Vec.filled<u8>(256,0)
+    let capacity = error.len()
+    if r.mode == "memory" {
+        let mb = r.megabytes
+        let memcpy: [f32; 1] = [0.0]
+        let status = h3gpu.Gpu.memory_copy(mb*1048576,iterations,mut result,mut memcpy,mut error,capacity)
+        if status != 0 { fail bench_error(status,error) }
+        line("device copy of $mb MiB, $iterations runs (read + write)")?
+        line("  copy kernel  ${rate(result[0])?} GB/s")?
+        line("  cudaMemcpy   ${rate(memcpy[0])?} GB/s")?
+        return
+    }
+    let names: Vec<str> = ["m16n8k16 bf16 → f32","m16n8k16 f16 → f16","m16n8k32 s8 → s32",
+                           "m16n8k32 e4m3 → f32","m16n8k32 e4m3 → f16"]
+    line("register-only mma.sync throughput, $iterations iterations of 8 independent chains per warp")?
+    for kind in 0..names.len() {
+        error[0] = 0
+        result[0] = 0.0
+        let status = h3gpu.Gpu.mma_peak(kind.to_i32(),iterations,mut result,mut error,capacity)
+        let value = mma_result(kind,status,result[0],error)?
+        let row = "  "
+        std.text.push_pad_end(mut row,names[kind],22,std.text.Char(32))
+        line("$row $value")?
+    }
+}
+
 fn graph_bench(root: str, r: Request)
     needs { std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     let tokens = r.number("tokens",38710)?
     let heads = r.number("heads",56)?
-    let iterations = r.number("iterations",if r.mode == "attention" { 3 } else if r.mode == "memory" { 20 } else { 10 })?
+    let iterations = r.iterations
     if heads == 0 || heads > 4294967295/384 { fail problem("invalid head count") }
     let cols = heads*128
     let d = h3.device(root)?
@@ -84,8 +146,7 @@ fn graph_bench(root: str, r: Request)
     }
     let g = h3graph.Graph.new()
     if r.mode == "memory" {
-        let mb = r.number("megabytes",2048)?
-        if mb == 0 || mb > 4095 { fail problem("copy_bytes requires 1 to 4095 MiB") }
+        let mb = r.megabytes
         let bytes = mb*1048576
         let x = g.floats(1,bytes/4,Vec.filled<f32>(bytes/4,1.0))?
         let y = g.empty(1,bytes/4)?

@@ -1,6 +1,6 @@
 namespace h3tools
 
-const USAGE: str = "usage:\n  mmh3-tools inspect <file.safetensors> [--all]\n  mmh3-tools device\n  mmh3-tools latent (--prompt TEXT | --prompt-file FILE | --context FILE) --out FILE [--models DIR] [generate options]\n  mmh3-tools check video-vae|audio-vae|keyframes|clips|sounds|text-encoder|sample|dit --golden PATH [--models DIR | --weights FILE]\n  mmh3-tools bench encoder [--models DIR | --weights FILE] [--width N --height N --frames N --iterations N]\n  mmh3-tools bench attention|vsa|memory|gemm [options]"
+const USAGE: str = "usage:\n  mmh3-tools inspect <file.safetensors> [--all]\n  mmh3-tools device\n  mmh3-tools latent (--prompt TEXT | --prompt-file FILE | --context FILE) --out FILE [--models DIR] [generate options]\n  mmh3-tools check video-vae|audio-vae|keyframes|clips|sounds|text-encoder|sample|dit --golden PATH [--models DIR | --weights FILE]\n  mmh3-tools bench encoder [--models DIR | --weights FILE] [--width N --height N --frames N --iterations N]\n  mmh3-tools bench attention|vsa|memory|mma|gemm [options]"
 
 fn device(root: str) needs { std.sys.Fs, std.sys.Stdio, h3gpu.Gpu } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     let d = h3.device(root)?

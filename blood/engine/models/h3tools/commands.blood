@@ -2,6 +2,7 @@ namespace h3tools
 
 struct Request {
     mode: str, values: Map<str,str> = Map.new<str,str>(), dir: str = "", weights: str = ""
+    iterations: u64 = 1, megabytes: u64 = 2048
     options: h3cli.Options
 }
 
@@ -16,8 +17,7 @@ fn request(command: str, args: [str]) -> Request fails { h3graph.Problem, h3cli.
     let bench = command == "bench"
     if bench {
         match mode {
-            "encoder" | "attention" | "vsa" | "memory" | "gemm" => ()
-            "mma" => fail problem("bench $mode needs the CUDA microbenchmark kernels unavailable through the Blood graph")
+            "encoder" | "attention" | "vsa" | "memory" | "gemm" | "mma" => ()
             _ => fail problem(USAGE)
         }
     } else {
@@ -68,7 +68,23 @@ fn request(command: str, args: [str]) -> Request fails { h3graph.Problem, h3cli.
     let dir = if bench { "" } else { values.get("golden") ?? fail problem("missing --golden") }
     let r = Request { mode: mode.clone(), dir, values: move values, options: h3cli.parse("generate",common)? }
     if mode == "encoder" && r.number("tile-size",256)? != 256 { fail problem("h3reference requires --tile-size 256") }
-    if bench && r.number("iterations",1)? == 0 { fail problem("iterations must be positive") }
+    if bench {
+        let runs: u64 = match mode {
+            "mma" => 4096
+            "memory" => 20
+            "encoder" => 1
+            "attention" => 3
+            _ => 10
+        }
+        r.iterations = r.number("iterations",runs)?
+        if r.iterations == 0 { fail problem("iterations must be positive") }
+        if mode == "memory" {
+            r.megabytes = r.number("megabytes",r.megabytes)?
+            if r.megabytes == 0 || r.megabytes > std.u64.MAX/2/1048576 {
+                fail problem("invalid copy size for two buffers")
+            }
+        }
+    }
     r
 }
 
@@ -94,7 +110,11 @@ fn run_tool(root: str, command: str, args: [str])
     match r.mode {
         "sample" | "dit" => diffusion(root,mut r)?
         "text-encoder" => text_encoder(root,mut r)?
-        "attention" | "memory" | "gemm" | "vsa" => graph_bench(root,r)?
+        "mma" | "memory" => {
+            if native_bench(r,h3gpu.Gpu.backend())? { cuda_bench(r)? }
+            else { graph_bench(root,r)? }
+        }
+        "attention" | "gemm" | "vsa" => graph_bench(root,r)?
         _ => {
             let audio = r.mode == "sounds" || r.mode == "audio-vae"
             r.resolve(if audio { "audio-vae" } else { "video-vae" })?

@@ -4,6 +4,15 @@ import Metal
 @_cdecl("mmh3_gpu_backend")
 public func gpuBackend() -> UInt32 { 1 }
 
+@_cdecl("mmh3_bench_mma_peak")
+public func gpuMmaPeak(_: Int32, _: Int32, _: UnsafeMutablePointer<Float>,
+                       _: UnsafeMutablePointer<CChar>, _: UInt) -> Int32 { -1 }
+
+@_cdecl("mmh3_bench_memory_copy")
+public func gpuMemoryCopy(_: UInt, _: Int32, _: UnsafeMutablePointer<Float>,
+                          _: UnsafeMutablePointer<Float>, _: UnsafeMutablePointer<CChar>,
+                          _: UInt) -> Int32 { -1 }
+
 @_cdecl("mmh3_gpu_create")
 public func gpuCreate(_ source: UnsafePointer<CChar>, _ tensorSource: UnsafePointer<CChar>)
     -> UnsafeMutableRawPointer?

@@ -69,7 +69,8 @@ else
 export LIBRARY_PATH := $(CUDA_HOME)/lib64:$(LIBRARY_PATH)
 NVFLAGS := -std=c++17 -O2 -arch=$(CUDA_ARCH) -Xcompiler=-fPIC
 OBJ := $(OUT)/$(CUDA_ARCH)
-OBJECTS := $(addprefix $(OBJ)/,runtime.o ops.o attention.o gemm.o video.o)
+BENCH := ../crates/mmh3-cuda/kernels
+OBJECTS := $(addprefix $(OBJ)/,runtime.o ops.o attention.o gemm.o video.o bench_memory.o mma_peak.o)
 
 $(OBJ):
 	mkdir -p "$@"
@@ -85,6 +86,9 @@ $(OBJ)/attention.o: $(CUDA)/attention/attention.cu | $(OBJ)
 
 $(OBJ)/gemm.o: $(CUDA)/gemm/gemm.cu | $(OBJ)
 	$(NVCC) $(NVFLAGS) -c "$<" -o "$@"
+
+$(OBJ)/bench_memory.o $(OBJ)/mma_peak.o: $(OBJ)/%.o: $(BENCH)/%.cu $(BENCH)/bench_common.cuh | $(OBJ)
+	$(NVCC) $(filter-out -O2,$(NVFLAGS)) -O3 -lineinfo -c "$<" -o "$@"
 
 $(OBJ)/%.o: $(CUDA)/%.cu $(CUDA)/launch.h $(CUDA)/video.h | $(OBJ)
 	$(NVCC) $(NVFLAGS) -c "$<" -o "$@"
