@@ -186,6 +186,18 @@ and reference input, and the tokeniser and encoder files. A longer local prompt 
 Explicit context input, context saving and requests to remote encoders skip this cache.
 `--idle-unload` clears all entries.
 
+By default the server streams the text encoder weights. On Metal, set
+`MMH3_STREAM_TEXT_ENCODER=0` to reuse the language layers across different
+local prompts. The INT8 encoder can add about 23 GiB per server slot.
+Sharing memory with other applications can make generation slower even
+when the server reads fewer bytes.
+
+The server reserves room for the denoiser, its patches and existing decoders
+first. It streams the layers if the complete set would exceed the estimated
+working set. It never retains individual token rows or vision weights.
+A checkpoint change, idle unload or memory pressure can release the layers.
+A non-zero `--vram-budget`, remote generation and CUDA always stream them.
+
 On Metal, the server can reuse the part of a local prompt through its last picture
 when the instruction changes. This skips the vision tower and the corresponding
 language tokens. It checks the fitted pictures in order, their token spans, IDs and

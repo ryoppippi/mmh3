@@ -1,6 +1,16 @@
 namespace h3
 
-fn sound(d: h3gpu.Device, path: str, data: Vec<f32>) -> Vec<f32>
+fn reference_graph(d: h3gpu.Device, mut weights: h3gpu.Weights, mut prefix: Option<PicturePrefix>,
+    files: h3gpu.Files, g: h3graph.Graph, outputs: [h3graph.Buffer]) -> Vec<Vec<f32>>
+    needs { h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
+    weights.alongside_reclaiming(d,files,g,Map.new(),outputs,{ =>
+        if prefix.is_none() { return false }
+        close_prefix(prefix.take())
+        true
+    })?
+}
+
+fn sound(d: h3gpu.Device, mut weights: h3gpu.Weights, mut prefix: Option<PicturePrefix>, path: str, data: Vec<f32>) -> Vec<f32>
     needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     if data.is_empty() || data.len() % 2 != 0 { fail h3graph.Problem { message: "expected stereo reference samples" } }
@@ -10,7 +20,7 @@ fn sound(d: h3gpu.Device, path: str, data: Vec<f32>) -> Vec<f32>
     h3lead.index(mut g,h3lead.checkpoint(path)?,files.add(path)?,"")?
     let waveform = g.floats(2,data.len()/2,data.clone())?
     let output = h3audio.encode(mut g,waveform)?
-    h3lead.audio_rows(run_one(d,files,g,Map.new(),output)?,32)?
+    h3lead.audio_rows(reference_graph(d,mut weights,mut prefix,files,g,[output])?[0],32)?
 }
 
 fn complete_patches(data: Vec<f32>, w: u64, h: u64) -> Vec<f32> fails { h3graph.Problem } {
@@ -28,7 +38,7 @@ fn complete_patches(data: Vec<f32>, w: u64, h: u64) -> Vec<f32> fails { h3graph.
     cropped
 }
 
-fn picture_rows(d: h3gpu.Device, path: str, frames: [h3media.Picture], mut sampler: h3sampler.NormalSampler, mut noise: h3sampler.NormalSampler) -> Vec<f32>
+fn picture_rows(d: h3gpu.Device, mut weights: h3gpu.Weights, mut prefix: Option<PicturePrefix>, path: str, frames: [h3media.Picture], mut sampler: h3sampler.NormalSampler, mut noise: h3sampler.NormalSampler) -> Vec<f32>
     needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     if frames.len() == 0 { fail h3graph.Problem { message: "no pictures to encode" } }
@@ -45,7 +55,7 @@ fn picture_rows(d: h3gpu.Device, path: str, frames: [h3media.Picture], mut sampl
     h3lead.index(mut g,h3lead.checkpoint(path)?,files.add(path)?,"")?
     let x = g.floats(frames.len()*w*h,3,move pixels)?
     let p = if frames.len() == 1 { h3reference.encode_picture(mut g,x,h,w)? } else { h3reference.encode_clip(mut g,x,frames.len(),h,w)? }
-    let values = d.execute(files,g,Map.new(),p.outputs())?
+    let values = reference_graph(d,mut weights,mut prefix,files,g,p.outputs())?
     let latent = p.latent(values,sampler.samples(p.mean.len()))?
     if p.width % 2 != 0 || p.height % 2 != 0 { latent = complete_patches(latent,p.width,p.height)? }
     let extra = noise.samples(latent.len())
@@ -54,7 +64,7 @@ fn picture_rows(d: h3gpu.Device, path: str, frames: [h3media.Picture], mut sampl
     h3lead.video_rows(latent,p.width/2*2,24)?
 }
 
-fn encode_conditions(mut c: h3lead.Conditions, d: h3gpu.Device, o: h3cli.Options, media: Media)
+fn encode_conditions(mut c: h3lead.Conditions, d: h3gpu.Device, mut weights: h3gpu.Weights, mut prefix: Option<PicturePrefix>, o: h3cli.Options, media: Media)
     needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     let edit = o.command == "image"
@@ -64,7 +74,7 @@ fn encode_conditions(mut c: h3lead.Conditions, d: h3gpu.Device, o: h3cli.Options
     for i in 0..media.pictures.len() {
         let p = media.pictures[i]
         if !edit { posterior = h3sampler.NormalSampler.new(42) }
-        let data = picture_rows(d,path,media.pictures[i..i+1],mut posterior,mut noise)?
+        let data = picture_rows(d,mut weights,mut prefix,path,media.pictures[i..i+1],mut posterior,mut noise)?
         c.rows.push(move data)
         if !media.frame_indices.is_empty() {
             c.keyframes.push(h3layout.KeyframeShape { frame_index: media.frame_indices[i], latent_frames: 1, audio_frames: 0 })
@@ -76,19 +86,19 @@ fn encode_conditions(mut c: h3lead.Conditions, d: h3gpu.Device, o: h3cli.Options
     for clip in media.clips {
         let audio_frames: u64 = 0
         if clip.sound is .Some(wave) {
-            let data = sound(d,o.audio_vae,wave)?
+            let data = sound(d,mut weights,mut prefix,o.audio_vae,wave)?
             audio_frames = data.len()/64
             c.rows.push(move data)
         }
         let p = clip.frames[0]
         posterior = h3sampler.NormalSampler.new(42)
-        let data = picture_rows(d,path,clip.frames,mut posterior,mut clip_noise)?
+        let data = picture_rows(d,mut weights,mut prefix,path,clip.frames,mut posterior,mut clip_noise)?
         c.rows.push(move data)
         c.references.push(.Video { latent_frames: h3reference.latent_frames(clip.frames.len()),
             latent_height: p.height/16, latent_width: p.width/16, audio_frames })
     }
     for waveform in media.sounds {
-        let data = sound(d,o.audio_vae,waveform)?
+        let data = sound(d,mut weights,mut prefix,o.audio_vae,waveform)?
         c.references.push(.Audio { audio_frames: data.len()/64 })
         c.rows.push(move data)
     }
@@ -102,8 +112,10 @@ fn conditioning(d: h3gpu.Device, mut o: h3cli.Options, root: str) -> (h3layout.G
     let conditions = h3lead.Conditions {}
     let prefix: Option<PicturePrefix> = .None
     defer close_prefix(move prefix)
-    let context = multimodal(d,o,root,media,mut conditions,.None,mut prefix)?
-    encode_conditions(mut conditions,d,o,media)?
+    let m = MediaCache.new(d,false)
+    defer MediaCache.close(move m)
+    let context = multimodal(d,mut m,o,root,media,mut conditions,.None,mut prefix)?
+    encode_conditions(mut conditions,d,mut m.weights,mut prefix,o,media)?
     (shape,move context,move conditions)
 }
 
