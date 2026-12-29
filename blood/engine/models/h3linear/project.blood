@@ -82,20 +82,31 @@ pub fn prepacked(mut g: h3graph.Graph, p: Packed, name: str, gated: bool) -> h3g
     packed_projection(mut g, p, name, w, gated)?
 }
 
-// The fused kernel loads whole tiles without bounds checks and only has 128-wide heads.
-// This check appends nothing, so an ineligible caller can take the separate path.
-priv fn qkv_fits(g: h3graph.Graph, m: u64, k: u64, name: str, heads: u64, q_norm: h3graph.Buffer,
+// Both kernels load whole tiles. Leave the graph untouched if we need the separate path.
+priv fn qkv_fits(g: h3graph.Graph, m: u64, k: u64, name: str, layout: QkvLayout, heads: u64, q_norm: h3graph.Buffer,
     k_norm: h3graph.Buffer, angles: Option<h3graph.Buffer>) -> bool fails { h3graph.Problem } {
-    if heads == 0 || heads > 2147483647 / 384 || m < 64 || k == 0 || k % 256 != 0 || !int8_fits(k) ||
-        m > 2147483647 / k || m > 2147483647 / (heads * 128) || heads * 384 > 2147483647 / k ||
-        q_norm.len() != 128 || k_norm.len() != 128 || q_norm.bytes != 512 || k_norm.bytes != 512 { return false }
+    let dim = layout.dim()
+    if heads == 0 || heads > 2147483647 / (3 * dim) || m < 64 || k == 0 || k % 256 != 0 || !int8_fits(k) { return false }
+    let width = heads * dim
+    // The unfused DWD projection falls back to FP32 when the combined output exceeds signed indexing.
+    let stride = if layout == .Interleaved64 { 3 * width } else { width }
+    if width % 128 != 0 || m > 2147483647 / k || m > 2147483647 / stride || 3 * width > 2147483647 / k ||
+        q_norm.len() != dim || k_norm.len() != dim || q_norm.bytes != dim * 4 || k_norm.bytes != dim * 4 { return false }
     if angles is .Some(a) {
-        if a.rows != m || a.cols * 2 > 128 || a.bytes != a.len() * 4 { return false }
+        if a.rows != m || a.cols > dim / 2 || a.bytes != a.len() * 4 { return false }
     }
     let key = "${name}.weight"
     if g.kind(key)? != "I8" { return false }
     let shape = g.shape(key)?
-    shape.len() == 2 && shape[0] == heads * 384 && shape[1] == k && g.spec(key)?.bytes == heads * 384 * k
+    shape.len() == 2 && shape[0] == 3 * width && shape[1] == k && g.spec(key)?.bytes == 3 * width * k
+}
+
+priv fn finish_qkv(mut g: h3graph.Graph, p: Packed, name: str, layout: QkvLayout, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
+    -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
+    let w = g.weight("${name}.weight")?
+    let f = packed_finish(mut g, p, name, w)?
+    .Some(qkv_product(mut g, p, w, f, layout, heads, q_norm, k_norm, epsilon, angles)?)
 }
 
 /// Q, K and V as normalised and rotated [rows, heads * 128] FP16 matrices from one dispatch, or
@@ -104,19 +115,30 @@ priv fn qkv_fits(g: h3graph.Graph, m: u64, k: u64, name: str, heads: u64, q_norm
 pub fn prepacked_qkv(mut g: h3graph.Graph, p: Packed, name: str, heads: u64, q_norm: h3graph.Buffer,
     k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
     -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
-    if p.precision != .Int8 || !qkv_fits(g, p.values.rows, p.values.cols, name, heads, q_norm, k_norm, angles)? { return .None }
-    let w = g.weight("${name}.weight")?
-    let f = packed_finish(mut g, p, name, w)?
-    .Some(qkv_product(mut g, p, w, f, heads, q_norm, k_norm, epsilon, angles)?)
+    if p.precision != .Int8 || !qkv_fits(g, p.values.rows, p.values.cols, name, .Planar128, heads, q_norm, k_norm, angles)? { return .None }
+    finish_qkv(mut g, p, name, .Planar128, heads, q_norm, k_norm, epsilon, angles)?
+}
+
+priv fn plain_qkv(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, layout: QkvLayout, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
+    -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
+    if x.bytes != x.len() * 4 || !qkv_fits(g, x.rows, x.cols, name, layout, heads, q_norm, k_norm, angles)? { return .None }
+    let p = pack(mut g, x, .Int8)?
+    finish_qkv(mut g, p, name, layout, heads, q_norm, k_norm, epsilon, angles)?
 }
 
 /// `prepacked_qkv` for rows that have not been packed yet.
 pub fn project_qkv(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, heads: u64, q_norm: h3graph.Buffer,
     k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
     -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
-    if x.bytes != x.len() * 4 || !qkv_fits(g, x.rows, x.cols, name, heads, q_norm, k_norm, angles)? { return .None }
-    let p = pack(mut g, x, .Int8)?
-    prepacked_qkv(mut g, p, name, heads, q_norm, k_norm, epsilon, angles)?
+    plain_qkv(mut g, x, name, .Planar128, heads, q_norm, k_norm, epsilon, angles)?
+}
+
+/// As project_qkv for weights arranged as [heads, 3, 64]. Requires mpp_int8_qkv_per_head_64.
+pub fn project_interleaved_qkv(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
+    -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
+    plain_qkv(mut g, x, name, .Interleaved64, heads, q_norm, k_norm, epsilon, angles)?
 }
 
 pub fn project(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, precision: Precision, gated: bool) -> h3graph.Buffer fails { h3graph.Problem } {

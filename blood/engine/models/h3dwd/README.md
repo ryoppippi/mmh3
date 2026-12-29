@@ -16,6 +16,8 @@ let rgb = h3dwd.decode(mut g, features, 7, 1, 2, .MpsFp16, false)?
 
 Select linear precision and 64-wide half attention according to device support. The first call targets tensor-capable hardware. The second uses MPS and float attention. Buffer element counts must fit u32.
 
+On Metal, `decode_using` accepts `h3dwd.Precision { linear: .Int8, half_attention: true, fused_qkv: true }` when the device provides `mpp_int8_qkv_per_head_64`. This lets the projection write the three FP16 attention inputs directly. Short sequences and shapes that need an FP32 projection keep the separate path. The portable `decode` entry point leaves this optimisation disabled.
+
 Output is clamped FP32 RGB in [channel, frame, y, x] order, stored as three rows with x varying fastest. Each spatial dimension grows by 32. Each group of up to five time steps emits one frame for its first step and four per remaining step, giving `4 * time - 3 * ceil(time / 5)` frames. Both examples produce [3, 22, 32, 64].
 
 The tests use shapes, dtypes and byte counts from the 169 DWD entries in the pi-H3 two-step patch header. They inspect graph construction without loading weights or running Metal. GPU numerical parity requires a separate reference run.

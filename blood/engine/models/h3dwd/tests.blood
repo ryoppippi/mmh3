@@ -65,6 +65,33 @@ test "partial block projections write planar RGB in sequence" {
     }
 }
 
+test "only eligible DWD rows and backends fuse interleaved attention inputs" {
+    for (width, linear, half, supported, expected) in [
+        (15u64, h3linear.Precision.Int8, true, true, 8u64),
+        (14, .Int8, true, true, 0),
+        (15, .Int8, true, false, 0),
+        (15, .Int8, false, true, 0),
+        (15, .Fp16, true, true, 0),
+    ] {
+        let g = fixture()
+        let features = g.input("features", width, 5376)?
+        let _ = decode_using(mut g, features, 1, 1, width, Precision { linear, half_attention: half, fused_qkv: supported })?
+        let fused = 0u64
+        let separate = 0u64
+        for op in g.ops {
+            if op is .Kernel { name, params, count, groups, .. } {
+                if name == "mpp_int8_qkv_per_head_64" {
+                    assert groups && count == 48
+                    assert params == [65, 16, 2048, 3, 0, 4, 24, 925353388]
+                    fused += 1
+                }
+                if name == "attention_inputs" { separate += 1 }
+            }
+        }
+        assert fused == expected && separate == 8 - expected
+    }
+}
+
 test "shifted windows include both native blocks and zero global angles" {
     let grid = Grid { time: 7, height: 2, width: 2 }
     let groups = windows(grid, 2, 8)
