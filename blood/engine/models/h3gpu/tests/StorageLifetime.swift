@@ -6,7 +6,14 @@ private enum StorageLifetime {
     static func main() {
         // A long-lived worker can keep the outer pool until the process exits.
         autoreleasepool {
-            let device = gpuCreate("#include <metal_stdlib>\nkernel void noop() {}", "")!
+            precondition(gpuCount() == 1)
+            precondition(gpuCreate(1, "", "") == nil)
+            var name = [CChar](repeating: 0, count: 256)
+            precondition(gpuName(0, &name, 256) > 0)
+            precondition(gpuName(1, &name, 256) == -1)
+            var counts = [UInt64](repeating: 0, count: 2)
+            precondition(gpuMemory(1, &counts) == -1)
+            let device = gpuCreate(0, "#include <metal_stdlib>\nkernel void noop() {}", "")!
             var caps = [UInt64](repeating: 0, count: 2)
             gpuPoolLimits(device, &caps)
             precondition(caps[0] > 0 && caps[1] > 0)

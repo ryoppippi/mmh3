@@ -136,10 +136,15 @@ pub fn local_precision(o: Options, backend: str, tensor_ops: bool) -> Precision 
     Precision { attention, linear: choice(o.raw, "linear-precision", "int8", ["int8","nvfp4"])? }
 }
 
-pub fn device_ids(o: Options, count: u64) -> Vec<u64> fails { Error } {
-    let cards = o.devices.clone()
+pub fn selected_cards(requested: [u64], count: u64) -> Vec<u64> fails { Error } {
+    let cards = requested.to_vec()
     if cards.is_empty() { for i in 0..count { cards.push(i) } }
     for card in cards { if card >= count { fail bad("device $card is unavailable") } }
+    cards
+}
+
+pub fn device_ids(o: Options, count: u64) -> Vec<u64> fails { Error } {
+    let cards = selected_cards(o.devices,count)?
     if o.raw.contains("dwd") && cards.len() != 1 { fail bad("--dwd needs one local device") }
     if cards.is_empty() && (o.command == "image" || o.raw.contains("local-worker") || o.workers.is_empty()) { fail bad("no local device available") }
     cards

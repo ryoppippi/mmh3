@@ -118,11 +118,11 @@ fn worker_video(mut model: Option<ResidentModel>, d: h3gpu.Device, offers: [Offe
     h3net.Output { value, payload }
 }
 
-priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], steps: bool, speed: Option<h3wire.Speed>, process: u64, token: str, address: std.sys.SocketAddr,
+priv layer Inference(slot: u32, count: u32, card: h3gpu.Device, models: str, offers: [Offer], steps: bool, speed: Option<h3wire.Speed>, process: u64, token: str, address: std.sys.SocketAddr,
     state: std.sync.Shared<std.sync.Mutex<StepState>>): h3net.Model
     needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader, h3numeric.HostMath } {
     fn select(device: u32, consistent: bool) -> h3wire.Welcome fails { h3net.Remote } {
-        if device != 0 { fail invalid_work("no such device slot") }
+        if device != slot { fail invalid_work("no such device slot") }
         let capabilities = if steps { h3wire.CAPABILITY_DIT_SHARD | h3net.listener_flags(address) } else { 0u32 }
         let checkpoints = Vec.new<h3wire.Checkpoint>()
         for model in offers {
@@ -130,12 +130,12 @@ priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], steps: bo
             checkpoints.push(model.checkpoint.clone())
         }
         let cuda = h3gpu.Gpu.backend() == 2
-        let memory = h3gpu.memory_info() ?? fail invalid_work("cannot query GPU memory")
+        let memory = card.memory() ?? fail invalid_work("cannot query GPU memory")
         h3wire.Welcome {
             backend: if cuda { h3wire.BACKEND_CUDA } else { h3wire.BACKEND_METAL },
-            device: if cuda { "Blood CUDA" } else { "Blood Metal" },
+            device: card.name() ?? fail invalid_work("cannot query GPU name"),
             memory_bytes: memory[0],capabilities,transports: h3wire.TRANSPORT_TCP,
-            speed,checkpoints,rdma: [],protocol: h3wire.PROTOCOL,devices: 1,card: 0,process
+            speed,checkpoints,rdma: [],protocol: h3wire.PROTOCOL,devices: count,card: card.index,process
         }
     }
     fn prepare(checkpoint: h3wire.Checkpoint) {}

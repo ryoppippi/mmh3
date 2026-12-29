@@ -1,7 +1,7 @@
 namespace h3gpu
 
 pub fn Device.available(d: Device) -> u64 needs { Gpu } fails { h3graph.Problem } {
-    let data = memory_info()?
+    let data = d.memory()?
     h3graph.working_set(data[0], data[1], 0, d.budget)
 }
 

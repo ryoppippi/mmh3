@@ -4,9 +4,9 @@ test "restrict bind and separate machine arguments" {
     provide { std.sys.Env.Test } {
         assert (try config(["--listen","0.0.0.0:8833"])).is_err()
         assert (try config(["--prompt","no"])).is_err()
-        let c = config(["--image-dit","A","--models","B","--devices","0","--consistent","--ffmpeg","-x"])?
-        assert c.image == ["image","--dit","A","--models","B","--consistent"]
-        assert c.video == ["generate","--models","B","--devices","0","--consistent"]
+        let c = config(["--image-dit","A","--models","B","--devices","1","--consistent","--ffmpeg","-x"])?
+        assert c.image == ["image","--dit","A","--models","B","--devices","1","--consistent"]
+        assert c.video == ["generate","--models","B","--devices","1","--consistent"]
         assert c.encoder == ["--ffmpeg","-x"]
     }
 }

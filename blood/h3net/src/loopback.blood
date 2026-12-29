@@ -25,14 +25,14 @@ priv fn fixture_table() -> h3wire.SessionTable {
     h3wire.SessionTable { listens: [h3wire.PeerListen { rank: 0, address: "127.0.0.1:40123" }], regions: fixture_offer().regions }
 }
 
-priv layer Fixture(closes: std.sync.Channel<bool>): Model {
+priv layer Fixture(closes: std.sync.Channel<bool>, card: u32, cards: u32): Model {
     fn select(device: u32, consistent: bool) -> h3wire.Welcome fails { Remote } {
-        if device != 0 || !consistent { fail Remote { message: "invalid selection" } }
+        if device != card || !consistent { fail Remote { message: "invalid selection" } }
         h3wire.Welcome {
             backend: h3wire.BACKEND_METAL, device: "fixture", memory_bytes: 0,
             capabilities: 15, transports: h3wire.TRANSPORT_TCP, speed: .None,
             checkpoints: [fixture_checkpoint()], rdma: [], protocol: h3wire.PROTOCOL,
-            devices: 1, card: 0, process: 0,
+            devices: cards, card, process: 0,
         }
     }
     fn prepare(checkpoint: h3wire.Checkpoint) { assert checkpoint.digest == 77 }
@@ -126,7 +126,7 @@ test "TCP leader and worker" {
             let client = fork { let ok: Option<()> = try exercise(address); ok.is_some() }
             let closes = std.sync.Channel.new<bool>(1)
             defer std.sync.Channel.release(move closes)
-            provide { Fixture(closes) } {
+            provide { Fixture(closes,0,1) } {
                 let served: Option<()> = try serve_one(listener, "test", 16777216)
                 assert served.is_some()
             }
@@ -225,7 +225,7 @@ test "a mismatched write leaves the destination and payload untouched" {
 test "TCP refuses wrong token, wrong protocol and unauthenticated ping" {
     let closes = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move closes)
-    provide { std.sys.Host, Fixture(closes) } {
+    provide { std.sys.Host, Fixture(closes,0,1) } {
         let listener = listen(local(0))?
         defer std.sys.Net.close(move listener)?
         for i in 0..3 {
@@ -367,7 +367,7 @@ test "TCP multiplexes idle clients and closes only the owning session" {
                 let ok: Option<()> = try multiplex(address, cancel, closes)
                 ok.is_some()
             }
-            provide { Fixture(closes) } {
+            provide { Fixture(closes,0,1) } {
                 let served: Option<()> = try serve_many(listener, "test", 16777216)
                 assert served.is_none()
             }
@@ -425,7 +425,7 @@ test "idle expiry ignores probes and waits for shard ownership to end" {
                     provide { Proxy(calls, 1) } { (try timed_requests()).is_ok() }
                 }
                 let start = std.sys.Clock.now()
-                provide { Fixture(closes), ObserveExpiry(events,start) } {
+                provide { Fixture(closes,0,1), ObserveExpiry(events,start) } {
                     serve_calls(calls, cancel, timeout * 1000000000)
                 }
                 assert std.tasks.Task.join_ok(move client)
@@ -617,5 +617,115 @@ test "a remote caller cannot receive a table pointing at a loopback-only listene
         }
         assert refused
         assert workers[0].phase == .Table && workers[1].phase == .Table
+    }
+}
+
+test "device topology routes interleaved calls and resets a reused connection" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let d = Dispatchers.new(2)
+        defer Dispatchers.release(move d)
+        let incoming = std.sync.Channel.new<Call>(6)
+        defer std.sync.Channel.close_drain(move incoming) { move call => abandon(move call) }
+        let replies = std.sync.Channel.new<Answer>(1)
+        defer std.sync.Channel.release(move replies)
+        for (slot,op) in [(1u64,Operation.Select { device: 1, consistent: false }),
+            (2,.Select { device: 0, consistent: true }), (1,.Close), (2,.Close),
+            (1,.Select { device: 0, consistent: false }), (3,.Select { device: 2, consistent: false })] {
+            let call = Call { slot,op: op.clone(),reply: replies.sink() }
+            if incoming.send(move call) is .Err(e) {
+                match move e { .Closed { item } => abandon(move item), .Full { item } => abandon(move item) }
+                assert false
+            }
+        }
+        std.sync.Channel.close(incoming)
+        route_calls(d,incoming)
+        assert replies.recv()? is .Error(_)
+        for (i,expected) in [(0u64,2u64),(1,1)] {
+            let first = d.queues[i].recv()?
+            defer abandon(move first)
+            assert first.slot == expected && first.op is .Select { .. }
+            let second = d.queues[i].recv()?
+            defer abandon(move second)
+            assert second.slot == expected && second.op is .Close
+        }
+        let reused = d.queues[0].recv()?
+        defer abandon(move reused)
+        assert reused.slot == 1 && reused.op is .Select { .. }
+    }
+}
+
+priv fn slots_in_use(address: std.sys.SocketAddr, cancel: std.tasks.CancelToken)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, Remote } {
+    let peers = Vec.new_linear<Worker>()
+    defer peers.drain_with({ move peer => disconnect(move peer) ?? () })
+    for i in 0..CONNECTIONS {
+        let hello = greeting("test")
+        hello.device = (i%2).to_u32()
+        let w = connect(address,hello,16777216)?
+        errdefer disconnect(move w) ?? ()
+        assert w.welcome.card == hello.device && w.welcome.devices == 2
+        if i < 2 {
+            open_session(mut w,fixture_session(),[0,0,128,63,1])?
+            exchange_links(mut w)?
+            let _ = ready(mut w)?
+        }
+        peers.push_linear(move w)
+    }
+    // Waiting for a handler here would leave two leaders holding incomplete rank sets.
+    let extra = std.sys.Net.connect(address,.None)?
+    defer std.sys.Net.close_quiet(move extra)
+    assert read_bytes(extra,1,true)?.is_empty()
+    let _ = ping(mut peers[2])?
+    cancel.cancel()
+}
+
+test "a full worker declines more clients and cancels both active slots" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = local(std.sys.Net.local_port(listener)?)
+        let d = Dispatchers.new(2)
+        defer Dispatchers.release(move d)
+        let a = std.sync.Channel.new<bool>(2)
+        defer std.sync.Channel.release(move a)
+        let b = std.sync.Channel.new<bool>(2)
+        defer std.sync.Channel.release(move b)
+        scope {
+            let cancel = std.tasks.scope_token()
+            let zero = d.at(0)
+            let one = d.at(1)
+            let slot_a = fork { provide { Fixture(a,0,2), Transient } { zero.run(0,cancel) } }
+            let slot_b = fork { provide { Fixture(b,1,2), Transient } { one.run(0,cancel) } }
+            let client = fork {
+                defer cancel.cancel()
+                let ok: Option<()> = try slots_in_use(address,cancel)
+                ok.is_some()
+            }
+            let served: Option<()> = try d.listen(listener,"test",16777216)
+            assert served.is_none()
+            assert std.tasks.Task.join_ok(move client)
+            std.tasks.Task.join_ok(move slot_a)
+            std.tasks.Task.join_ok(move slot_b)
+        }
+        assert a.try_recv().is_ok() && a.try_recv().is_err()
+        assert b.try_recv().is_ok() && b.try_recv().is_err()
+    }
+}
+
+test "rejecting a dispatch limit wakes every slot" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let d = Dispatchers.new(2)
+        defer Dispatchers.release(move d)
+        let ok: Option<()> = try d.listen(listener,"test",0)
+        assert ok.is_none()
+        for i in 0..2 {
+            match move d.queues[i].try_recv() {
+                .Err(.Closed) => (),
+                .Err(_) => assert false,
+                .Ok(call) => { abandon(move call); assert false }
+            }
+        }
     }
 }

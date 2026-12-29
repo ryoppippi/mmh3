@@ -8,12 +8,26 @@
 #include <new>
 
 namespace {
+int status(cudaError_t err, const char *where) {
+    if (err == cudaSuccess)
+        return 0;
+    std::fprintf(stderr, "%s failed (%s)\n", where, cudaGetErrorString(err));
+    return -1;
+}
+
 struct Context {
+    int gpu;
+
+    // Blood tasks can resume on another host thread.
+    bool bind() const { return status(cudaSetDevice(gpu), "cudaSetDevice") == 0; }
+
     cudaStream_t stream = nullptr;
     cublasHandle_t blas = nullptr;
     uint64_t submitted = 0, allocations = 0, live = 0, peak = 0;
 
     ~Context() {
+        if (!bind())
+            return;
         if (stream)
             cudaStreamSynchronize(stream);
         if (blas)
@@ -23,13 +37,6 @@ struct Context {
     }
 };
 
-int status(cudaError_t err, const char *where) {
-    if (err == cudaSuccess)
-        return 0;
-    std::fprintf(stderr, "%s failed (%s)\n", where, cudaGetErrorString(err));
-    return -1;
-}
-
 struct Buffer {
     Context *ctx;
     size_t bytes;
@@ -38,7 +45,7 @@ struct Buffer {
 
     ~Buffer() {
         std::free(staging);
-        if (device) {
+        if (device && ctx->bind()) {
             cudaFreeAsync(device, ctx->stream);
             ctx->live -= bytes;
         }
@@ -71,9 +78,23 @@ uint32_t mmh3_gpu_backend() { return 2; }
 
 void mmh3_gpu_set_nocache(int) {}
 
-Context *mmh3_gpu_create(const char *, const char *) {
-    int gpu = 0, pools = 0;
-    if (status(cudaGetDevice(&gpu), "cudaGetDevice") ||
+uint32_t mmh3_gpu_count() {
+    int count = 0;
+    return status(cudaGetDeviceCount(&count), "cudaGetDeviceCount") ? 0 : count;
+}
+
+int mmh3_gpu_name(uint32_t gpu, char *name, size_t capacity) {
+    cudaDeviceProp prop{};
+    if (!name || !capacity || gpu > INT_MAX ||
+        status(cudaGetDeviceProperties(&prop, gpu), "device properties"))
+        return -1;
+    int n = std::snprintf(name, capacity, "%s", prop.name);
+    return n >= 0 && size_t(n) < capacity ? n : -1;
+}
+
+Context *mmh3_gpu_create_on(uint32_t gpu, const char *, const char *) {
+    int pools = 0;
+    if (gpu > INT_MAX || status(cudaSetDevice(gpu), "cudaSetDevice") ||
         status(cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported, gpu),
                "memory pools"))
         return nullptr;
@@ -81,7 +102,7 @@ Context *mmh3_gpu_create(const char *, const char *) {
         std::fprintf(stderr, "CUDA stream-ordered memory allocation is required\n");
         return nullptr;
     }
-    auto *ctx = new (std::nothrow) Context;
+    auto *ctx = new (std::nothrow) Context{static_cast<int>(gpu)};
     if (!ctx)
         return nullptr;
     if (status(cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking), "create stream") ||
@@ -100,12 +121,13 @@ bool mmh3_gpu_supports_tensor_ops(Context *ctx) { return ctx && ctx->blas; }
 int mmh3_gpu_submit(Context *ctx) { return ctx ? 0 : -1; }
 
 int mmh3_gpu_synchronize(Context *ctx) {
-    return ctx ? status(cudaStreamSynchronize(ctx->stream), "synchronise") : -1;
+    return ctx && ctx->bind() ? status(cudaStreamSynchronize(ctx->stream), "synchronise") : -1;
 }
 
-int mmh3_gpu_memory_info(uint64_t *counts) {
+int mmh3_gpu_memory_info_on(uint32_t gpu, uint64_t *counts) {
     size_t available, total;
-    if (!counts || status(cudaMemGetInfo(&available, &total), "device memory"))
+    if (!counts || gpu > INT_MAX || status(cudaSetDevice(gpu), "cudaSetDevice") ||
+        status(cudaMemGetInfo(&available, &total), "device memory"))
         return -1;
     counts[0] = total;
     counts[1] = total - available;
@@ -122,7 +144,7 @@ void mmh3_gpu_stats(Context *ctx, uint64_t *counts) {
 }
 
 Buffer *mmh3_gpu_alloc(Context *ctx, size_t bytes, const void *data, uint64_t) {
-    if (!ctx || !bytes)
+    if (!ctx || !bytes || !ctx->bind())
         return nullptr;
     auto *b = new (std::nothrow) Buffer{ctx, bytes};
     if (!b)
@@ -171,7 +193,7 @@ int mmh3_gpu_write(Buffer *b, const void *data, size_t bytes) {
 }
 
 int mmh3_gpu_read(Buffer *b, void *output, size_t bytes) {
-    if (!b || !output || bytes > b->bytes || status(b->prepare(), "upload"))
+    if (!b || !output || bytes > b->bytes || !b->ctx->bind() || status(b->prepare(), "upload"))
         return -1;
     auto stream = b->ctx->stream;
     if (status(cudaMemcpyAsync(output, b->device, bytes, cudaMemcpyDeviceToHost, stream), "read"))
@@ -184,7 +206,7 @@ int mmh3_gpu_dispatch(Context *ctx, const char *name, Buffer *const *buffers, si
                       bool groups) {
     void *b[32];
     if (!ctx || !name || !buffers || !n || n > 32 || !p || bytes % sizeof(*p) || !count || !group ||
-        group > 1024)
+        group > 1024 || !ctx->bind())
         return -1;
     const auto words = bytes / sizeof(*p);
     for (size_t i = 0; i < n; ++i) {
@@ -212,7 +234,7 @@ int mmh3_gpu_matmul(Context *ctx, Buffer *x, Buffer *w, Buffer *y, uint64_t m, u
         !fits(x, m, k, half_inputs ? 2 : 4) || !fits(w, n, k, half_inputs ? 2 : 4) ||
         offset > y->bytes / 4 || (m - 1) * stride + n > y->bytes / 4 - offset)
         return -1;
-    if (status(x->prepare(), "upload") || status(w->prepare(), "upload") ||
+    if (!ctx->bind() || status(x->prepare(), "upload") || status(w->prepare(), "upload") ||
         status(y->prepare(), "upload"))
         return -1;
     const float one = 1, zero = 0;

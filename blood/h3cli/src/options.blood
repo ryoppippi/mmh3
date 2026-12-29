@@ -76,14 +76,14 @@ priv fn allowed(name: str, image: bool) -> bool {
     match name {
         "prompt" | "prompt-file" | "context" | "reference" | "out" | "models" |
         "width" | "height" | "steps" | "seed" | "seeds" | "batch-size" | "dit" |
-        "text-encoder" | "attention-precision" | "linear-precision" | "vram-budget" |
+        "text-encoder" | "attention-precision" | "linear-precision" | "vram-budget" | "devices" |
         "attention" | "sparse-tau" | "sparse-start" | "draft-steps" | "latent-upscaler" |
         "patch" | "lora" | "lora-strength" | "lora-mode" | "consistent" => true,
         "min-generation-area" | "vae" | "save-latent" | "save-context" |
         "renoise-sigma" | "shift" => image,
         "frames" | "first-frame" | "last-frame" | "reference-audio" | "reference-video" |
         "schedule" | "sampler" | "shift-video" | "shift-audio" | "video-vae" | "audio-vae" |
-        "dwd" | "worker" | "worker-units" | "local-worker" | "token" | "devices" |
+        "dwd" | "worker" | "worker-units" | "local-worker" | "token" |
         "vsa-sparsity" | "veda-predictor" | "veda-sparsity" | "veda-reference-sparsity" => !image,
         _ => false,
     }
