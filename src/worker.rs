@@ -527,15 +527,22 @@ impl Worker {
             consistent: CONSISTENT.load(std::sync::atomic::Ordering::Relaxed),
             device: slot as u32,
         };
-        let body = worker.call(Kind::Hello, &hello.encode(), &[])?;
-        worker.welcome = Welcome::decode(&body.1)?;
+        let (header, body) = worker.call(Kind::Hello, &hello.encode(), &[])?;
+        if header.kind != Kind::Welcome {
+            return Err("expected a worker welcome".into());
+        }
+        worker.welcome = Welcome::decode(&body)?;
         if worker.welcome.protocol != worker::PROTOCOL {
             return Err(describe_protocol(worker.welcome.protocol, &worker.address).into());
         }
-        worker.rdma = match (offered, worker.welcome.rdma.clone()) {
-            (Some((connection, _)), Some(peer)) => join_rdma(connection, &peer),
-            _ => None,
-        };
+        if let Some(peer) = &worker.welcome.rdma {
+            let (connection, _) = offered.ok_or("unexpected RDMA offer")?;
+            if worker.welcome.transports & worker::TRANSPORT_RDMA == 0 {
+                return Err("worker did not offer registered transfers".into());
+            }
+            worker.rdma =
+                Some(join_rdma(connection, peer).ok_or("cannot pair the worker's RDMA paths")?);
+        }
         Ok(worker)
     }
 
@@ -567,9 +574,11 @@ impl Worker {
         Ok(started.elapsed())
     }
 
-    /// Moves `bytes` and returns the rate in gigabytes a second: over the socket it goes there and
-    /// back, over a reliable connection it is read once, which is how the payloads travel.
+    /// The socket echoes the payload. A registered probe measures one write into the worker.
     pub fn bandwidth(&mut self, bytes: usize) -> Result<(f64, bool), Box<dyn Error>> {
+        if bytes == 0 || bytes as u64 > BODY_LIMIT {
+            return Err("invalid bandwidth measurement size".into());
+        }
         #[cfg(feature = "cuda")]
         if self.reads_remotely() {
             let request = worker::Canvas {
@@ -588,14 +597,25 @@ impl Worker {
                 )
                 .into());
             }
-            let (offer, _) = worker::Canvas::decode(&body)?;
+            let (offer, used) = Canvas::decode(&body)?;
+            if used != body.len()
+                || offer.chunk != 0
+                || offer.bytes != request.bytes
+                || offer.handed != 0
+                || offer.remote_keys.is_empty()
+            {
+                return Err("invalid registered bandwidth offer".into());
+            }
             self.write_from_staging(&offer)?;
             let seconds = started.elapsed().as_secs_f64();
             return Ok(((bytes as f64 / seconds) / 1e9, true));
         }
         let payload = vec![0u8; bytes];
         let started = Instant::now();
-        self.call(Kind::Bandwidth, &[], &payload)?;
+        let (header, echo) = self.call(Kind::Bandwidth, &[], &payload)?;
+        if header.kind != Kind::BandwidthDone || echo.len() != bytes {
+            return Err("invalid bandwidth echo".into());
+        }
         let seconds = started.elapsed().as_secs_f64();
         Ok(((2.0 * bytes as f64 / seconds) / 1e9, false))
     }
@@ -791,6 +811,17 @@ impl Worker {
             return Err(format!("{} answered a chunk with {:?}", self.address, header.kind).into());
         }
         let (canvas, descriptor_bytes) = Canvas::decode(&body)?;
+        if canvas.chunk != request.chunk {
+            return Err("worker returned a different video chunk".into());
+        }
+        if canvas.handed != 0
+            && (!request.hand_over
+                || canvas.remote_address != 0
+                || !canvas.remote_keys.is_empty()
+                || descriptor_bytes != body.len())
+        {
+            return Err("unexpected device canvas".into());
+        }
         #[cfg(feature = "cuda")]
         if canvas.handed != 0 {
             return Ok(ChunkCanvas::Device(take_handed(canvas.handed).ok_or_else(
@@ -802,14 +833,16 @@ impl Worker {
                 },
             )?));
         }
-        if !canvas.remote_keys.is_empty() {
-            return Ok(chunk_canvas(self.read_canvas(&canvas)?));
-        }
-        let payload = &body[descriptor_bytes..];
-        if payload.len() as u64 != canvas.bytes {
-            return Err(format!("{} sent {} bytes of canvas", self.address, payload.len()).into());
-        }
-        Ok(chunk_canvas(payload.to_vec()))
+        let data = if canvas.remote_keys.is_empty() {
+            canvas_payload(&canvas, &body[descriptor_bytes..])
+                .ok_or("invalid inline canvas length")?
+        } else {
+            if descriptor_bytes != body.len() {
+                return Err("a registered canvas cannot have an inline payload".into());
+            }
+            self.read_into_staging(&canvas)?
+        };
+        Ok(chunk_canvas(data.to_vec()))
     }
 
     /// Whether this worker is the one in this process, which a leader reaches by its cards.
@@ -828,13 +861,8 @@ impl Worker {
             .rdma
             .as_ref()
             .ok_or_else(|| format!("{} pointed at memory with no connection", self.address))?;
-        let device = rdma_device().ok_or("this machine has no RoCE port")?;
-        let bytes = canvas.bytes as usize;
-        if self.staging.as_ref().map(Region::bytes).unwrap_or(0) < bytes {
-            self.staging = None;
-            self.staging = Some(device.register(vec![0u8; bytes])?);
-        }
-        let region = self.staging.as_ref().expect("just registered");
+        let bytes = remote_bytes(canvas, link.paths())?;
+        let region = staging_region(&mut self.staging, bytes)?;
         region.write_out(
             link,
             0,
@@ -848,24 +876,15 @@ impl Worker {
         Ok(())
     }
 
-    /// Reads the worker's memory into this side's, and tells it the memory is free. The bytes stay
-    /// in the registered buffer, which the caller copies out of if it needs them.
+    /// Only the advertised prefix is fresh. The rest can hold a previous, larger transfer.
     #[cfg(feature = "cuda")]
-    fn read_into_staging(&mut self, canvas: &Canvas) -> Result<(), Box<dyn Error>> {
+    fn read_into_staging(&mut self, canvas: &Canvas) -> Result<&[u8], Box<dyn Error>> {
         let link = self
             .rdma
             .as_ref()
             .ok_or_else(|| format!("{} pointed at memory with no connection", self.address))?;
-        let device = rdma_device().ok_or("this machine has no RoCE port")?;
-        let bytes = canvas.bytes as usize;
-        // One registered buffer serves every transfer of a run, since registering it costs tens of
-        // milliseconds for every hundred megabytes. It only ever grows: a smaller payload reads
-        // into the front of it.
-        if self.staging.as_ref().map(Region::bytes).unwrap_or(0) < bytes {
-            self.staging = None;
-            self.staging = Some(device.register(vec![0u8; bytes])?);
-        }
-        let region = self.staging.as_mut().expect("just registered");
+        let bytes = remote_bytes(canvas, link.paths())?;
+        let region = staging_region(&mut self.staging, bytes)?;
         region.read_from(
             link,
             canvas.remote_address,
@@ -875,23 +894,12 @@ impl Worker {
         )?;
         self.request += 1;
         worker::send(&mut self.writer, Kind::Release, self.request, &[], &[])?;
-        Ok(())
-    }
-
-    /// A canvas read out of the worker's memory.
-    #[cfg(feature = "cuda")]
-    fn read_canvas(&mut self, canvas: &Canvas) -> Result<Vec<u8>, Box<dyn Error>> {
-        self.read_into_staging(canvas)?;
-        Ok(self
-            .staging
-            .as_ref()
-            .expect("read into it")
-            .as_slice()
-            .to_vec())
+        canvas_payload(canvas, region.as_slice())
+            .ok_or_else(|| "invalid registered canvas length".into())
     }
 
     #[cfg(not(feature = "cuda"))]
-    fn read_canvas(&mut self, _canvas: &Canvas) -> Result<Vec<u8>, Box<dyn Error>> {
+    fn read_into_staging(&mut self, _canvas: &Canvas) -> Result<&[u8], Box<dyn Error>> {
         Err("this build reads canvases over the socket only".into())
     }
 
@@ -1052,6 +1060,69 @@ pub struct RemoteCanvases {
 pub type ChunkCanvas = mmh3_cuda::vae::ChunkCanvas;
 #[cfg(not(feature = "cuda"))]
 pub type ChunkCanvas = Vec<u8>;
+
+#[cfg(any(feature = "cuda", test))]
+fn remote_bytes(canvas: &Canvas, paths: usize) -> Result<usize, Box<dyn Error>> {
+    if canvas.remote_keys.is_empty()
+        || canvas.remote_keys.len() != paths
+        || canvas.remote_address == 0
+        || canvas.remote_address.checked_add(canvas.bytes).is_none()
+        || canvas.bytes == 0
+        || canvas.bytes > BODY_LIMIT
+    {
+        return Err("invalid registered transfer".into());
+    }
+    Ok(usize::try_from(canvas.bytes)?)
+}
+
+#[cfg(feature = "cuda")]
+fn staging_region(slot: &mut Option<Region>, bytes: usize) -> Result<&mut Region, Box<dyn Error>> {
+    if bytes == 0 || bytes as u64 > BODY_LIMIT {
+        return Err("invalid registered transfer length".into());
+    }
+    if slot.as_ref().is_none_or(|region| region.bytes() < bytes) {
+        let device = rdma_device().ok_or("this machine has no RoCE port")?;
+        // A registration can cost seconds. Reuse it, but never pin two large buffers while growing.
+        drop(slot.take());
+        *slot = Some(device.register(vec![0u8; bytes])?);
+    }
+    Ok(slot.as_mut().expect("registered above"))
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn registered_probe(body: &[u8]) -> Option<usize> {
+    // Socket probes contain arbitrary bytes, including zero-filled blocks as big as a descriptor.
+    let (request, used) = Canvas::decode(body).ok()?;
+    // The descriptor stores a 64-bit chunk, but Canvas::decode only keeps the low word.
+    if used != body.len()
+        || !body.starts_with(&0u64.to_le_bytes())
+        || request.remote_address != 0
+        || !request.remote_keys.is_empty()
+        || request.handed != 0
+        || request.bytes == 0
+        || request.bytes > BODY_LIMIT
+    {
+        return None;
+    }
+    usize::try_from(request.bytes).ok()
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn wait_for_release(reader: &mut impl std::io::Read) -> Result<(), Box<dyn Error>> {
+    let (header, _) = worker::receive(reader, 0)?;
+    if header.kind != Kind::Release {
+        return Err(format!("a leader sent {:?} while memory waited", header.kind).into());
+    }
+    Ok(())
+}
+
+fn canvas_payload<'a>(canvas: &Canvas, storage: &'a [u8]) -> Option<&'a [u8]> {
+    let bytes = usize::try_from(canvas.bytes).ok()?;
+    if canvas.remote_keys.is_empty() && (canvas.remote_address != 0 || storage.len() != bytes) {
+        return None;
+    }
+    storage.get(..bytes)
+}
 
 fn chunk_canvas(bytes: Vec<u8>) -> ChunkCanvas {
     #[cfg(feature = "cuda")]
@@ -1669,9 +1740,12 @@ fn session(
             };
             crate::resident::bind_device(slot.card)?;
             bound = Some(crate::resident::Table::new(slot.card));
-            // A leader that offers a reliable connection gets this side's, and the bulk of
-            // every later reply goes that way instead of down the socket.
-            let offered = hello.rdma.as_ref().and_then(|_| transport.rdma(open_rdma));
+            // After we advertise paths the leader expects a registration and waits for a
+            // descriptor. Only commit to that protocol after the paths have paired.
+            let offered = hello.rdma.as_ref().and_then(|peer| {
+                let (connection, addresses) = transport.rdma(open_rdma)?;
+                Some((join_rdma(connection, peer)?, addresses))
+            });
             let welcome = Welcome {
                 protocol: worker::PROTOCOL,
                 backend: BACKEND,
@@ -1707,10 +1781,7 @@ fn session(
             reply(&mut writer, Kind::Welcome, &welcome.encode(), &[])?;
             #[cfg(feature = "cuda")]
             {
-                rdma = match (offered, hello.rdma) {
-                    (Some((connection, _)), Some(peer)) => join_rdma(connection, &peer),
-                    _ => None,
-                };
+                rdma = offered.map(|(link, _)| link);
             }
             continue;
         }
@@ -1720,40 +1791,29 @@ fn session(
         };
         match header.kind {
             Kind::Ping => reply(&mut writer, Kind::Pong, &[], &[])?,
-            // A measurement moves the same way a payload would: read out of this side's memory
-            // when there is a reliable connection, echoed down the socket when there is not.
             #[cfg(not(feature = "cuda"))]
             Kind::Bandwidth => reply(&mut writer, Kind::BandwidthDone, &[], &body)?,
             #[cfg(feature = "cuda")]
-            Kind::Bandwidth => match (rdma.as_ref(), worker::Canvas::decode(&body)) {
-                (Some(_), Ok((request, _))) if !body.is_empty() => {
-                    let device = rdma_device().ok_or("this machine has no RoCE port")?;
-                    let bytes = request.bytes as usize;
-                    if staging.as_ref().map(Region::bytes).unwrap_or(0) < bytes {
-                        // NOTE: the old region unregisters before the new one registers, so the
-                        // two never hold the same memory at once.
-                        drop(staging.take());
-                        staging = Some(device.register(vec![0u8; bytes])?);
-                    }
-                    let region = staging.as_ref().expect("just registered");
-                    let offer = worker::Canvas {
+            Kind::Bandwidth => match rdma.as_ref().and_then(|_| registered_probe(&body)) {
+                Some(bytes) => {
+                    let region = match staging_region(&mut staging, bytes) {
+                        Ok(region) => region,
+                        Err(error) => {
+                            reply(&mut writer, Kind::Error, error.to_string().as_bytes(), &[])?;
+                            continue;
+                        }
+                    };
+                    let offer = Canvas {
                         chunk: 0,
-                        bytes: request.bytes,
+                        bytes: bytes as u64,
                         remote_address: region.address(),
                         remote_keys: region.remote_keys().to_vec(),
                         handed: 0,
                     };
                     reply(&mut writer, Kind::Canvas, &offer.encode(), &[])?;
-                    let (release, _) = worker::receive(&mut reader, BODY_LIMIT)?;
-                    if release.kind != Kind::Release {
-                        return Err(format!(
-                            "a leader sent {:?} while memory waited",
-                            release.kind
-                        )
-                        .into());
-                    }
+                    wait_for_release(&mut reader)?;
                 }
-                _ => reply(&mut writer, Kind::BandwidthDone, &[], &body)?,
+                None => reply(&mut writer, Kind::BandwidthDone, &[], &body)?,
             },
             Kind::EncodeText => {
                 let request = EncodeText::decode(&body)?;
@@ -1886,33 +1946,13 @@ fn session(
                 match decoded {
                     Ok((chunk, payload)) => {
                         let megabytes = payload.len() >> 20;
-                        // A reliable connection has the leader read the canvas out of this side's
-                        // memory. Only the CUDA build opens one.
+                        // Until the descriptor is sent both peers can still use the socket
+                        // for this chunk if pinning a larger region fails.
                         #[cfg(feature = "cuda")]
-                        if rdma.is_some() {
-                            // One registered canvas serves the session. Registering hundreds of
-                            // megabytes costs seconds, so every chunk copies into the same memory,
-                            // which only ever grows.
-                            let device = match rdma_device() {
-                                Some(device) => device,
-                                None => {
-                                    let message = b"this machine has no RoCE port";
-                                    reply(&mut writer, Kind::Error, message, &[])?;
-                                    continue;
-                                }
-                            };
-                            if staging.as_ref().map(Region::bytes).unwrap_or(0) < payload.len() {
-                                staging = None;
-                                match device.register(vec![0u8; payload.len()]) {
-                                    Ok(region) => staging = Some(region),
-                                    Err(error) => {
-                                        let message = format!("registering a canvas: {error}");
-                                        reply(&mut writer, Kind::Error, message.as_bytes(), &[])?;
-                                        continue;
-                                    }
-                                }
-                            }
-                            let region = staging.as_mut().expect("just registered");
+                        if let Some(region) = rdma
+                            .as_ref()
+                            .and_then(|_| staging_region(&mut staging, payload.len()).ok())
+                        {
                             region.as_mut_slice()[..payload.len()].copy_from_slice(&payload);
                             let canvas = Canvas {
                                 chunk,
@@ -1926,15 +1966,7 @@ fn session(
                                 started.elapsed().as_secs_f64()
                             );
                             reply(&mut writer, Kind::Canvas, &canvas.encode(), &[])?;
-                            // The memory holds this canvas until the leader says it has read it.
-                            let (release, _) = worker::receive(&mut reader, BODY_LIMIT)?;
-                            if release.kind != Kind::Release {
-                                return Err(format!(
-                                    "a leader sent {:?} while a canvas waited",
-                                    release.kind
-                                )
-                                .into());
-                            }
+                            wait_for_release(&mut reader)?;
                             continue;
                         }
                         // Without one the canvas goes down the socket.
@@ -1949,7 +1981,17 @@ fn session(
                             "decoded chunk {chunk} in {:.1} s, {megabytes} MiB back",
                             started.elapsed().as_secs_f64()
                         );
-                        reply(&mut writer, Kind::Canvas, &canvas.encode(), &payload)?;
+                        let descriptor = canvas.encode();
+                        if payload.len() as u64 > BODY_LIMIT - descriptor.len() as u64 {
+                            reply(
+                                &mut writer,
+                                Kind::Error,
+                                b"canvas exceeds socket limit",
+                                &[],
+                            )?;
+                            continue;
+                        }
+                        reply(&mut writer, Kind::Canvas, &descriptor, &payload)?;
                     }
                     Err(error) => {
                         reply(&mut writer, Kind::Error, error.to_string().as_bytes(), &[])?
@@ -4619,6 +4661,91 @@ pub fn describe_timing(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_complete_bandwidth_request_selects_registered_memory() {
+        let mut request = super::Canvas {
+            chunk: 0,
+            bytes: 2048,
+            remote_address: 0,
+            remote_keys: Vec::new(),
+            handed: 0,
+        };
+        let encoded = request.encode();
+        assert_eq!(super::registered_probe(&encoded), Some(2048));
+        assert_eq!(super::registered_probe(&vec![0; encoded.len()]), None);
+        assert_eq!(super::registered_probe(&[0; 512]), None);
+        assert_eq!(super::registered_probe(&encoded[1..]), None);
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert_eq!(super::registered_probe(&trailing), None);
+        for pos in [0, 4, 16, encoded.len() - 1] {
+            let mut other = encoded.clone();
+            other[pos] = 1;
+            assert_eq!(super::registered_probe(&other), None);
+        }
+        request.remote_keys.push(3);
+        assert_eq!(super::registered_probe(&request.encode()), None);
+        request.remote_keys.clear();
+        request.bytes = super::BODY_LIMIT + 1;
+        assert_eq!(super::registered_probe(&request.encode()), None);
+    }
+
+    #[test]
+    fn only_an_empty_release_returns_the_registration() {
+        use super::{Kind, worker};
+        for (kind, payload, ok) in [
+            (Kind::Release, &[][..], true),
+            (Kind::Release, &[1][..], false),
+            (Kind::Ping, &[][..], false),
+        ] {
+            let mut wire = Vec::new();
+            worker::send(&mut wire, kind, 9, &[], payload).unwrap();
+            let mut reader = wire.as_slice();
+            assert_eq!(super::wait_for_release(&mut reader).is_ok(), ok);
+            assert_eq!(reader, payload);
+        }
+        assert!(super::wait_for_release(&mut &[][..]).is_err());
+    }
+
+    #[test]
+    fn a_smaller_canvas_uses_only_the_bytes_just_read() {
+        let mut canvas = super::Canvas {
+            chunk: 1,
+            bytes: 8,
+            remote_address: 4096,
+            remote_keys: vec![17, 31],
+            handed: 0,
+        };
+        let first = [7; 8];
+        assert_eq!(super::remote_bytes(&canvas, 2).unwrap(), 8);
+        assert!(super::remote_bytes(&canvas, 1).is_err());
+        canvas.remote_address = u64::MAX - 4;
+        assert!(super::remote_bytes(&canvas, 2).is_err());
+        canvas.remote_address = 4096;
+        assert_eq!(
+            super::canvas_payload(&canvas, &first),
+            Some(first.as_slice())
+        );
+        let mut staging = first;
+        staging[..4].fill(9);
+        canvas.bytes = 4;
+        assert_eq!(
+            super::canvas_payload(&canvas, &staging),
+            Some([9; 4].as_slice())
+        );
+        assert!(super::canvas_payload(&canvas, &staging[..3]).is_none());
+
+        canvas.remote_keys.clear();
+        assert!(super::canvas_payload(&canvas, &staging[..4]).is_none());
+        canvas.remote_address = 0;
+        assert!(super::canvas_payload(&canvas, &staging).is_none());
+        assert!(super::canvas_payload(&canvas, &staging[..3]).is_none());
+        assert_eq!(
+            super::canvas_payload(&canvas, &staging[..4]),
+            Some([9; 4].as_slice())
+        );
+    }
+
     use super::{SPEED_HEADER, kept_speed, with_speed};
     use mmh3_core::worker::{PeerLink, RDMA_ADDRESS_BYTES, Speed};
 
