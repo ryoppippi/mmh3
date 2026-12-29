@@ -167,44 +167,39 @@ fn Denoiser.forward(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, 
 
 // The residual, QKV and MLP arrays are live together. Use the same working
 // estimate as MetalDit, with the full first MLP projection rather than half.
-fn sparse_capacity(tokens: u64, width: u64, inner: u64, expanded: u64, available: u64) -> u64 {
+fn batch_capacity(tokens: u64, width: u64, inner: u64, expanded: u64, available: u64) -> u64 {
     if tokens == 0 || width == 0 || inner == 0 || expanded == 0 { return 1 }
-    let widest = std.num.max(width, std.num.max(3 * inner, expanded))
     let bytes = 32 * width + 30 * inner + 8 * expanded
-    std.num.max(1u64, std.num.min(available / bytes, 2147483647 / widest) / tokens)
-}
-
-fn packed_projection(g: h3graph.Graph, name: str) -> bool fails { h3graph.Problem } {
-    if g.kind(name)? != "I8" { return false }
-    let (rows, cols) = h3lead.matrix_shape(g, name)?
-    rows * cols <= 2147483647 && h3linear.int8_fits(cols)
+    std.num.max(1u64, available / bytes / tokens)
 }
 
 fn Denoiser.window_count(dit: Denoiser, layout: h3layout.PackedLayout, cfg: h3lead.Step, count: u64, available: u64) -> u64 fails { h3graph.Problem } {
-    if count < 2 || layout.has_conditions() || cfg.precision == .Fp32 { return 1 }
-    let .Some(method) = cfg.sparse else { return count }
-    if available == 0 || method is .Veda { .. } { return 1 }
+    if count < 2 || available == 0 || layout.is_empty() || layout.has_conditions() || cfg.precision == .Fp32 ||
+        cfg.rank.is_some() || cfg.sparse is .Some(.Veda { .. }) { return 1 }
     let channels: u64 = 0
+    let limit = count
     for i in 0..dit.model.layers {
         let prefix = "blocks.$i"
         for part in ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"] {
-            if !packed_projection(dit.base, "${prefix}.${part}.weight")? { return 1 }
+            let rows = h3linear.max_stack_rows(dit.base, "${prefix}.${part}")?
+            limit = std.num.min(limit, rows / layout.len())
         }
-        if method is .Vsa { .. } {
-            let gate = "${prefix}.attn.to_gate_compress.weight"
-            if dit.base.has(gate) && !packed_projection(dit.base, gate)? { return 1 }
+        if cfg.sparse is .Some(.Vsa { .. }) && dit.base.has("${prefix}.attn.to_gate_compress.weight") {
+            let rows = h3linear.max_stack_rows(dit.base, "${prefix}.attn.to_gate_compress")?
+            limit = std.num.min(limit, rows / layout.len())
         }
+        if limit < 2 { return 1 }
         channels = std.num.max(channels, h3lead.matrix_shape(dit.base, "${prefix}.mlp.fc1.weight")?.0)
     }
-    let capacity = sparse_capacity(layout.len(), dit.model.width, dit.model.heads * dit.model.head_dim, channels, available)
-    std.num.min(count, capacity)
+    let capacity = batch_capacity(layout.len(), dit.model.width, dit.model.heads * dit.model.head_dim, channels, available)
+    std.num.min(limit, capacity)
 }
 
 fn step_fits(g: h3graph.Graph, outputs: [h3graph.Buffer], available: u64) -> bool fails { h3graph.Problem } {
     g.schedule(outputs)?.peak <= available
 }
 
-test "sparse groups include every live binding in the budget before execution" {
+test "seed groups include every live binding in the budget before execution" {
     let g = h3graph.Graph.new()
     let x = g.empty(32, 128)?
     let y = g.add(x, x)?
@@ -214,12 +209,11 @@ test "sparse groups include every live binding in the budget before execution" {
     assert !step_fits(g, [x, end], 32768)?
 }
 
-test "sparse batches fit the memory budget and signed projection offsets" {
+test "seed batches fit the memory budget" {
     let n: u64 = 5376 * 32 + 7168 * 30 + 28672 * 8
-    assert sparse_capacity(4162, 5376, 7168, 28672, 0) == 1
-    assert sparse_capacity(4162, 5376, 7168, 28672, n * 4162 * 2 - 1) == 1
-    assert sparse_capacity(4162, 5376, 7168, 28672, n * 4162 * 2) == 2
-    assert sparse_capacity(37757, 5376, 7168, 28672, 128 * 1024 * 1024 * 1024) == 1
+    assert batch_capacity(4162, 5376, 7168, 28672, 0) == 1
+    assert batch_capacity(4162, 5376, 7168, 28672, n * 4162 * 2 - 1) == 1
+    assert batch_capacity(4162, 5376, 7168, 28672, n * 4162 * 2) == 2
 }
 
 fn Denoiser.sample(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options,
@@ -232,7 +226,7 @@ fn Denoiser.sample(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, o
         let current = h3lead.phase(shape, i < o.draft_steps)
         let layout = dit.conditions.layout(current,dit.tokens)?
         let cfg = h3lead.setting(o, dit.grid, i, layout.len(), dit.gated)?
-        let available = if paths.len() > 1 && cfg.sparse.is_some() { weights.available(d) ?? 0 } else { 0 }
+        let available = if paths.len() > 1 { weights.available(d) ?? 0 } else { 0 }
         let capacity = dit.window_count(layout, cfg, paths.len(), available)?
         let j: u64 = 0
         while j < paths.len() {
@@ -240,7 +234,7 @@ fn Denoiser.sample(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, o
             cfg.windows = count
             let (g, result) = dit.step_graph(d, layout, cfg)?
             // The shape estimate excludes live checkpoint weights and the shared routing tables.
-            if count > 1 && cfg.sparse.is_some() && !step_fits(g, result.outputs, available)? {
+            if count > 1 && !step_fits(g, result.outputs, available)? {
                 capacity = count / 2
                 continue
             }

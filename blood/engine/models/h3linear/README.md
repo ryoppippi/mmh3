@@ -10,6 +10,8 @@ The functions below append operations to a single h3graph.Graph. Each projection
 | `linear_gated(mut g, x, name)` | SwiGLU before projection, fused with input packing when possible |
 | `project(mut g, x, name, precision, gated)` | Explicit precision, with output SwiGLU when gated |
 | `linear_fp16(mut g, x, name)` | MPP product for plain rank-two F16 weights with optional bias and no adapter |
+| `max_stack_rows(g, name)` | Largest row count within the signed offsets of an INT8 projection and its adapter, or zero if ineligible |
+| `can_stack_rows(g, name, rows)` | Whether a non-empty stack of this size fits the projection |
 | `pack(mut g, x, precision)` | Reusable Packed rows for ConvRot projections in the same graph |
 | `prepacked(mut g, p, name, gated)` | Project Packed rows with an I8 weight and optional output SwiGLU |
 | `prepacked_qkv(mut g, p, name, heads, q_norm, k_norm, epsilon, angles)` | Normalised, rotated FP16 Q, K and V from Int8 rows in one dispatch, or `.None` |
