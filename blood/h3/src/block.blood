@@ -79,6 +79,11 @@ fn sparse_gate(mut g: h3graph.Graph, x: Rows, p: str, vsa: bool) -> Option<h3gra
 }
 
 fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Option<h3graph.Buffer>, mode: Attention, layer: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let result = attend_block(mut g,x,p,heads,angles,mode,layer)?
+    h3linear.linear(mut g,result,"${p}.attn.out_proj")?
+}
+
+fn attend_block(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Option<h3graph.Buffer>, mode: Attention, layer: u64) -> h3graph.Buffer fails { h3graph.Problem } {
     if mode.precision == .Bf16 || mode.precision == .Int8Fp8 {
         if mode.rank.is_some() || mode.veda.is_some() || (mode.vsa && mode.sparse.is_none()) {
             fail h3graph.Problem { message: "unsupported native CUDA attention mode" }
@@ -92,7 +97,7 @@ fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Opt
         } else {
             h3attn.dense_cuda(mut g,qkv,heads,q,k,0.00001,angles,mode.windows,mode.precision == .Int8Fp8)?
         }
-        return h3linear.linear(mut g,result,"${p}.attn.out_proj")?
+        return result
     }
     if mode.rank is .Some(span) {
         let .Plain(local) = x else { fail h3graph.Problem { message: "expected normalised local rows" } }
@@ -109,7 +114,7 @@ fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Opt
         let values = g.slice(part,0,part.rows,2*width,width)?
         let result = h3attn.attention(mut g,queries,keys,values,count,count,false,mode.precision != .Fp32)?
         let whole = g.scatter(result,span.tokens[0].to_u64(),local.rows,first*h3shard.HEAD_DIM,heads*h3shard.HEAD_DIM)?
-        return h3linear.linear(mut g,whole,"${p}.attn.out_proj")?
+        return whole
     }
     let prepared = attention_inputs(mut g, x, p, heads, angles, mode)?
     let attended = if mode.veda is .Some(pass) {
@@ -121,7 +126,7 @@ fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Opt
     } else {
         h3attn.attend_inputs(mut g, prepared, mode.windows)?
     }
-    h3linear.linear(mut g, attended, "${p}.attn.out_proj")?
+    attended
 }
 
 fn mlp(mut g: h3graph.Graph, x: h3graph.Buffer, p: str) -> h3graph.Buffer fails { h3graph.Problem } {
@@ -177,10 +182,23 @@ fn can_fuse(g: h3graph.Graph, model: h3lead.Model, vsa: bool) -> bool fails { h3
     true
 }
 
-fn layers(mut g: h3graph.Graph, model: h3lead.Model, initial: h3graph.Buffer, time: h3graph.Buffer, rows: h3graph.Buffer, angles: h3graph.Buffer,
-    mode: Attention) -> h3graph.Buffer fails { h3graph.Problem } {
+fn output_prefix(g: h3graph.Graph, mode: Attention, first: u64, total: u64, block: str) -> u64 fails { h3graph.Problem } {
+    if !mode.fused_qkv || mode.precision != .Fp16 || mode.windows != 1 || mode.rank.is_some() { return 0 }
+    let skip = h3linear.discardable(first,total)
+    if skip == 0 { return 0 }
+    for part in ["attn.out_proj","mlp.fc1","mlp.fc2"] {
+        if !h3linear.can_stack_rows(g,"${block}.$part",total)? { return 0 }
+    }
+    skip
+}
+
+fn layers(mut g: h3graph.Graph, model: h3lead.Model, initial: h3graph.Buffer, time: h3graph.Buffer, move indices: Vec<u32>, angles: h3graph.Buffer,
+    mode: Attention, first: u64) -> h3graph.Buffer fails { h3graph.Problem } {
     let state = initial
     let fused = mode.rank.is_none() && can_fuse(g, model, mode.vsa && mode.sparse.is_some())?
+    let skip = if fused && model.layers > 0 { output_prefix(g,mode,first,initial.rows,"blocks.${model.layers-1}")? } else { 0 }
+    let tail: Option<h3graph.Buffer> = if skip > 0 { .Some(g.words(indices[skip..].to_vec())?) } else { .None }
+    let rows = g.words(move indices)?
     let pending: Option<h3linear.Update> = .None
     for i in 0..model.layers {
         let p = "blocks.$i"
@@ -189,7 +207,15 @@ fn layers(mut g: h3graph.Graph, model: h3lead.Model, initial: h3graph.Buffer, ti
         if fused {
             let w1 = g.vector("${p}.norm1.weight")?
             let (hidden, q) = h3linear.residual(mut g, state, pending, w1, m, rows, 0, 1, 0.00001)?
-            let a = self_attention(mut g, .Packed(move q), p, model.heads, .Some(angles), mode, i)?
+            let attended = attend_block(mut g,.Packed(move q),p,model.heads,.Some(angles),mode,i)?
+            // Conditioning rows influence every target through the last attention.
+            // The remaining projections and residuals operate on each row independently.
+            if i+1 == model.layers && tail is .Some(values) {
+                hidden = g.slice(hidden,skip,hidden.rows-skip,0,hidden.cols)?
+                attended = g.slice(attended,skip,attended.rows-skip,0,attended.cols)?
+                rows = values
+            }
+            let a = h3linear.linear(mut g,attended,"${p}.attn.out_proj")?
             let w2 = g.vector("${p}.norm2.weight")?
             let u = h3linear.Update { delta: a, gates: m, gate: 2 }
             let (updated, y) = h3linear.residual(mut g, hidden, .Some(u), w2, m, rows, 3, 4, 0.00001)?

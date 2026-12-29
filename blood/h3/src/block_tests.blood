@@ -133,14 +133,59 @@ test "a floating-point VSA gate keeps the unrounded input of the attention layer
             grid: 1, video_cols: 24, audio_cols: 0, text_cols: 256, table: [], freq: [], sigmas: [] }
         let x = g.input("tokens",65,256)?
         let time = g.input("time",1,256)?
-        let rows = g.input("rows",65,1)?
+        let rows = Vec.filled<u32>(65,0)
         let angles = g.input("angles",65,64)?
         let pass = if vsa { h3attn.vsa_windows(mut g,2,[0,1],[1,64],1,1,1)? }
             else { h3attn.sol_windows(mut g,65,2,1.3,(0,1),(1,2),1)? }
         let mode = Attention { precision: .Bf16, sparse: .Some(move pass), vsa }
-        let output = layers(mut g,m,x,time,rows,angles,mode)?
+        let output = layers(mut g,m,x,time,move rows,angles,mode,0)?
         assert output.rows == 65 && output.cols == 256
         let expected: u64 = if vsa { 0 } else { 2 }
         assert count(g,"add_norm_pack") == expected
     }
+}
+
+test "only the final output products lose complete conditioning tiles" {
+    let g = named_attention("blocks.0")
+    tensor(mut g,"blocks.0.adaln_proj.linear.weight","F32",[4608,256])
+    tensor(mut g,"blocks.0.norm1.weight","F32",[256])
+    tensor(mut g,"blocks.0.norm2.weight","F32",[256])
+    tensor(mut g,"blocks.0.mlp.fc1.weight","I8",[512,256])
+    tensor(mut g,"blocks.0.mlp.fc1.weight_scale","F32",[512,1])
+    tensor(mut g,"blocks.0.mlp.fc2.weight","I8",[256,256])
+    tensor(mut g,"blocks.0.mlp.fc2.weight_scale","F32",[256,1])
+    let m = h3lead.Model { heads: 2, head_dim: 128, width: 256, layers: 1, refiners: 0, rank: 1,
+        grid: 1, video_cols: 24, audio_cols: 0, text_cols: 256, table: [], freq: [], sigmas: [] }
+    let x = g.input("tokens",513,256)?
+    let time = g.input("time",1,256)?
+    let angles = g.input("angles",513,64)?
+    let mode = Attention { fused_qkv: true }
+    let indices = Vec.filled<u32>(513,0)
+    indices[384] = 1
+    indices[512] = 2
+    let output = layers(mut g,m,x,time,move indices,angles,mode,512)?
+    assert output.rows == 129 && output.cols == 256
+    let .Kernel { name, args, .. } = g.ops[g.ops.len()-1] else { assert false; return }
+    assert name == "modulation"
+    let matched = false
+    for op in g.ops {
+        if op is .Bind { buf, source } && buf.index() == args[2].index() && source is .Words(values) {
+            assert values.len() == 129 && values[0] == 1 && values[1] == 0 && values[128] == 2
+            matched = true
+        }
+    }
+    assert matched
+    assert count(g,"add_norm_pack") == 2
+    assert count(g,"mpp_int8_qkv_inside") == 1
+    assert count(g,"slice_rows") == 2
+    assert h3linear.discardable(127,640) == 0
+    assert h3linear.discardable(128,192) == 128
+    assert h3linear.discardable(128,191) == 0
+    assert h3linear.discardable(0,2) == 0
+    let span = h3wire.ShardSpan { tokens: [0,513], heads: [0,1] }
+    assert output_prefix(g,Attention { rank: .Some(span), fused_qkv: true },512,513,"blocks.0")? == 0
+    assert output_prefix(g,Attention {},512,513,"blocks.0")? == 0
+    assert output_prefix(g,Attention { windows: 2, fused_qkv: true },512,513,"blocks.0")? == 0
+    tensor(mut g,"blocks.0.mlp.fc2.weight","F32",[256,256])
+    assert output_prefix(g,mode,512,513,"blocks.0")? == 0
 }
