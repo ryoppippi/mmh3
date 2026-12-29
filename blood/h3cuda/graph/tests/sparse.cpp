@@ -14,7 +14,8 @@ constexpr int heads = 3, tokens = 65, tiles = 2, windows = 3, rows = windows * t
 constexpr int width = heads * 128, entries = heads * tiles, elements = tokens * width;
 alignas(16) static uint16_t packed[3 * rows * width], output[rows * width], gate[rows * width];
 alignas(16) static float qpool[entries * 128], kpool[entries * 128], vpool[entries * 128];
-alignas(16) static float mean[width], variance[width], offsets[heads * tokens], tails[entries * 130];
+alignas(16) static float mean[width], variance[width], offsets[heads * tokens],
+    tails[entries * 130];
 alignas(16) static int32_t starts[] = {64, 0}, lengths[] = {1, 64}, counts[entries];
 alignas(16) static uint16_t routes[entries * tiles];
 constexpr int count = windows * entries;
@@ -35,12 +36,14 @@ static void check_workspace(const Mmh3QuantizedWorkspace *a) {
 
 extern "C" int mmh3_attention_inputs(uint16_t *qkv, const uint16_t *q, const uint16_t *k,
                                      const float *angles, int pairs, int t, int h, float epsilon,
-                                     const Mmh3SparseWorkspace *pool, const Mmh3QuantizedWorkspace *a,
-                                     const int32_t *first, const int32_t *length, int blocks,
-                                     const float *maxima, cudaStream_t stream) {
+                                     const Mmh3SparseWorkspace *pool,
+                                     const Mmh3QuantizedWorkspace *a, const int32_t *first,
+                                     const int32_t *length, int blocks, const float *maxima,
+                                     cudaStream_t stream) {
     assert(!prepared && quantised && qkv == packed + calls * elements * 3);
     assert(q == query && k == key && t == tokens && h == heads && epsilon == 1e-5f);
-    assert(pairs == (gated ? 48 : 0) && angles == (gated ? rope + calls * tokens * pairs : nullptr));
+    assert(pairs == (gated ? 48 : 0) &&
+           angles == (gated ? rope + calls * tokens * pairs : nullptr));
     assert(pool->centroids == qpool && pool->block_keys == kpool && pool->value_sums == vpool);
     assert(first == starts && length == lengths && blocks == tiles && !maxima && stream == &calls);
     check_workspace(a);
@@ -173,14 +176,14 @@ static void test(const char *name, uint32_t *p, size_t words, Buffers &...buffer
 
 int main() {
     uint32_t sol[] = {rows, heads, windows, tiles, __float_as_uint(1.3f), 0, 1, 1, 2};
-    test("mpp_sol_bf16_128", sol, 9, packed, output, qpool, kpool, vpool, mean, variance,
-         offsets, routes, counts, tails);
-    uint32_t vsa[] = {rows, heads, windows, tiles, 1, 1};
-    test("mpp_vsa_bf16_128", vsa, 6, packed, output, starts, lengths, qpool, kpool, vpool,
+    test("mpp_sol_bf16_128", sol, 9, packed, output, qpool, kpool, vpool, mean, variance, offsets,
          routes, counts, tails);
+    uint32_t vsa[] = {rows, heads, windows, tiles, 1, 1};
+    test("mpp_vsa_bf16_128", vsa, 6, packed, output, starts, lengths, qpool, kpool, vpool, routes,
+         counts, tails);
     gated = true;
-    test("mpp_vsa_bf16_128", vsa, 6, packed, output, starts, lengths, qpool, kpool, vpool,
-         routes, counts, tails, gate);
+    test("mpp_vsa_bf16_128", vsa, 6, packed, output, starts, lengths, qpool, kpool, vpool, routes,
+         counts, tails, gate);
     quantised = true;
     gated = false;
     test("mpp_sol_int8_fp8_128", sol, 9, packed, output, qpool, kpool, vpool, mean, variance,
