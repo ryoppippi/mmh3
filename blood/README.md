@@ -53,7 +53,18 @@ When only some workers supply measurements, those workers share the diffusion st
 If none supplies a measurement the split is even. Text encoding and decoding remain
 separately assignable. Background load during calibration can change the split.
 
-A worker keeps the most recent text encoding across connections. It checks the requested
+The server and workers keep one prompt each by default. Set
+`MMH3_PROMPT_CACHE_ENTRIES` to a single digit from 1 to 8 on the process that encodes
+the prompt. Other values keep the default. The least recently used entries go first
+when their count or the total of 4096 tokens would be exceeded. Only enable extra
+history where it is appropriate to keep earlier inputs across requests.
+
+The server keys local encodings by command, precision, digests of the prompt text
+and reference input, and the tokeniser and encoder files. A longer local prompt can stay as the sole entry.
+Explicit context input, context saving and requests to remote encoders skip this cache.
+`--idle-unload` clears all entries.
+
+A worker keeps text encodings across connections. It checks the requested
 role, checkpoint digest, local file version and ordered token IDs on each use. A change of
 seed alone can reuse the encoded prompt. The worker retains at most 4096 tokens and 80 MiB
 of encoded states. Longer prompts are served without caching.

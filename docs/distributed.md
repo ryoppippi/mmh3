@@ -66,7 +66,9 @@ can actually do.
 
 **The prompt.** A worker holding the text encoder encodes the prompt and answers with the hidden
 states, so the leader never loads those 27 GB. This matters more on a 64 GB Mac than on a machine
-that had the memory anyway.
+that had the memory anyway. Workers keep one encoded prompt per device by default.
+Set [`MMH3_PROMPT_CACHE_ENTRIES`](server.md) on each worker to keep recent encodings
+across connections. The setting is local to the process that does the encoding.
 
 **The video and the audio.** The leader splits a decode by temporal chunk and hands every chunk
 out, evenly between the workers. The chunks are still asked for in order and the temporal tail

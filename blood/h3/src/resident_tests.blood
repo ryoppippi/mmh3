@@ -70,6 +70,15 @@ test "an encoded prompt is reused only for the same words, media, precision and 
         let o = h3cli.Options { command: "image", out: "", prompt: "a cat", text_encoder: encoder.clone() }
         let media = Media {}
         let first = prompt_identity(o,root,media)?
+        let .Some(id) = first else { fail h3graph.Problem { message: "missing local prompt" } }
+        assert id.text == std.hash.blake3([97u8,32u8,99u8,97u8,116u8])
+        assert local_prompt(o)
+        o.context = "source"
+        assert !local_prompt(o) && prompt_identity(o,root,media)?.is_none()
+        o.context = ""
+        o.save_context = "destination"
+        assert !local_prompt(o) && prompt_identity(o,root,media)?.is_none()
+        o.save_context = ""
         o.seed = 9
         o.steps = 4
         assert same_prompt(first,prompt_identity(o,root,media)?)
@@ -97,7 +106,7 @@ test "an encoded prompt is reused only for the same words, media, precision and 
 
         o.workers.push(h3cli.Machine { local: false, address: "host" })
         let remote = prompt_identity(o,root,plain)?
-        assert remote.is_none() && !same_prompt(remote,remote)
+        assert !local_prompt(o) && remote.is_none() && !same_prompt(remote,remote)
     }
 }
 
@@ -107,4 +116,22 @@ test "a stage beside the DiT gets what the budget or the device leaves" {
     assert remaining_memory(100,500,30) == 70
     assert remaining_memory(100,20,30) == 0
     assert remaining_memory(0,0,30) == 0
+}
+
+test "the resident encoder and the cache see the same prompt file contents" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("prompt")?
+        let raw = h3cli.Options { command: "image", out: "", prompt_file: path.clone() }
+        raw.raw.insert("prompt-file",path.clone())
+        let o = raw.clone()
+        assert (try resolve_prompt(mut o)).is_err()
+        put(path,"before")?
+        resolve_prompt(mut o)?
+        put(path,"after")?
+        assert h3cli.read_prompt(o)? == "before"
+        resolve_prompt(mut raw)?
+        assert h3cli.read_prompt(raw)? == "after"
+    }
 }

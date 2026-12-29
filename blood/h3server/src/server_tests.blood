@@ -50,3 +50,26 @@ test "multipart preserves literal text and rejects an option in a value" {
         assert rejected
     }
 }
+
+test "a video can take an uploaded context as its only prompt source" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let c = config([])?
+        std.sys.Fs.create_dir_mode("jobs",448)?
+        let mime = "multipart/form-data; boundary=x"
+        let file = "--x\r\nContent-Disposition: form-data; name=\"context\"; filename=\"text.safetensors\"\r\n\r\nabc\0xyz\r\n"
+        let text = "--x\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nheron\r\n"
+        let end = "--x--\r\n"
+        let args = form(c,false,"jobs",mime,"$file$end")?
+        assert args == ["generate","--context","jobs/input-1-text.safetensors"]
+        assert std.sys.Fs.read(args[2])? == std.bytes.of_str("abc\0xyz")
+        let image = try { form(c,true,"jobs",mime,"$file$end")?; false } catch { Error { .. } => true, _ => ? }
+        assert image
+        let prompt_file = file.replace("context","prompt-file")
+        assert form(c,true,"jobs",mime,"$prompt_file$end")?[1] == "--prompt-file"
+        let inline = text.replace("prompt","context")
+        for body in [end.clone(),"$file$text$end","$text$file$end","$file$file$end","$text$text$end","$prompt_file$file$end","$inline$end"] {
+            let rejected = try { form(c,false,"jobs",mime,body)?; false } catch { Error { .. } => true, _ => ? }
+            assert rejected
+        }
+    }
+}

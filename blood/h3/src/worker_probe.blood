@@ -35,7 +35,8 @@ priv fn worker_fixture(d: h3gpu.Device, path: str, ending: Ending, o: h3cli.Opti
         layout: move layout, sparse: sample_request(shape,3,[]).sparse, video_shift: 1.0,
         audio_shift: 1.0, steps: 2, reusable: !(ending is .Unused) }
     let m = ResidentModel { identity: identity.clone(), weights: move weights, dit: move dit }
-    let state = StepState { session: .Some(move active), model: .Some(move m), prompt: .Some(move prompt) }
+    let state = StepState { session: .Some(move active), model: .Some(move m) }
+    state.prompt.keep(move prompt,{ p => p.ids.len() })
     (move state,move g,out,move identity)
 }
 
@@ -46,7 +47,7 @@ priv fn worker_lifetime(d: h3gpu.Device, path: str, ending: Ending)
     let (state,g,out,identity) = worker_fixture(d,path,ending,o)?
     defer StepState.close(move state)
     state.unload()
-    assert state.model.is_some() && state.prompt.is_some()
+    assert state.model.is_some() && !state.prompt.entries.is_empty()
     match ending {
         .Failed => assert (try current_step(mut state,d,h3wire.StepShard { step: 2,sigma: 0.2 },[])).is_err()
         .Replaced => std.sys.Fs.write(path,[1,2])?
@@ -54,7 +55,7 @@ priv fn worker_lifetime(d: h3gpu.Device, path: str, ending: Ending)
         _ => {}
     }
     state.finish()
-    assert state.session.is_none() && state.prompt.is_some()
+    assert state.session.is_none() && !state.prompt.entries.is_empty()
     if ending is .Complete {
         let cached = worker_model(mut state.model,d,o,identity.clone())?
         defer close_model(std.mem.replace(mut state.model,.Some(move cached)))
@@ -79,7 +80,7 @@ priv fn worker_lifetime(d: h3gpu.Device, path: str, ending: Ending)
     } else { assert state.model.is_none() }
     if ending is .Complete { assert state.model.is_some() }
     state.unload()
-    assert state.model.is_none() && state.prompt.is_none()
+    assert state.model.is_none() && state.prompt.entries.is_empty()
 }
 
 pub fn probe_worker_lifetime(d: h3gpu.Device, path: str)

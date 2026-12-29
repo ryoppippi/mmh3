@@ -85,7 +85,8 @@ fn worker_cli(root: str, args: [str])
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Stdio.eprintln("worker listening on ${address.ip().text()}:${std.sys.Net.local_port(listener)?}")
     let offers = catalogue(models,card.fast)?
-    let state: std.sync.Shared<std.sync.Mutex<StepState>> = std.sync.Shared.new_mutex<StepState>(StepState {})
+    let prompt = PromptCache<WorkerPrompt> { limit: configured_prompts() }
+    let state = std.sync.Shared.new_mutex<StepState>(StepState { prompt: move prompt })
     defer release_sessions(move state)
     provide { Inference(card,models,offers,steps,speed,process,token,address,state), WorkerResidency(state) } {
         h3net.serve_resident(listener,token,h3net.BODY_LIMIT,h3server.idle_timeout_ns(idle) ?? 0)?

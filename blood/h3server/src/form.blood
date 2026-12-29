@@ -64,10 +64,10 @@ fn form(c: Config, image: bool, dir: str, content: str, body: [u8]) -> Vec<str> 
     let args = if image { c.image.clone() } else { c.video.clone() }
     if std.bytes.find(body, 0, body.len(), "--$boundary") != 0 || body.is_empty() { fail bad("missing first boundary") }
     let pos = boundary.len()+2
-    let prompt = false
+    let has_source = false
     while pos+2 <= body.len() {
         if body[pos] == 45 && body[pos+1] == 45 {
-            if !prompt { fail bad("missing prompt or prompt-file") }
+            if !has_source { fail bad("missing prompt source") }
             return args
         }
         if body[pos] != 13 || body[pos+1] != 10 || args.len() > 512 { fail bad("invalid form") }
@@ -81,6 +81,10 @@ fn form(c: Config, image: bool, dir: str, content: str, body: [u8]) -> Vec<str> 
         let params = disposition.split(";")
         let key = parameter(params, "name") ?? fail bad("missing name")
         if !allowed(key, image) { fail bad("unsupported option $key") }
+        if among(key, ["prompt","prompt-file","context"]) {
+            if has_source { fail bad("give only one prompt source") }
+            has_source = true
+        }
         let upload = among(key, ["prompt-file","context","first-frame","last-frame","reference","reference-video","reference-audio"])
         let file = parameter(params, "filename")
         if file.is_some() != upload { fail bad("incorrect field type for $key") }
@@ -103,7 +107,6 @@ fn form(c: Config, image: bool, dir: str, content: str, body: [u8]) -> Vec<str> 
                 value = model(c.models,key,value)?
             }
         }
-        if key == "prompt" || key == "prompt-file" { prompt = true }
         args.push("--$key")
         args.push(move value)
         pos = stop + marker.len()
