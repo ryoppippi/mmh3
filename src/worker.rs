@@ -380,6 +380,33 @@ fn measure_now() -> Option<worker::Speed> {
     None
 }
 
+#[derive(Clone, Copy)]
+enum Transport {
+    Auto,
+    Socket,
+}
+
+impl std::str::FromStr for Transport {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "socket" => Ok(Self::Socket),
+            other => Err(format!("--transport must be auto or socket, not {other}")),
+        }
+    }
+}
+
+impl Transport {
+    fn rdma<T>(self, open: impl FnOnce() -> Option<T>) -> Option<T> {
+        match self {
+            Self::Auto => open(),
+            Self::Socket => None,
+        }
+    }
+}
+
 /// Opens this machine's side of a connection, with one path per RoCE port, or nothing when it has
 /// none.
 fn open_rdma() -> Option<(Rdma, Vec<[u8; worker::RDMA_ADDRESS_BYTES]>)> {
@@ -453,7 +480,7 @@ impl Worker {
     /// to do with a worker that cannot serve what it wants, since nothing here falls back on its
     /// own.
     pub fn connect(address: &str, token: &str) -> Result<Self, Box<dyn Error>> {
-        Self::connect_to(address, token, 0)
+        Self::connect_to(address, token, 0, Transport::Auto)
     }
 
     /// Connects to every slot a worker serves, a connection apiece, in the order of the slots. A
@@ -464,7 +491,7 @@ impl Worker {
         let slots = first.slots();
         let mut workers = vec![first];
         for slot in 1..slots {
-            match Self::connect_to(address, token, slot) {
+            match Self::connect_to(address, token, slot, Transport::Auto) {
                 Ok(worker) => workers.push(worker),
                 Err(error) => eprintln!("warning: worker {address} slot {slot}: {error}"),
             }
@@ -487,7 +514,12 @@ impl Worker {
         }
     }
 
-    fn connect_to(address: &str, token: &str, slot: usize) -> Result<Self, Box<dyn Error>> {
+    fn connect_to(
+        address: &str,
+        token: &str,
+        slot: usize,
+        transport: Transport,
+    ) -> Result<Self, Box<dyn Error>> {
         let address = self::address(address);
         let target = address
             .to_socket_addrs()?
@@ -518,7 +550,7 @@ impl Worker {
             staging: None,
             address,
         };
-        let offered = open_rdma();
+        let offered = transport.rdma(open_rdma);
         let hello = Hello {
             leader: hostname(),
             token: token.to_owned(),
@@ -967,8 +999,8 @@ pub fn connect_all(addresses: &[&str], token: &str) -> Vec<Worker> {
 
 /// Asks a worker what it is and how fast the link to it runs, the operator's first question.
 #[cfg(any(feature = "cuda", feature = "metal"))]
-fn probe(address: &str, token: &str) -> Result<(), Box<dyn Error>> {
-    let mut worker = Worker::connect(address, token)?;
+fn probe(address: &str, token: &str, transport: Transport) -> Result<(), Box<dyn Error>> {
+    let mut worker = Worker::connect_to(address, token, 0, transport)?;
     let backend = match worker.welcome.backend {
         worker::BACKEND_CUDA => "cuda",
         worker::BACKEND_METAL => "metal",
@@ -987,7 +1019,7 @@ fn probe(address: &str, token: &str) -> Result<(), Box<dyn Error>> {
     if worker.slots() > 1 {
         println!("  serves {} slots, a rank apiece", worker.slots());
         for slot in 1..worker.slots() {
-            match Worker::connect_to(address, token, slot) {
+            match Worker::connect_to(address, token, slot, transport) {
                 Ok(other) => println!(
                     "  slot {slot} is card {}, {}",
                     other.welcome.card, other.welcome.device
@@ -1107,10 +1139,82 @@ fn registered_probe(body: &[u8]) -> Option<usize> {
 }
 
 #[cfg(any(feature = "cuda", test))]
-fn wait_for_release(reader: &mut impl std::io::Read) -> Result<(), Box<dyn Error>> {
+struct RegisteredTransfer<'a> {
+    reader: &'a mut BufReader<TcpStream>,
+    writer: &'a TcpStream,
+    deadline: Instant,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl RegisteredTransfer<'_> {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| std::io::ErrorKind::TimedOut.into())
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl std::io::Read for RegisteredTransfer<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(self.remaining()?))?;
+        self.reader.read(bytes)
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl std::io::Write for RegisteredTransfer<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.writer.set_write_timeout(Some(self.remaining()?))?;
+        self.writer.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn publish_registered(
+    reader: &mut BufReader<TcpStream>,
+    writer: &mut BufWriter<TcpStream>,
+    request: u64,
+    descriptor: &[u8],
+    timeout: Duration,
+) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+
+    // Every reply is flushed. Keep the original reader because it can already
+    // hold part of the release, and time each socket operation against one deadline.
+    writer.flush()?;
+    let read = reader.get_ref().read_timeout()?;
+    let write = writer.get_ref().write_timeout()?;
+    let mut transfer = RegisteredTransfer {
+        reader,
+        writer: writer.get_ref(),
+        deadline: Instant::now() + timeout,
+    };
+    let result = worker::send(&mut transfer, Kind::Canvas, request, descriptor, &[])
+        .and_then(|()| wait_for_release(&mut transfer));
+    reader.get_ref().set_read_timeout(read)?;
+    writer.get_ref().set_write_timeout(write)?;
+    match result {
+        Err(error) if error.kind() == ErrorKind::WouldBlock => Err(ErrorKind::TimedOut.into()),
+        other => other,
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn wait_for_release(reader: &mut impl std::io::Read) -> std::io::Result<()> {
     let (header, _) = worker::receive(reader, 0)?;
     if header.kind != Kind::Release {
-        return Err(format!("a leader sent {:?} while memory waited", header.kind).into());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("a leader sent {:?} while memory waited", header.kind),
+        ));
     }
     Ok(())
 }
@@ -1357,7 +1461,7 @@ pub fn serve(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     use crate::cli::{option_number, parse_options};
     use crate::models::models_directory;
 
-    const USAGE: &str = "usage: mmh3 worker [--listen ADDR] [--models DIR] [--token FILE] [--devices CARD,CARD...] [--transport auto|socket] [--vram-budget GB] [--idle-unload SECONDS] | mmh3 worker --probe HOST[:PORT]";
+    const USAGE: &str = "usage: mmh3 worker [--listen ADDR] [--models DIR] [--token FILE] [--devices CARD,CARD...] [--transport auto|socket] [--vram-budget GB] [--idle-unload SECONDS] | mmh3 worker --probe HOST[:PORT] [--transport auto|socket]";
     let options = parse_options(
         arguments,
         &[
@@ -1381,17 +1485,17 @@ pub fn serve(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     // `--transport socket` keeps this machine's port to itself, so that a leader with one
     // exchanges over the socket as it would with a machine that has none. It is how the socket
     // path is tried between two machines that both have ports.
-    let socket_only = match options.get("transport").copied().unwrap_or("auto") {
-        "auto" => false,
-        "socket" => true,
-        other => return Err(format!("--transport must be auto or socket, not {other}").into()),
-    };
+    let transport = options
+        .get("transport")
+        .copied()
+        .unwrap_or("auto")
+        .parse()?;
     let token = match options.get("token") {
         Some(path) => std::fs::read_to_string(path)?.trim().to_owned(),
         None => String::new(),
     };
     if let Some(address) = options.get("probe") {
-        return probe(address, &token);
+        return probe(address, &token, transport);
     }
     let listen = options
         .get("listen")
@@ -1412,7 +1516,7 @@ pub fn serve(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         listener,
         models,
         token,
-        WorkerMode::Standalone { socket_only },
+        WorkerMode::Standalone(transport),
         cards,
     )
 }
@@ -1507,7 +1611,7 @@ struct Offer {
 #[cfg(any(feature = "cuda", feature = "metal"))]
 #[derive(Clone, Copy)]
 enum WorkerMode {
-    Standalone { socket_only: bool },
+    Standalone(Transport),
     Lent,
 }
 
@@ -1526,11 +1630,11 @@ fn serve_on(
     mode: WorkerMode,
     cards: Vec<usize>,
 ) -> Result<(), Box<dyn Error>> {
-    let (peer_bind, socket_only, announce) = match mode {
-        WorkerMode::Standalone { socket_only } => (listener.local_addr()?, socket_only, true),
+    let (peer_bind, transport, announce) = match mode {
+        WorkerMode::Standalone(transport) => (listener.local_addr()?, transport, true),
         // Only this process dials the control socket of a lent worker. Other
         // machines in the run still need to dial its peer listener.
-        WorkerMode::Lent => (SocketAddr::from(([0; 4], 0)), false, false),
+        WorkerMode::Lent => (SocketAddr::from(([0; 4], 0)), Transport::Auto, false),
     };
     #[cfg(feature = "cuda")]
     mmh3_cuda::check_device()?;
@@ -1614,7 +1718,7 @@ fn serve_on(
             let peer = stream
                 .peer_addr()
                 .map_or_else(|_| "?".to_owned(), |address| address.to_string());
-            let transport = WorkerTransport::new(&token, socket_only, peer_bind);
+            let transport = WorkerTransport::new(&token, transport, peer_bind);
             if let Err(error) = session(stream, &models, &checkpoints, transport, &slots) {
                 eprintln!("worker session with {peer} ended: {error}");
             }
@@ -1639,17 +1743,17 @@ struct Slot {
 #[derive(Clone, Copy)]
 struct WorkerTransport<'a> {
     token: &'a str,
-    socket_only: bool,
+    mode: Transport,
     peer_bind: SocketAddr,
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
 impl<'a> WorkerTransport<'a> {
-    fn new(token: &'a str, socket_only: bool, mut peer_bind: SocketAddr) -> Self {
+    fn new(token: &'a str, mode: Transport, mut peer_bind: SocketAddr) -> Self {
         peer_bind.set_port(0);
         Self {
             token,
-            socket_only,
+            mode,
             peer_bind,
         }
     }
@@ -1660,10 +1764,6 @@ impl<'a> WorkerTransport<'a> {
         } else {
             0
         }
-    }
-
-    fn rdma<T>(self, open: impl FnOnce() -> Option<T>) -> Option<T> {
-        if self.socket_only { None } else { open() }
     }
 }
 
@@ -1742,7 +1842,7 @@ fn session(
             // After we advertise paths the leader expects a registration and waits for a
             // descriptor. Only commit to that protocol after the paths have paired.
             let offered = hello.rdma.as_ref().and_then(|peer| {
-                let (connection, addresses) = transport.rdma(open_rdma)?;
+                let (connection, addresses) = transport.mode.rdma(open_rdma)?;
                 Some((join_rdma(connection, peer)?, addresses))
             });
             let welcome = Welcome {
@@ -1809,8 +1909,13 @@ fn session(
                         remote_keys: region.remote_keys().to_vec(),
                         handed: 0,
                     };
-                    reply(&mut writer, Kind::Canvas, &offer.encode(), &[])?;
-                    wait_for_release(&mut reader)?;
+                    publish_registered(
+                        &mut reader,
+                        &mut writer,
+                        header.request,
+                        &offer.encode(),
+                        Duration::from_millis(EXCHANGE_TIMEOUT as u64),
+                    )?;
                 }
                 None => reply(&mut writer, Kind::BandwidthDone, &[], &body)?,
             },
@@ -1968,8 +2073,7 @@ fn session(
                                 "decoded chunk {chunk} in {:.1} s, {megabytes} MiB to read",
                                 started.elapsed().as_secs_f64()
                             );
-                            reply(&mut writer, Kind::Canvas, &canvas.encode(), &[])?;
-                            wait_for_release(&mut reader)?;
+                            publish_registered(&mut reader, &mut writer, header.request, &canvas.encode(), Duration::from_millis(EXCHANGE_TIMEOUT as u64))?;
                             continue;
                         }
                         // Without one the canvas goes down the socket.
@@ -2713,7 +2817,7 @@ impl<'a> Exchanger<'a> {
             gated,
             leader_reader,
             leader_writer,
-            WorkerTransport::new(token, false, bind),
+            WorkerTransport::new(token, Transport::Auto, bind),
             run,
             room,
         )
@@ -2801,7 +2905,7 @@ impl<'a> Exchanger<'a> {
         &self,
         transport: WorkerTransport<'_>,
     ) -> Result<Vec<(usize, Rdma)>, Box<dyn Error>> {
-        let Some(device) = transport.rdma(rdma_device) else {
+        let Some(device) = transport.mode.rdma(rdma_device) else {
             return Ok(Vec::new());
         };
         let mut opened = Vec::new();
@@ -4694,6 +4798,78 @@ mod tests {
     }
 
     #[test]
+    fn registered_reply_keeps_buffered_releases_and_restores_timeouts() {
+        use super::{Duration, Kind, worker};
+        use std::io::{BufRead, BufReader, BufWriter};
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut leader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let previous = Some(Duration::from_secs(3));
+        stream.set_read_timeout(previous).unwrap();
+        stream.set_write_timeout(previous).unwrap();
+        leader.set_read_timeout(previous).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = BufWriter::new(stream);
+        worker::send(&mut leader, Kind::Release, 82, &[], &[]).unwrap();
+        worker::send(&mut leader, Kind::Ping, 83, &[], &[]).unwrap();
+        assert!(!reader.fill_buf().unwrap().is_empty());
+        let expired = super::publish_registered(&mut reader, &mut writer, 80, &[4], Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(expired.kind(), std::io::ErrorKind::TimedOut);
+        super::publish_registered(
+            &mut reader,
+            &mut writer,
+            81,
+            &[1, 2, 3],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let (response, data) = worker::receive(&mut leader, 3).unwrap();
+        assert_eq!((response.kind, response.request), (Kind::Canvas, 81));
+        assert_eq!(data, [1, 2, 3]);
+        let (next, _) = worker::receive(&mut reader, 0).unwrap();
+        assert_eq!((next.kind, next.request), (Kind::Ping, 83));
+        assert_eq!(reader.get_ref().read_timeout().unwrap(), previous);
+        assert_eq!(writer.get_ref().write_timeout().unwrap(), previous);
+    }
+
+    #[test]
+    fn a_missing_or_partial_release_expires() {
+        use super::{Duration, Kind, worker};
+        use std::io::{BufReader, BufWriter, Write};
+        use std::net::{TcpListener, TcpStream};
+        let mut release = Vec::new();
+        worker::send(&mut release, Kind::Release, 9, &[], &[]).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        for partial in [&[][..], &release[..release.len() - 1]] {
+            let mut leader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            let guard = Some(Duration::from_secs(3));
+            stream.set_read_timeout(guard).unwrap();
+            leader.set_read_timeout(guard).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = BufWriter::new(stream);
+            leader.write_all(partial).unwrap();
+            let start = std::time::Instant::now();
+            let error = super::publish_registered(
+                &mut reader,
+                &mut writer,
+                8,
+                &[1],
+                Duration::from_millis(50),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            assert!(start.elapsed() < guard.unwrap());
+            assert_eq!(reader.get_ref().read_timeout().unwrap(), guard);
+            assert_eq!(writer.get_ref().write_timeout().unwrap(), None);
+            let (response, data) = worker::receive(&mut leader, 1).unwrap();
+            assert_eq!((response.kind, data), (Kind::Canvas, vec![1]));
+        }
+    }
+
+    #[test]
     fn only_an_empty_release_returns_the_registration() {
         use super::{Kind, worker};
         for (kind, payload, ok) in [
@@ -4933,7 +5109,7 @@ mod tests {
             let mut target = worker.local_addr().unwrap();
             let _leader = TcpStream::connect(target).unwrap();
             let (_session, _) = worker.accept().unwrap();
-            let transport = super::WorkerTransport::new("", true, target);
+            let transport = super::WorkerTransport::new("", super::Transport::Socket, target);
             let peer = TcpListener::bind(transport.peer_bind).unwrap();
             let flag = mmh3_core::worker::PEER_LISTENER_LOOPBACK;
             assert_eq!(transport.listener_flags(), flag);
@@ -4959,15 +5135,19 @@ mod tests {
     #[cfg(any(feature = "cuda", feature = "metal"))]
     #[test]
     fn relay_socket_mode_skips_rdma_even_when_a_device_exists() {
-        let auto = super::WorkerTransport::new("", false, "0.0.0.0:7833".parse().unwrap());
+        let auto = super::WorkerTransport::new(
+            "",
+            super::Transport::Auto,
+            "0.0.0.0:7833".parse().unwrap(),
+        );
         assert_eq!(auto.listener_flags(), 0);
         let socket = super::WorkerTransport {
-            socket_only: true,
+            mode: super::Transport::Socket,
             ..auto
         };
-        assert_eq!(auto.rdma(|| Some(3)), Some(3));
+        assert_eq!(auto.mode.rdma(|| Some(3)), Some(3));
         assert_eq!(
-            socket.rdma(|| panic!("socket worker probed RDMA")),
+            socket.mode.rdma(|| panic!("socket worker probed RDMA")),
             None::<i32>
         );
     }
@@ -5193,7 +5373,11 @@ mod tests {
         let (server, _) = listener.accept().unwrap();
         send(&mut client, Kind::Ping, 8, &[], &[]).unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
-        let transport = super::WorkerTransport::new("", true, listener.local_addr().unwrap());
+        let transport = super::WorkerTransport::new(
+            "",
+            super::Transport::Socket,
+            listener.local_addr().unwrap(),
+        );
         assert!(super::session(server, std::path::Path::new("."), &[], transport, &[]).is_err());
         let (header, reason) = receive(&mut client, super::HELLO_LIMIT).unwrap();
         assert_eq!(header.request, 8);
