@@ -15,7 +15,7 @@
 //! device says it has left whether a whole checkpoint fits, and keeps back units only within it.
 
 use crate::model::{Loaded, Weight, Weights};
-use crate::{Error, PAGE, Region, Result, free_bytes};
+use crate::{Error, PAGE, Region, Result, free_bytes, memory_budget};
 use mmh3_core::safetensors::{SafeTensors, TensorInfo};
 use mmh3_core::streaming::{Arrangement, Files, Piece, Unit, UnitReader, UnitTensor};
 use std::collections::{HashMap, VecDeque};
@@ -172,6 +172,7 @@ pub(crate) struct Stream {
     loaded: Vec<bool>,
     /// The memory a call computes in that the kept units were chosen beside, once they were.
     settled: Option<usize>,
+    rank: Option<RankShare>,
     loader: Option<Loader>,
     /// The regions units read on the way take turns in, which nothing holds.
     spare: Vec<Arc<Region>>,
@@ -181,6 +182,23 @@ pub(crate) struct Stream {
     regions: usize,
     /// Whether units may be kept back at all.
     keeps: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RankShare {
+    pub slots: usize,
+    pub fixed: usize,
+}
+
+fn rank_room(free: usize, held: usize, budget: usize, rank: Option<RankShare>) -> (usize, bool) {
+    let Some(RankShare { slots, fixed }) = rank else {
+        return (free.saturating_add(held), false);
+    };
+    // Every sibling can see the same free bytes. Only this rank can reuse its own
+    // blocks, and even a warm rank must leave the others their share of the device.
+    let available = (free / slots).saturating_add(held);
+    let share = (budget / slots).saturating_sub(fixed);
+    (available.min(share), available >= share)
 }
 
 impl Stream {
@@ -202,6 +220,7 @@ impl Stream {
             projections: None,
             give_up,
             settled: None,
+            rank: None,
             loader: None,
             spare: Vec::new(),
             used: VecDeque::new(),
@@ -453,8 +472,10 @@ impl Stream {
         &mut self,
         weights: &Weights,
         work: usize,
+        rank: Option<RankShare>,
         release: &mut dyn FnMut() -> bool,
     ) -> Result<()> {
+        self.rank = rank;
         self.plan(weights, work, release)?;
         if self.kept.iter().all(|&keep| keep) {
             let count = self.give_up.len();
@@ -490,11 +511,10 @@ impl Stream {
                 .sum();
             let total = self.total();
             loop {
-                let available = free_bytes()?
-                    .saturating_add(held)
-                    .saturating_sub(work)
-                    .saturating_sub(HEADROOM);
-                if available >= total || !release() {
+                let (free, budget) = memory_budget()?;
+                let (room, bounded) = rank_room(free, held, budget, self.rank);
+                let available = room.saturating_sub(work).saturating_sub(HEADROOM);
+                if available >= total || bounded || !release() {
                     break available;
                 }
             }
@@ -737,6 +757,28 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn sibling_plans_respect_free_memory_and_the_process_limit() {
+        let budget = 10_001;
+        let rank = |fixed| Some(RankShare { slots: 2, fixed });
+        let first = rank_room(budget - 200, 0, budget, rank(200));
+        let second = rank_room(budget - 200 - 400, 0, budget, rank(400));
+        assert_eq!(first, (4_800, true));
+        assert_eq!(first.0 + 200 + second.0 + 400, budget - 1);
+        assert_eq!(rank_room(100, 4_750, budget, rank(200)), first);
+        assert_eq!(rank_room(100, 4_600, budget, rank(200)), (4_650, false));
+        assert_eq!(rank_room(100, 0, budget, rank(6_000)), (0, true));
+        assert_eq!(rank_room(6_500, 2_500, budget, None), (9_000, false));
+
+        // Both cold ranks may plan before the cached text encoder has been evicted.
+        let free = 54 - 24 - 2;
+        let cold = rank_room(free, 0, 54, rank(1));
+        assert_eq!(cold, (14, false));
+        assert_eq!(2 * cold.0, free);
+        assert_eq!(rank_room(52, 0, 54, rank(1)), (26, true));
+        assert_eq!(rank_room(26, 0, 54, rank(1)), (13, false));
+    }
+
+    #[test]
     fn changing_heads_only_discards_the_projection_and_streams_both_parts_together() {
         let file = SafeTensors::open(Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -783,7 +825,9 @@ mod tests {
         let split = stream.units[0].bytes() + stream.units[count].bytes();
         assert_eq!(stream.total(), last * split + unsplit);
         assert!(weights.array(&format!("{last}.projection")).is_ok());
-        stream.prepare_worker(&weights, 1, &mut || false).unwrap();
+        stream
+            .prepare_worker(&weights, 1, None, &mut || false)
+            .unwrap();
         assert!(stream.loaded.iter().all(|&loaded| loaded));
         select(&mut stream, 0).unwrap();
         assert!(stream.loaded.iter().all(|&loaded| loaded));
@@ -827,7 +871,9 @@ mod tests {
                 assert!(weights.array(&norm).is_err());
             }
         }
-        stream.prepare_worker(&weights, 1, &mut || false).unwrap();
+        stream
+            .prepare_worker(&weights, 1, None, &mut || false)
+            .unwrap();
         assert!(stream.loaded.iter().all(|&loaded| loaded));
     }
 

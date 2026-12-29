@@ -223,11 +223,17 @@ pub fn memory_info() -> Result<(usize, usize)> {
 
 /// Bytes this process may still fill: what the device leaves it, held to what the limit leaves.
 pub fn free_bytes() -> Result<usize> {
-    let (free, _) = memory_info()?;
-    Ok(match LIMIT.load(Ordering::Relaxed) {
-        0 => free,
-        limit => free.min(limit.saturating_sub(ALLOCATED.load(Ordering::Relaxed))),
-    })
+    Ok(memory_budget()?.0)
+}
+
+fn memory_budget() -> Result<(usize, usize)> {
+    let (free, total) = memory_info()?;
+    let limit = LIMIT.load(Ordering::Relaxed);
+    if limit == 0 {
+        return Ok((free, total));
+    }
+    let left = limit.saturating_sub(ALLOCATED.load(Ordering::Relaxed));
+    Ok((free.min(left), total.min(limit)))
 }
 
 /// Bytes in live allocations and reservations for allocations in progress in this process.

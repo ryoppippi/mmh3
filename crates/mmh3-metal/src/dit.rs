@@ -6,7 +6,7 @@ use crate::{
     ops::{Array, PackedRows, QkvLayout, RowMap, attends_in_half},
     shard::ShardContext,
     sparse::SparsePass,
-    streaming::{Pass, Stream, fits},
+    streaming::{Pass, RankShare, Stream, fits},
     vae::dwd::DwdFeatures,
     veda::{VedaPass, VedaWeights},
 };
@@ -883,11 +883,27 @@ impl MetalDit {
         heads: Range<usize>,
         release: &mut dyn FnMut() -> bool,
     ) -> Result<()> {
+        self.prepare_shared_rank(tokens, heads, 1, release)
+    }
+
+    /// Shares this process's working set among the ranks that will run the step together.
+    pub fn prepare_shared_rank(
+        &self,
+        tokens: usize,
+        heads: Range<usize>,
+        local_ranks: usize,
+        release: &mut dyn FnMut() -> bool,
+    ) -> Result<()> {
         let rows = self.partial_rows(heads)?;
         if let Some(stream) = &self.stream {
             let mut stream = stream.borrow_mut();
             self.select_heads(&mut stream, rows)?;
-            stream.prepare_worker(&self.weights, self.work_bytes(tokens), release)?;
+            let rank = (local_ranks > 1).then(|| RankShare {
+                slots: local_ranks,
+                fixed: self.weights.fixed_bytes()
+                    + self.veda.as_ref().map_or(0, VedaWeights::allocated_bytes),
+            });
+            stream.prepare_worker(&self.weights, self.work_bytes(tokens), rank, release)?;
         }
         Ok(())
     }

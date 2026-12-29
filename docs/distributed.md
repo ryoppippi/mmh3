@@ -30,8 +30,15 @@ that is also somebody's desktop.
 A worker serves every GPU its machine has. The leader connects once per card, each connection
 computes on its own card and keeps its models there, and **each card takes a rank of its own**, so a
 worker with two cards is two ranks of a shared step and decodes two chunks at once. `--devices 1`
-lends card 1 alone instead, and `--devices 0,2` the two cards it names. Then on the machine the user
-runs:
+lends card 1 alone instead, and `--devices 0,2` the two cards it names.
+
+Metal exposes one GPU. To exercise a shared step on one Mac, `--devices 0,0` gives the Rust
+worker two slots on that GPU. They share one process budget. For example, with
+`--vram-budget 10` each slot plans for at most 5 GiB, including the weights that always stay
+loaded, working memory and headroom. A slot streams any blocks it cannot keep. The budget must
+still cover the memory needed to run both ranks together.
+
+On the machine that will lead the run:
 
 ```sh
 target/release/mmh3 generate --out out.mp4 --prompt "..." \

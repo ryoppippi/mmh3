@@ -1493,6 +1493,10 @@ pub(crate) struct PackedRows {
 }
 
 impl PackedRows {
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.buffer.0.reserved + self.scales.buffer.0.reserved
+    }
+
     /// Whether rows of `width` values at `precision` can be packed by `add_norm_pack`.
     pub(crate) fn fit(width: usize, precision: LinearPrecision) -> bool {
         precision != LinearPrecision::Fp32
