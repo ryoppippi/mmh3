@@ -46,6 +46,10 @@ test: $(RUNTIME) codecs
 host-test: | $(OUT)
 	$(CXX) -std=c++17 -Wall -Wextra -Werror $(CUDA)/tests/bf16.cpp -o $(OUT)/bf16-test
 	$(OUT)/bf16-test
+	$(CXX) -DMMH3_FP8_SM=89 -std=c++17 -Wall -Wextra -Werror -I$(CUDA)/ops/tests -I$(CUDA_KERNELS) $(CUDA)/tests/quantized.cpp -o $(OUT)/quantized-test
+	$(OUT)/quantized-test
+	$(CXX) -DMMH3_FP8_SM=0 -std=c++17 -Wall -Wextra -Werror -I$(CUDA)/ops/tests -I$(CUDA_KERNELS) $(CUDA)/tests/quantized.cpp -o $(OUT)/quantized-disabled-test
+	$(OUT)/quantized-disabled-test
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -I$(CUDA)/ops/tests -I$(CUDA_KERNELS) $(CUDA)/tests/device.cpp -o $(OUT)/device-test
 	$(OUT)/device-test
 	$(MAKE) -C engine/models/h3codec test-abi test-native
@@ -100,10 +104,16 @@ else
 $(error RDMA must be unavailable or verbs)
 endif
 
-NVFLAGS := -std=c++17 -O2 -arch=$(CUDA_ARCH) -Xcompiler=-fPIC
+GENCODE := -gencode=arch=$(patsubst sm_%,compute_%,$(CUDA_ARCH)),code=$(CUDA_ARCH)
+NVFLAGS := -std=c++17 -O2 $(GENCODE) -Xcompiler=-fPIC
 OBJ := $(OUT)/$(CUDA_ARCH)
 OBJECTS := $(addprefix $(OBJ)/,runtime.o ops.o attention.o gemm.o video.o bench_memory.o mma_peak.o)
-OBJECTS += $(OBJ)/bf16.o $(OBJ)/native_attention.o $(OBJ)/native_qk_norm.o
+OBJECTS += $(OBJ)/bf16.o $(OBJ)/native_attention.o $(OBJ)/native_qk_norm.o $(OBJ)/quantized.o
+
+FP8_SM := $(shell echo "$(CUDA_ARCH)" | sed -En 's/^sm_(89|9[0-9]|[1-9][0-9]{2,})[af]?$$/\1/p')
+ifneq ($(FP8_SM),)
+OBJECTS += $(OBJ)/native_quantized_attention.o
+endif
 
 $(OBJ):
 	mkdir -p "$@"
@@ -117,6 +127,10 @@ $(OBJ)/ops.o: $(OUT)/ops.cu | $(OBJ)
 $(OBJ)/attention.o: $(CUDA)/attention/attention.cu | $(OBJ)
 	$(NVCC) $(NVFLAGS) -c "$<" -o "$@"
 
+$(OBJ)/quantized.o: $(CUDA)/attention/quantized.cu $(CUDA)/launch.h $(CUDA_KERNELS)/tensor_core.cuh $(CUDA_KERNELS)/attention_workspace.cuh | $(OBJ)
+	$(NVCC) $(NVFLAGS) -DMMH3_FP8_SM=$(or $(FP8_SM),0) $(if $(filter %a,$(CUDA_ARCH)),-DMMH3_EXACT_SM) \
+	    -I$(CUDA_KERNELS) -c "$<" -o "$@"
+
 $(OBJ)/bf16.o: $(CUDA)/attention/bf16.cu $(CUDA)/launch.h $(CUDA_KERNELS)/tensor_core.cuh | $(OBJ)
 	$(NVCC) $(NVFLAGS) -I$(CUDA_KERNELS) -c "$<" -o "$@"
 
@@ -124,7 +138,7 @@ $(OBJ)/bf16.o: $(CUDA)/attention/bf16.cu $(CUDA)/launch.h $(CUDA_KERNELS)/tensor
 $(OBJ)/native_%.o: $(CUDA_KERNELS)/%.cu $(wildcard $(CUDA_KERNELS)/*.cuh) | $(OBJ)
 	$(if $(filter sm_%,$(CUDA_ARCH)),,$(error CUDA_ARCH must be a machine target such as sm_89))
 	$(NVCC) -std=c++17 -O3 -lineinfo -Xcompiler=-fPIC \
-	    -gencode=arch=$(patsubst sm_%,compute_%,$(CUDA_ARCH)),code=$(CUDA_ARCH) -c "$<" -o "$@"
+	    $(GENCODE) -c "$<" -o "$@"
 
 $(OBJ)/gemm.o: $(CUDA)/gemm/gemm.cu | $(OBJ)
 	$(NVCC) $(NVFLAGS) -c "$<" -o "$@"
@@ -137,5 +151,6 @@ $(OBJ)/%.o: $(CUDA)/%.cu $(CUDA)/launch.h $(CUDA)/video.h | $(OBJ)
 
 .PHONY: force
 $(RUNTIME): $(OBJECTS) force | $(GPU)/lib
-	$(AR) rcs "$@" $(OBJECTS)
+	@set -e; archive="$@.$$$$"; trap 'rm -f "$$archive"' EXIT; \
+	    $(AR) rcs "$$archive" $(OBJECTS); mv "$$archive" "$@"
 endif

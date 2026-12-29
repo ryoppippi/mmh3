@@ -74,14 +74,14 @@ fn attention_inputs(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: O
 }
 
 fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Option<h3graph.Buffer>, mode: Attention, layer: u64) -> h3graph.Buffer fails { h3graph.Problem } {
-    if mode.precision == .Bf16 {
+    if mode.precision == .Bf16 || mode.precision == .Int8Fp8 {
         if !mode.rank.is_none() || !mode.veda.is_none() || !mode.sparse.is_none() || mode.vsa {
-            fail h3graph.Problem { message: "BF16 attention requires a local dense step" }
+            fail h3graph.Problem { message: "native CUDA attention requires a local dense step" }
         }
         let q = g.vector("${p}.attn.q_norm.weight")?
         let k = g.vector("${p}.attn.k_norm.weight")?
         let qkv = x.project(mut g,"${p}.attn.qkv_proj")?
-        let result = h3attn.dense_bf16(mut g,qkv,heads,q,k,0.00001,angles,mode.windows)?
+        let result = h3attn.dense_cuda(mut g,qkv,heads,q,k,0.00001,angles,mode.windows,mode.precision == .Int8Fp8)?
         return h3linear.linear(mut g,result,"${p}.attn.out_proj")?
     }
     if mode.rank is .Some(span) {
@@ -120,7 +120,9 @@ fn mlp(mut g: h3graph.Graph, x: h3graph.Buffer, p: str) -> h3graph.Buffer fails 
     h3linear.linear_gated(mut g, gate, "${p}.mlp.fc2")?
 }
 
-pub fn refine(mut g: h3graph.Graph, model: h3lead.Model, text: h3graph.Buffer, mode: Attention) -> h3graph.Buffer fails { h3graph.Problem } {
+pub fn refine(mut g: h3graph.Graph, model: h3lead.Model, text: h3graph.Buffer, move mode: Attention) -> h3graph.Buffer fails { h3graph.Problem } {
+    // As in Rust, only the main denoiser quantises Q, K and V.
+    if mode.precision == .Int8Fp8 { mode.precision = .Bf16 }
     let state = h3linear.linear(mut g, text, "condition_proj")?
     for i in 0..model.refiners {
         let p = "token_refiner.blocks.$i"

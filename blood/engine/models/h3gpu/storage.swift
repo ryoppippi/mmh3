@@ -45,6 +45,9 @@ public func gpuDestroy(_ ctx: UnsafeMutableRawPointer) { metalDestroy(ctx) }
 @_cdecl("mmh3_gpu_supports_tensor_ops")
 public func gpuFast(_ ctx: UnsafeMutableRawPointer) -> Bool { metalSupportsTensorOps(ctx) }
 
+@_cdecl("mmh3_gpu_int8_fp8")
+public func gpuInt8Fp8(_: UnsafeMutableRawPointer) -> Int32 { 0 }
+
 @_cdecl("mmh3_gpu_submit")
 public func gpuSubmit(_ ctx: UnsafeMutableRawPointer) -> Int32 { metalSubmit(ctx) }
 

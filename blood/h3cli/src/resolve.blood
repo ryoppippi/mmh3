@@ -164,9 +164,9 @@ pub fn graph_precision(o: Options, backend: str, tensor_ops: bool) -> Precision 
     let attention = if o.attention_precision.is_empty() { "fp16" } else { o.attention_precision.clone() }
     match attention {
         "fp16" | "fp32" | "int8-fp16" => ()
-        "bf16" => {
+        "bf16" | "int8-fp8" => {
             if backend != "cuda" || o.attention != "dense" || !o.workers.is_empty() {
-                fail bad("BF16 requires local CUDA denoising with --attention dense")
+                fail bad("$attention requires local CUDA denoising with --attention dense")
             }
         }
         _ => fail bad("unsupported graph attention precision $attention")

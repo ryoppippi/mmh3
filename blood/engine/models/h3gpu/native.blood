@@ -10,6 +10,7 @@ pub shareable extern service Gpu {
     fn create(index: u32, @ptr ops: [u8], @ptr matmul: [u8]) -> u64 = "mmh3_gpu_create_on"
     fn destroy(ctx: u64) = "mmh3_gpu_destroy"
     fn supports(ctx: u64) -> bool = "mmh3_gpu_supports_tensor_ops"
+    fn int8_fp8(ctx: u64) -> i32 = "mmh3_gpu_int8_fp8"
     fn storage(buf: u64, size: u64) -> u64 = "mmh3_gpu_storage"
     fn mark_weight(buf: u64) = "mmh3_gpu_mark_weight"
     fn submit(ctx: u64) -> i32 = "mmh3_gpu_submit"
@@ -66,6 +67,8 @@ pub fn Device.open_on(index: u32, ops: [u8], matmul: [u8]) -> Device needs { Gpu
     if ctx == 0 { fail h3graph.Problem { message: "could not initialise GPU" } }
     Device { ctx, index, fast: Gpu.supports(ctx) }
 }
+
+pub fn Device.supports_int8_fp8(d: Device) -> bool needs { Gpu } { Gpu.int8_fp8(d.ctx) == 1 }
 
 pub fn Device.close(move d: Device) needs { Gpu } { let Device { ctx, .. } = move d
     Gpu.destroy(ctx) }

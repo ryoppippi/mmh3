@@ -56,8 +56,9 @@ This example requires the named DWD file. Filesystem helpers fail with `Error`. 
 `local_precision(options, backend, tensor_ops)` returns attention and linear strings for local steps. Metal defaults to fp16 and int8 with tensor operations, fp32 and mps-fp16 otherwise. It accepts fp32, fp16 or int8-fp16 attention, fp32, fp16, int8 or mps-fp16 linear precision and adapter mode. CUDA defaults to bf16 and int8, also accepts int8-fp8 and nvfp4 respectively, requires bf16 for Veda and rejects seed batches. Parse accepts the union so a worker can supply another backend.
 
 `graph_precision(options, backend, tensor_ops)` selects the portable graph's
-precision. It defaults to FP16 attention and INT8 linear layers. Explicit BF16
-attention requires the local CUDA graph with dense attention. It applies to the
-denoiser and token refiner. The worker protocol does not carry this choice.
+precision. It defaults to FP16 attention and INT8 linear layers. Explicit
+`bf16` and `int8-fp8` require the local CUDA graph with dense attention.
+Both use BF16 in the token refiner. Only the denoiser uses INT8 and FP8
+when selected. The worker protocol does not carry these choices.
 
 Run `blood check`, `blood lint` and `blood test` in this package with `BLOOD_JOBS=1`. Tests include the argument layouts from `tools/benchmark_seeds.py` for image, native MP4 and raw video with PCM.
