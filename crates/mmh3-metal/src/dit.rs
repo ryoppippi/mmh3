@@ -3,7 +3,7 @@
 use crate::{
     AttentionPrecision, Device, Error, Result,
     model::Weights,
-    ops::{Array, PackedRows, RowMap, attends_in_half},
+    ops::{Array, PackedRows, QkvLayout, RowMap, attends_in_half},
     shard::ShardContext,
     sparse::SparsePass,
     streaming::{Pass, Stream, fits},
@@ -502,7 +502,7 @@ impl MetalDit {
                 packed,
                 normed,
                 &qkv_name,
-                c.heads,
+                QkvLayout::Planar128(c.heads),
                 (&q_norm, &k_norm),
                 c.norm_eps,
                 angles,
