@@ -133,6 +133,7 @@ fn one_worker_returns_the_same_video_and_audio_as_local_steps() {
 
     let file = SafeTensors::open(Path::new(FIXTURE)).unwrap();
     let dit = MetalDit::load(&file, "weight.").unwrap();
+    let worker = MetalDit::load_resident(&file, "weight.").unwrap();
     let mut video = unbatched(tensor(&file, "input.video"));
     // More than four columns of patches put neighbouring rows in different VSA cubes.
     video.shape[3] *= 2;
@@ -152,7 +153,7 @@ fn one_worker_returns_the_same_video_and_audio_as_local_steps() {
     let order = mmh3_core::dit::vsa::VsaPlan::for_layout(&layout).video_order;
     assert!(order.iter().copied().ne(0..order.len()));
     let tokens = layout.len();
-    let mut exchange = WholeExchange::new(dit.device());
+    let mut exchange = WholeExchange::new(worker.device());
     let mut rank = ShardContext {
         shard: Shard::even(0, 1, tokens, dit.config().heads, 1),
         exchange: &mut exchange,
@@ -163,7 +164,8 @@ fn one_worker_returns_the_same_video_and_audio_as_local_steps() {
         ..SparseAttention::default()
     };
     let vsa = SparseAttention::vsa(0.5);
-    let prepared = dit.prepare_text(&inputs.context).unwrap();
+    worker.prepare_worker(tokens, &mut || false).unwrap();
+    let prepared = worker.prepare_text(&inputs.context).unwrap();
     for sparse in [None, Some(&sol), Some(&vsa)] {
         let local = dit.forward(&inputs, &[], sparse).unwrap();
         let part = prepared.forward_shard(&inputs, sparse, &mut rank).unwrap();
@@ -174,10 +176,10 @@ fn one_worker_returns_the_same_video_and_audio_as_local_steps() {
         assert!(rank.timing.gather.is_zero() && rank.timing.attend.is_zero());
     }
     rank.shard.tokens[0].start = 1;
-    assert!(dit.forward_shard(&inputs, None, &mut rank).is_err());
+    assert!(worker.forward_shard(&inputs, None, &mut rank).is_err());
     rank.shard.tokens[0].start = 0;
     rank.shard.heads[0].end -= 1;
-    assert!(dit.forward_shard(&inputs, None, &mut rank).is_err());
+    assert!(worker.forward_shard(&inputs, None, &mut rank).is_err());
 }
 
 #[test]
