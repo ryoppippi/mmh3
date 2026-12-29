@@ -131,8 +131,13 @@ supporting stages. Metal exposes the system default device as card zero.
 A worker serves every visible card by default. With `worker --devices 2,0`, protocol
 slots 0 and 1 report cards 2 and 0 respectively. The six connection handlers allow
 up to six slots. Each slot owns its context, model and prompt caches, memory budget
-and idle timer. Repeating an index creates independent ranks sharing the same physical
-memory. Multi-slot workers read checkpoints serially within each slot.
+and idle timer. Multi-slot workers read checkpoints serially within each slot.
+
+Repeating an index creates independent ranks on the same physical GPU. Blood applies
+`--vram-budget` to each slot. For example, `--devices 0,0 --vram-budget 5` gives each
+graph up to 5 GiB. Metal compares allocations across the process with the combined
+10 GiB when deciding whether to reclaim idle buffers. The equivalent Rust worker
+uses `--devices 0,0 --vram-budget 10` because Rust divides the process budget.
 
 A worker with INT8 tensor operations and a diffusion checkpoint directory reports product
 and attention throughput in its protocol v5 handshake. On Metal, both hosts can read the

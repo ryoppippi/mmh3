@@ -35,8 +35,8 @@ pub linear struct Device {
     fast: bool,
     fused_qkv: bool = false,
     budget: u64 = 0,
-    // A resident server can temporarily subtract retained weights from the graph
-    // budget. The native allocator already sees those weights on the device.
+    // Metal sees every context on this device, including weights temporarily
+    // excluded from the graph budget and buffers held by other worker slots.
     priv pool_limit: u64 = 0,
 }
 
@@ -86,6 +86,28 @@ pub fn Device.limit(mut d: Device, gib: f32) fails { h3graph.Problem } {
     }
     d.budget = (gib.to_f64() * 1073741824.0).to_u64()
     d.pool_limit = d.budget
+}
+
+priv fn device_pool_limit(bytes: u64, index: u64, cards: [u64]) -> u64 fails { h3graph.Problem } {
+    let count = 0u64
+    for card in cards { if card == index { count += 1 } }
+    if count == 0 { fail h3graph.Problem { message: "device has no worker slot" } }
+    if bytes > std.u64.MAX/count { return std.u64.MAX }
+    bytes*count
+}
+
+pub fn Device.worker_limit(mut d: Device, gib: f32, cards: [u64]) needs { Gpu } fails { h3graph.Problem } {
+    d.limit(gib)?
+    if Gpu.backend() == 1 { d.pool_limit = device_pool_limit(d.budget,d.index.to_u64(),cards)? }
+}
+
+test "pool pressure counts only slots on the current device" {
+    let cards = [2u64,0,2]
+    assert device_pool_limit(0,2,cards)? == 0
+    assert device_pool_limit(15,0,cards)? == 15
+    assert device_pool_limit(15,2,cards)? == 30
+    assert device_pool_limit(std.u64.MAX/2+1,2,cards)? == std.u64.MAX
+    assert (try device_pool_limit(15,1,cards)).is_err()
 }
 
 fn checked_memory(status: i32, data: [u64; 2]) -> [u64; 2] fails { h3graph.Problem } {
