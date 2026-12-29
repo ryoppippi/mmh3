@@ -1493,6 +1493,13 @@ pub(crate) struct PackedRows {
 }
 
 impl PackedRows {
+    // Keep each remaining row in the same product lane and avoid switching
+    // from the full INT8 product to its short variant.
+    pub(crate) fn discardable(prefix: usize, rows: usize) -> usize {
+        let limit = prefix.min(rows.saturating_sub(INT8_GROUP.0));
+        limit / INT8_PRODUCT_TILE * INT8_PRODUCT_TILE
+    }
+
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.buffer.0.reserved + self.scales.buffer.0.reserved
     }
@@ -2022,6 +2029,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn output_rows_keep_their_product_lanes_and_kernel() {
+        assert_eq!(PackedRows::discardable(127, 640), 0);
+        assert_eq!(PackedRows::discardable(128, 192), 128);
+        assert_eq!(PackedRows::discardable(128, 191), 0);
+        assert_eq!(PackedRows::discardable(513, 514), 384);
+        assert_eq!(PackedRows::discardable(0, 2), 0);
     }
 
     #[test]

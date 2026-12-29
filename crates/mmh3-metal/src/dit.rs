@@ -473,6 +473,29 @@ impl MetalDit {
         Ok(added)
     }
 
+    fn output_prefix(&self, layout: &PackedLayout, layer: usize) -> usize {
+        let audio = layout.segment(SegmentKind::Audio);
+        let video = layout.segment(SegmentKind::Video);
+        let first = if audio.is_empty() {
+            video.start
+        } else {
+            audio.start.min(video.start)
+        };
+        let skip = PackedRows::discardable(first, layout.len());
+        if skip > 0
+            && ["attn.out_proj", "mlp.fc1", "mlp.fc2"]
+                .into_iter()
+                .all(|part| {
+                    self.weights
+                        .can_stack_rows(&format!("blocks.{layer}.{part}"), layout.len())
+                })
+        {
+            skip
+        } else {
+            0
+        }
+    }
+
     /// A block's attention, block-sparse with `sparse`. `project` is a layer of the block's own
     /// applied to the block's input, which is either rows as they are or rows already packed for
     /// its products.
@@ -483,6 +506,7 @@ impl MetalDit {
         prefix: &str,
         angles: Option<&Array>,
         attention: Option<BlockAttention>,
+        skip: usize,
     ) -> Result<Array> {
         let c = &self.config;
         let norm = |name: &str| -> Result<Array> {
@@ -543,6 +567,11 @@ impl MetalDit {
             Some(BlockAttention::Veda(veda, layer)) => veda.attend(&inputs, layer)?,
             Some(BlockAttention::Windows(count)) => inputs.attend_separately(count)?,
             None => inputs.attend()?,
+        };
+        let attended = if skip == 0 {
+            attended
+        } else {
+            attended.slice(skip, attended.rows - skip, 0, attended.cols)?
         };
         self.weights
             .linear(&attended, &format!("{prefix}.attn.out_proj"))
@@ -934,6 +963,7 @@ impl MetalDit {
                 &p,
                 None,
                 None,
+                0,
             )?)?;
             text = text.add(&self.mlp(&w.norm(&text, &format!("{p}.norm2"), c.norm_eps)?, &p)?)?;
             if let Some(pass) = &mut pass {
@@ -1165,7 +1195,7 @@ impl MetalDit {
         let video_rows = layout.segment(SegmentKind::Video);
         // The rows this rank carries. Without a shard that is every row, and nothing below knows
         // the difference.
-        let carried = match &shard {
+        let mut carried = match &shard {
             Some(context) => {
                 let shard = &context.shard;
                 let tokens = layout.len();
@@ -1207,7 +1237,7 @@ impl MetalDit {
         );
         let modulation_rows = layout.modulation_rows(&timesteps);
         let indices = &modulation_rows[carried.clone()];
-        let rows = if count == 1 {
+        let mut rows = if count == 1 {
             RowMap::new(d, indices)?
         } else {
             RowMap::new(d, &indices.repeat(count))?
@@ -1333,13 +1363,26 @@ impl MetalDit {
                 if let Some(updated) = updated {
                     hidden = updated;
                 }
+                // After the last attention no target can read a conditioning
+                // row again. A block capture still needs the full sequence.
+                let skip = if layer + 1 == c.layers && count == 1 && !capture.contains(&layer) {
+                    self.output_prefix(&layout, layer)
+                } else {
+                    0
+                };
                 let attended = self.attention(
                     &|name| w.linear_prepacked(&packed, normed.as_ref(), name),
                     Some((&packed, normed.as_ref())),
                     &p,
                     Some(&angles),
                     block_attention(layer),
+                    skip,
                 )?;
+                if skip > 0 {
+                    carried.start = skip;
+                    hidden = hidden.slice(skip, carried.len(), 0, width)?;
+                    rows = RowMap::new(d, &indices[skip..])?;
+                }
                 let (updated, normed, packed) = hidden.add_norm_pack(
                     Some((&attended, &m, 2)),
                     &w.vector(&format!("{p}.norm2.weight"))?,
@@ -1367,6 +1410,7 @@ impl MetalDit {
                         &p,
                         Some(&angles),
                         block_attention(layer),
+                        0,
                     )?,
                 };
                 hidden = hidden.add_gated(&attended, &m, &rows, 2)?;
@@ -1419,7 +1463,12 @@ impl MetalDit {
         for index in 0..count {
             let offset = index * layout.len();
             let features = if let Some((table, scale, rows)) = &normalisation {
-                let target = hidden.slice(offset + video_rows.start, video_rows.len(), 0, width)?;
+                let target = hidden.slice(
+                    offset + video_rows.start - carried.start,
+                    video_rows.len(),
+                    0,
+                    width,
+                )?;
                 let values = target
                     .norm(scale, 1e-5, true)?
                     .modulate(table, rows, 1, 0)?;
@@ -1640,6 +1689,30 @@ mod tests {
             sigma: 0.5,
             shift_video: 6.0,
             shift_audio: 3.0,
+        }
+    }
+
+    #[test]
+    #[ignore = "loads a 20 GB checkpoint on Metal"]
+    fn output_rows_match_a_complete_last_block() {
+        let Some(mut dit) = checkpoint(true) else {
+            return;
+        };
+        let c = dit.config();
+        let mut inputs = sample_inputs(c);
+        inputs.context.data = inputs.context.data.repeat(33);
+        inputs.context.shape[0] *= 33;
+        let layout = PackedLayout::for_inputs(&inputs);
+        let last = c.layers - 1;
+        let elements = layout.len() * c.hidden;
+        for precision in [crate::LinearPrecision::Int8, crate::LinearPrecision::Fp16] {
+            dit.set_linear_precision(precision).unwrap();
+            assert!(dit.output_prefix(&layout, last) > 0);
+            let full = dit.forward(&inputs, &[last], None).unwrap();
+            assert_eq!(full.blocks[0].1.len(), elements);
+            let result = dit.forward(&inputs, &[], None).unwrap();
+            assert_eq!(result.video, full.video);
+            assert_eq!(result.audio, full.audio);
         }
     }
 
@@ -2154,6 +2227,7 @@ mod tests {
                 "blocks.0",
                 None,
                 None,
+                0,
             )
             .unwrap()
             .to_f32()
