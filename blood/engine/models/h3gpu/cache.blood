@@ -102,6 +102,9 @@ fn Cache.weight(mut c: Cache, d: Device, files: Files, id: u64, offset: u64, byt
         if waiting.at != at { reserved = waiting.bytes }
     }
     let pending = if bytes > READ_CHUNK {
+        if Gpu.submit(d.ctx) != 0 {
+            fail h3graph.Problem { message: "cannot submit GPU work before reading $key" }
+        }
         ahead.take()
     } else { Option<Pending>.None }
     let h = if move pending is .Some(queued) {

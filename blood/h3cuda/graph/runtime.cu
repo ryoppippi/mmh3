@@ -96,6 +96,9 @@ Context *mmh3_gpu_create(const char *, const char *) {
 void mmh3_gpu_destroy(Context *ctx) { delete ctx; }
 bool mmh3_gpu_supports_tensor_ops(Context *ctx) { return ctx && ctx->blas; }
 
+// CUDA enqueues each operation on the stream at dispatch.
+int mmh3_gpu_submit(Context *ctx) { return ctx ? 0 : -1; }
+
 int mmh3_gpu_synchronize(Context *ctx) {
     return ctx ? status(cudaStreamSynchronize(ctx->stream), "synchronise") : -1;
 }
