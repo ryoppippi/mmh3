@@ -31,6 +31,31 @@ fn an_allocation_past_the_limit_finds_no_memory() {
 
     // Keep this in the same test: the limit and the allocation count belong to the process.
     concurrent_allocations_respect_the_limit(&device);
+    large_scratch_accounts_for_its_capacity();
+}
+
+fn large_scratch_accounts_for_its_capacity() {
+    let device = Device::new().unwrap();
+    let cols = 1 << 20;
+    let small = 64 * cols * 4;
+    let large = 72 * cols * 4;
+    drop(Array::zeros(&device, 72, cols).unwrap());
+    let before = device.stats();
+    let held = Array::zeros(&device, 64, cols).unwrap();
+    assert_eq!(device.stats().buffer_reuses, before.buffer_reuses + 1);
+    assert_eq!(mmh3_metal::allocated_bytes(), large);
+    assert_eq!(held.shape(), [64, cols]);
+    drop(held);
+    assert_eq!(mmh3_metal::allocated_bytes(), 0);
+
+    mmh3_metal::set_allocation_limit(small);
+    let exact = Array::zeros(&device, 64, cols).unwrap();
+    assert_eq!(mmh3_metal::allocated_bytes(), small);
+    assert_eq!(device.stats().buffer_reuses, before.buffer_reuses + 1);
+    drop(exact);
+    mmh3_metal::set_allocation_limit(0);
+    device.synchronize().unwrap();
+    assert_eq!(mmh3_metal::allocated_bytes(), 0);
 }
 
 fn concurrent_allocations_respect_the_limit(device: &Device) {

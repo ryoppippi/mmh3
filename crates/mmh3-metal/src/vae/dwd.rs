@@ -202,8 +202,7 @@ impl MetalDwdDecoder {
                     &plan.angles,
                     half,
                 )?;
-                let attended = plan.forward(inputs)?;
-                let delta = self.linear(&attended, &format!("{block}.attn.to_out"))?;
+                let delta = self.linear(&plan.forward(inputs)?, &format!("{block}.attn.to_out"))?;
                 hidden = hidden.add_scaled(&delta, &w.vector(&format!("{block}.scale1"))?)?;
             }
 
@@ -211,16 +210,20 @@ impl MetalDwdDecoder {
             let w1 = format!("{block}.ff.w1");
             let activated = if w.linear_precision == LinearPrecision::Int8 && w.is_int8(&w1) {
                 let packed = normalized.pack(Packing::Rotate, w.linear_precision)?;
+                drop(normalized);
                 w.linear_swiglu_prepacked(&packed, None, &w1)?
             } else {
                 self.linear(&normalized, &w1)?.swiglu()?
             };
             let delta = self.linear(&activated, &format!("{block}.ff.w2"))?;
+            drop(activated);
             hidden = hidden.add_scaled(&delta, &w.vector(&format!("{block}.scale2"))?)?;
         }
 
         let video = hidden.slice(0, grid.video_rows(), 0, DIM)?;
+        drop(hidden);
         let normalized = w.norm(&video, "norm_out", NORM_EPSILON)?;
+        drop(video);
         let frames = grid.output_frames();
         let (height, width) = (grid.height * PATCH, grid.width * PATCH);
         let pixels = Array::empty(device, 3, frames * height * width)?;

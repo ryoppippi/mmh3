@@ -134,6 +134,7 @@ unsafe extern "C" {
     fn mmh3_metal_submit(context: *mut c_void) -> i32;
     fn mmh3_metal_synchronize(context: *mut c_void) -> i32;
     fn mmh3_metal_alloc(context: *mut c_void, bytes: usize, data: *const c_void) -> *mut c_void;
+    fn mmh3_metal_scratch(context: *mut c_void, bytes: usize, capacity: *mut usize) -> *mut c_void;
     fn mmh3_metal_storage(
         buffer: *mut c_void,
         bytes: usize,
@@ -394,7 +395,17 @@ impl Device {
     }
 
     pub(crate) fn alloc(&self, bytes: usize, data: Option<&[u8]>) -> Result<Buffer> {
-        if bytes == 0 || data.is_some_and(|data| data.len() != bytes) {
+        self.allocate(bytes, Storage::Host(data))
+    }
+
+    /// GPU output. The queue may still be reading the previous contents, so host writes
+    /// such as a checkpoint read must use alloc instead.
+    pub(crate) fn scratch(&self, bytes: usize) -> Result<Buffer> {
+        self.allocate(bytes, Storage::Scratch)
+    }
+
+    fn allocate(&self, bytes: usize, storage: Storage<'_>) -> Result<Buffer> {
+        if bytes == 0 || matches!(storage, Storage::Host(Some(data)) if data.len() != bytes) {
             return Err(Error::new(
                 "Metal buffers must have a nonzero, matching size".into(),
             ));
@@ -403,23 +414,45 @@ impl Device {
         // Reserve before entering the native runtime: its lock does not cover this counter,
         // and another thread must count this allocation even while it is waiting for that lock.
         reserve(bytes)?;
-        // SAFETY: optional data covers bytes, and the native call copies it before returning.
+        let mut capacity = bytes;
+        let context = self.0.0.as_ptr();
+        // SAFETY: the context owns the queue. The native call copies any initial data and
+        // writes the optional capacity before returning. It retains neither address.
         let pointer = NonNull::new(unsafe {
-            mmh3_metal_alloc(
-                self.0.0.as_ptr(),
-                bytes,
-                data.map_or(std::ptr::null(), |data| data.as_ptr().cast()),
-            )
+            match storage {
+                Storage::Host(data) => mmh3_metal_alloc(
+                    context,
+                    bytes,
+                    data.map_or(std::ptr::null(), |data| data.as_ptr().cast()),
+                ),
+                Storage::Scratch => {
+                    // A larger buffer could crowd out later allocations under a fixed budget.
+                    let actual = if LIMIT.load(Ordering::Relaxed) == 0 {
+                        &raw mut capacity
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    mmh3_metal_scratch(context, bytes, actual)
+                }
+            }
         })
         .ok_or_else(|| {
             ALLOCATED.fetch_sub(bytes, Ordering::Relaxed);
             native_error()
         })?;
-        Ok(Buffer(Arc::new(Allocation {
+        let mut allocation = Allocation {
             pointer,
             bytes,
+            reserved: bytes,
             device: self.clone(),
-        })))
+        };
+        // Keep the logical length for reads and copies. Charge the whole buffer while live,
+        // including when a limit was set concurrently with this allocation.
+        if capacity > bytes {
+            reserve(capacity - bytes)?;
+            allocation.reserved = capacity;
+        }
+        Ok(Buffer(Arc::new(allocation)))
     }
 
     fn read_weight(&self, file: &SafeTensors, info: &TensorInfo) -> Result<Buffer> {
@@ -476,6 +509,7 @@ impl Device {
         Ok(Buffer(Arc::new(Allocation {
             pointer,
             bytes,
+            reserved: bytes,
             device: self.clone(),
         })))
     }
@@ -531,9 +565,15 @@ impl Device {
     }
 }
 
+enum Storage<'a> {
+    Host(Option<&'a [u8]>),
+    Scratch,
+}
+
 struct Allocation {
     pointer: NonNull<c_void>,
     bytes: usize,
+    reserved: usize,
     device: Device,
 }
 
@@ -548,7 +588,7 @@ unsafe impl Sync for Allocation {}
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        ALLOCATED.fetch_sub(self.bytes, Ordering::Relaxed);
+        ALLOCATED.fetch_sub(self.reserved, Ordering::Relaxed);
         // SAFETY: this is the final Rust buffer owner. Pending commands retain the Metal buffer.
         unsafe { mmh3_metal_free(self.device.0.0.as_ptr(), self.pointer.as_ptr()) }
     }
@@ -581,7 +621,7 @@ impl Buffer {
     pub(crate) fn to_bytes(&self) -> Result<Vec<u8>> {
         self.0.device.synchronize()?;
         let mut data = vec![0u8; self.0.bytes];
-        // SAFETY: the destination covers the entire allocation. Commands have completed.
+        // SAFETY: the destination covers the logical buffer. Commands have completed.
         unsafe {
             mmh3_metal_read(
                 self.0.pointer.as_ptr(),
@@ -595,7 +635,7 @@ impl Buffer {
     pub(crate) fn to_f32(&self) -> Result<Vec<f32>> {
         self.0.device.synchronize()?;
         let mut data = vec![0.0; self.0.bytes / 4];
-        // SAFETY: the destination covers the entire allocation. Commands have completed.
+        // SAFETY: the destination covers the logical buffer. Commands have completed.
         unsafe {
             mmh3_metal_read(
                 self.0.pointer.as_ptr(),
@@ -611,6 +651,26 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::{Device, PAGE, Region};
+
+    #[test]
+    fn only_gpu_outputs_can_reuse_storage_still_queued_for_reading() {
+        let device = Device::new().unwrap();
+        let input = super::ops::Array::from_f32(&device, 1, 64, &[2.0; 64]).unwrap();
+        let first = input.add(&input).unwrap();
+        let second = first.mul(&input).unwrap();
+        drop(first);
+        let before = device.stats();
+        let upload = super::ops::Array::from_f32(&device, 1, 64, &[9.0; 64]).unwrap();
+        let host = device.alloc(256, None).unwrap();
+        assert_eq!(device.stats().buffer_reuses, before.buffer_reuses);
+
+        let third = second.add(&upload).unwrap();
+        let after = device.stats();
+        assert_eq!(after.command_buffers, before.command_buffers);
+        assert_eq!(after.buffer_reuses, before.buffer_reuses + 1);
+        drop(host);
+        assert_eq!(third.to_f32().unwrap(), vec![17.0; 64]);
+    }
 
     /// Memory no device has is the one failure a caller can answer by letting go of something.
     #[test]
