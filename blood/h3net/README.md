@@ -31,7 +31,7 @@ Close the connection on any transfer error. See the
 
 ## Worker
 
-Provide a connection-local layer implementing [Model](src/server.blood). The package supplies no default model. The private test layer and a complete executable client example live in [loopback.blood](src/loopback.blood).
+Supply blocking sockets and both `std.sys.Net` and `std.sys.Poll` through `std.sys.Host`. Provide a connection-local layer implementing [Model](src/server.blood). The package supplies no default model. The private test layer and a complete executable client example live in [loopback.blood](src/loopback.blood).
 
 ```blood
 let listener = h3net.listen(address)?

@@ -109,7 +109,7 @@ test "a leader skips unavailable addresses, tries the next video worker and pref
 }
 
 priv fn check_leader(with_spares: bool)
-    needs { h3rdma.Native, std.tasks.Tasks, h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Env }
+    needs { h3rdma.Native, std.tasks.Tasks, std.sys.Poll, h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Env }
     fails { std.sys.IoError, std.Malformed, h3cli.Error } {
     let temp = std.r#test.TempDir.new()?
     defer std.r#test.TempDir.close_quiet(move temp)

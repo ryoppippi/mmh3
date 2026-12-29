@@ -46,6 +46,8 @@ priv layer Fixture(closes: std.sync.Channel<bool>, card: u32, cards: u32): Model
     }
     fn decode_video(request: h3wire.DecodeVideo, latent: [u8]) -> Vec<u8> {
         if request.chunk == 8 { return [1,2,3,4,5,6,7] }
+        if request.chunk == 9 { return [] }
+        if request.chunk == 10 { return Vec.zeroed_u8(1024) }
         assert request.chunk == 7 && latent[3] == 63
         [7, 8, 9]
     }

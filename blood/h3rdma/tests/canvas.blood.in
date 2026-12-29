@@ -77,6 +77,9 @@ priv fn canvas_peer(address: std.sys.SocketAddr, mode: TransferCase)
         send(fd,.Release,id+1,[],[],BODY_LIMIT)?
         id += 2
     }
+    let empty = ask_chunk(fd,id,9)?
+    assert empty.value.remote_keys.is_empty() && empty.value.bytes == 0 && empty.body.len() == empty.position
+    id += 1
     let remote = ask_chunk(fd,id,7)?
     assert remote.position == remote.body.len() && remote.value.bytes == 3 && remote.value.remote_address == previous
     h3rdma.read_from(mut l,mut local,previous,remote.value.remote_keys,3,30000)?
@@ -169,6 +172,71 @@ test "RDMA canvas client releases each transfer and keeps the socket option" {
                 assert served.is_none()
             }
             std.tasks.Task.join_ok(move client)
+        }
+    }
+}
+
+priv fn over_limit(address: std.sys.SocketAddr)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    let fd = std.sys.Net.connect(address,.None)?
+    defer std.sys.Net.close_quiet(move fd)
+    send(fd,.Hello,1,h3wire.encode_hello(greeting("test"))?,[],CONTROL_LIMIT)?
+    let _ = expect(fd,.Welcome,1,CONTROL_LIMIT)?
+    let refused = try {
+        let _ = ask_chunk(fd,2,10)?
+        false
+    } catch {
+        Remote { message } => message == "canvas exceeds socket limit",
+        _ => ?,
+    }
+    assert refused
+    let small = ask_chunk(fd,3,7)?
+    assert small.value.bytes == 3 && small.body.len() == small.position+3
+}
+
+test "RDMA canvas inline fallback reports a descriptor over the limit and keeps serving" {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = local(std.sys.Net.local_port(listener)?)
+        let closes = std.sync.Channel.new<bool>(4)
+        defer std.sync.Channel.release(move closes)
+        scope {
+            let client = fork {
+                let ok: Option<()> = try over_limit(address)
+                assert ok.is_some()
+            }
+            provide { Fixture(closes,0,1) } {
+                let served: Option<()> = try serve_one(listener,"test",1024)
+                assert served.is_some()
+            }
+            std.tasks.Task.join_ok(move client)
+        }
+    }
+}
+
+test "RDMA canvas release has a deadline even after a partial header" {
+    provide { std.sys.Host } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = local(std.sys.Net.local_port(listener)?)
+        for partial in [false,true] {
+            let peer = std.sys.Net.connect(address,.None)?
+            defer std.sys.Net.close_quiet(move peer)
+            let fd = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move fd)
+            if partial {
+                let release = envelope(.Release,4,[],[],BODY_LIMIT)?
+                std.sys.Net.send(peer,release[..5])?
+            }
+            let expired = try {
+                publish(fd,3,fixture_probe(8192)?,BODY_LIMIT,expires(50000000))?
+                false
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => true
+                _ => ?
+            }
+            assert expired
         }
     }
 }

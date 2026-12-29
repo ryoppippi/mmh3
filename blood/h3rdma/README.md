@@ -37,7 +37,9 @@ The reply advertises only a completed connection with matching path counts.
 The leader writes a bandwidth probe into the worker's registered memory
 and reads decoded video chunks from it. Both operations use the byte count
 in the descriptor. The worker keeps this memory until the leader sends an
-empty Release message. It reuses the registration for smaller requests and
+empty Release message. Sending the descriptor and receiving the complete
+release header share a 60-second deadline, twice the transfer timeout.
+An empty chunk always travels inline. The worker reuses the registration for smaller requests and
 replaces it before larger ones. A registration failure sends the chunk
 inline or reports the failed probe. Other replies, including whole video
 frames and audio, still use TCP.

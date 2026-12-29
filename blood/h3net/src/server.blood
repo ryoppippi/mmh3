@@ -94,7 +94,7 @@ fn handshake(mut memory: SessionMemory, fd: std.os.Fd, token: str, body: [u8], i
     send(fd, .Welcome, id, h3wire.encode_welcome(welcome)?, [], CONTROL_LIMIT)?
 }
 
-fn dispatch(mut memory: SessionMemory, fd: std.os.Fd, header: h3wire.Header, body: [u8], limit: u64) needs { h3rdma.Native, std.sys.Net, Model } fails { std.sys.IoError, std.Malformed, Remote } {
+fn dispatch(mut memory: SessionMemory, fd: std.os.Fd, header: h3wire.Header, body: [u8], limit: u64) needs { h3rdma.Native, std.sys.Net, std.sys.Poll, Model } fails { std.sys.IoError, std.Malformed, Remote } {
     let id = header.request
     match header.kind {
         .Ping => {
@@ -134,7 +134,7 @@ fn dispatch(mut memory: SessionMemory, fd: std.os.Fd, header: h3wire.Header, bod
             if request.value.hand_over { fail Remote { message: "TCP requires an inline canvas" } }
             if header.kind == .DecodeVideo {
                 let payload = Model.decode_video(request.value, latent)?
-                check(payload.len() <= limit)?
+                if payload.len() > limit { fail Remote { message: "canvas exceeds transfer limit" } }
                 if memory.offer(request.value.chunk,payload.len(),payload) is .Some(remote) {
                     send_registered(fd,id,remote,limit)?
                     return
@@ -142,7 +142,9 @@ fn dispatch(mut memory: SessionMemory, fd: std.os.Fd, header: h3wire.Header, bod
                 let canvas = h3wire.Canvas {
                     chunk: request.value.chunk, bytes: payload.len(), remote_address: 0, remote_keys: [], handed: 0,
                 }
-                send(fd, .Canvas, id, h3wire.encode_canvas(canvas)?, payload, limit)?
+                let descriptor = h3wire.encode_canvas(canvas)?
+                if descriptor.len() > limit - payload.len() { fail Remote { message: "canvas exceeds socket limit" } }
+                send(fd, .Canvas, id, descriptor, payload, limit)?
             } else {
                 let result = Model.decode_whole(request.value, latent)?
                 check(result.payload.len() == frames_size(result.value)?)?
@@ -157,7 +159,7 @@ fn dispatch(mut memory: SessionMemory, fd: std.os.Fd, header: h3wire.Header, bod
     }
 }
 
-pub fn serve(fd: std.os.Fd, token: str, limit: u64) needs { h3rdma.Native, std.sys.Net, Model } fails { std.sys.IoError, std.Malformed } {
+pub fn serve(fd: std.os.Fd, token: str, limit: u64) needs { h3rdma.Native, std.sys.Net, std.sys.Poll, Model } fails { std.sys.IoError, std.Malformed } {
     check(limit > 0 && limit <= BODY_LIMIT)?
     let memory = SessionMemory {}
     defer SessionMemory.close(move memory)
@@ -193,7 +195,7 @@ pub fn listen(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fa
     std.sys.Net.listen(address, std.sys.ListenOptions {})?
 }
 
-pub fn serve_one(listener: std.os.Fd, token: str, limit: u64) needs { h3rdma.Native, std.sys.Net, Model } fails { std.sys.IoError, std.Malformed } {
+pub fn serve_one(listener: std.os.Fd, token: str, limit: u64) needs { h3rdma.Native, std.sys.Net, std.sys.Poll, Model } fails { std.sys.IoError, std.Malformed } {
     let fd = std.sys.Net.accept(listener)?
     defer std.sys.Net.close(move fd)?
     serve(fd, token, limit)?

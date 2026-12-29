@@ -7,7 +7,7 @@ priv layer WorkerResidency(state: std.sync.Shared<std.sync.Mutex<StepState>>): h
 }
 
 fn worker_cli(root: str, args: [str])
-    needs { h3rdma.Native, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+    needs { h3rdma.Native, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
     fails { h3cli.Error, h3graph.Problem, h3net.Remote, std.sys.IoError, std.Malformed } {
     let m = Map.new<str,str>()
     let i: u64 = 0
@@ -103,7 +103,7 @@ fn WorkerSlot.close(move slot: WorkerSlot) needs { h3rdma.Native, h3gpu.Gpu, h3g
 
 fn run_slots(slots: [std.sync.Shared<std.sync.Mutex<Option<WorkerSlot>>>], i: u64, queues: h3net.Dispatchers, listener: std.os.Fd, models: str, offers: [Offer],
     process: u64, token: str, address: std.sys.SocketAddr, idle: u64)
-    needs { h3rdma.Native, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+    needs { h3rdma.Native, std.sys.Poll, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
     fails { std.sys.IoError, std.Malformed } {
     if i == slots.len() { queues.listen(listener,token,h3net.BODY_LIMIT)?; return }
     scope {

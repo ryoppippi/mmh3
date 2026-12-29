@@ -66,6 +66,7 @@ fn SessionMemory.negotiate(mut mem: SessionMemory, offer: Vec<[u8; 26]>, mut wel
 // the current transfer, even when an earlier one needed a larger region.
 priv fn take_stage(mut slot: Option<h3rdma.Region>, device: h3rdma.Device, size: u64)
     -> h3rdma.Region needs { h3rdma.Native } fails { h3rdma.Error } {
+    if size == 0 { fail h3rdma.Error.InvalidRange }
     if move slot.take() is .Some(r) {
         if h3rdma.bytes(r) >= size { return move r }
         h3rdma.unregister(move r)
@@ -93,11 +94,23 @@ fn SessionMemory.measurement(mem: SessionMemory, body: [u8], limit: u64) -> Opti
     .Some(c.bytes)
 }
 
+// Allow for the peer's 30 second transfer and the two socket messages.
+// A partial release must not restart the clock or hold the registration indefinitely.
 fn send_registered(fd: std.os.Fd, id: u64, canvas: h3wire.Canvas, limit: u64)
-    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
-    send(fd,.Canvas,id,h3wire.encode_canvas(canvas)?,[],limit)?
-    let release = h3wire.decode_header(read_bytes(fd,h3wire.HEADER_BYTES,false)?,0)?
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    publish(fd,id,h3wire.encode_canvas(canvas)?,limit,expires(60000000000))?
+}
+
+fn publish(fd: std.os.Fd, id: u64, descriptor: [u8], limit: u64, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    let head = envelope(.Canvas,id,descriptor,[],limit)?
+    std.sys.Net.set_nonblocking(fd,true)?
+    errdefer std.sys.Net.set_nonblocking(fd,false) ?? ()
+    write_before(fd,head,deadline)?
+    write_before(fd,descriptor,deadline)?
+    let release = h3wire.decode_header(read_before(fd,h3wire.HEADER_BYTES,deadline)?,0)?
     check(release.kind == .Release)?
+    std.sys.Net.set_nonblocking(fd,false)?
 }
 
 fn SessionMemory.initiate(mut mem: SessionMemory, mut hello: h3wire.Hello) needs { h3rdma.Native } {
@@ -127,7 +140,7 @@ fn SessionMemory.transfer(mut mem: SessionMemory, c: h3wire.Canvas, write: bool)
     -> Vec<u8> needs { h3rdma.Native } fails { std.Malformed, Remote } {
     let .Some(p) = mem.peer.take() else { fail Remote { message: "missing RDMA connection" } }
     defer restore_link(mut mem.peer,move p)
-    check(c.remote_address != 0 && c.bytes <= std.u64.MAX - c.remote_address &&
+    check(c.bytes > 0 && c.remote_address != 0 && c.bytes <= std.u64.MAX - c.remote_address &&
         c.remote_keys.len() == h3rdma.paths(p.device))?
     let stage = take_stage(mut mem.staging,p.device,c.bytes) ??
         fail Remote { message: "cannot register a transfer buffer" }
