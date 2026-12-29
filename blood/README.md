@@ -136,8 +136,9 @@ and idle timer. Multi-slot workers read checkpoints serially within each slot.
 Repeating an index creates independent ranks on the same physical GPU. Blood applies
 `--vram-budget` to each slot. For example, `--devices 0,0 --vram-budget 5` gives each
 graph up to 5 GiB. Metal compares allocations across the process with the combined
-10 GiB when deciding whether to reclaim idle buffers. The equivalent Rust worker
-uses `--devices 0,0 --vram-budget 10` because Rust divides the process budget.
+10 GiB when deciding whether to reclaim idle buffers. A slot can only release its
+own buffers. For the same total allowance in Rust, use `--devices 0,0 --vram-budget 10`.
+Rust divides the process budget when planning shared diffusion steps.
 
 A worker with INT8 tensor operations and a diffusion checkpoint directory reports product
 and attention throughput in its protocol v5 handshake. On Metal, both hosts can read the

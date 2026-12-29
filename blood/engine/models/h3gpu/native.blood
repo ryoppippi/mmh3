@@ -80,11 +80,15 @@ pub fn Device.sync(d: Device) needs { Gpu } fails { h3graph.Problem } {
     if Gpu.sync(d.ctx) != 0 { fail h3graph.Problem { message: "asynchronous GPU execution failed" } }
 }
 
-pub fn Device.limit(mut d: Device, gib: f32) fails { h3graph.Problem } {
+priv fn budget_bytes(gib: f32) -> u64 fails { h3graph.Problem } {
     if !(gib >= 0.0 && gib < 17179869184.0) {
         fail h3graph.Problem { message: "invalid memory limit" }
     }
-    d.budget = (gib.to_f64() * 1073741824.0).to_u64()
+    (gib.to_f64() * 1073741824.0).to_u64()
+}
+
+pub fn Device.limit(mut d: Device, gib: f32) fails { h3graph.Problem } {
+    d.budget = budget_bytes(gib)?
     d.pool_limit = d.budget
 }
 
@@ -97,8 +101,10 @@ priv fn device_pool_limit(bytes: u64, index: u64, cards: [u64]) -> u64 fails { h
 }
 
 pub fn Device.worker_limit(mut d: Device, gib: f32, cards: [u64]) needs { Gpu } fails { h3graph.Problem } {
-    d.limit(gib)?
-    if Gpu.backend() == 1 { d.pool_limit = device_pool_limit(d.budget,d.index.to_u64(),cards)? }
+    let bytes = budget_bytes(gib)?
+    let total = device_pool_limit(bytes,d.index.to_u64(),cards)?
+    d.budget = bytes
+    d.pool_limit = if Gpu.backend() == 1 { total } else { bytes }
 }
 
 test "pool pressure counts only slots on the current device" {
