@@ -251,7 +251,7 @@ fn write_media_using(d: h3gpu.Device, mut media: MediaCache, o: h3cli.Options, s
     if o.command != "image" && !native {
         let g = h3graph.Graph.new()
         let (i,out) = media.video_graph(d,mut g,path,shape,samples,half)?
-        let bytes = media.yuv(d,i,mut g,out,shape.width,shape.height,shape.frames)?
+        let bytes = media.yuv(d,i,g,out,shape.width,shape.height,shape.frames)?
         std.sys.Stdio.eprintln("decoded ${shape.frames} frames in ${(std.perf.now_ns()-start)/1000000} ms")
         let audio = soundtrack(d,mut media,o,shape.audio_frames,samples.audio)?
         h3media.video_yuv(dest,bytes,audio,shape.width,shape.height,shape.frames,o.ffmpeg)?

@@ -123,7 +123,7 @@ priv fn probe_yuv(d: h3gpu.Device, path: str)
             let expected = h3media.yuv420(rgb,w,h,f) ?? fail h3graph.Problem { message: "invalid RGB fixture" }
             let g = h3graph.Graph.new()
             let pixels = g.floats(3,n,move rgb)?
-            let actual = media.yuv(d,i,mut g,pixels,w,h,f)?
+            let actual = media.yuv(d,i,g,pixels,w,h,f)?
             assert actual == expected && actual[0] == 72
         }
         for bits in [0x7fc00000u32,0x7f800000u32,0xff800000u32] {
@@ -132,7 +132,7 @@ priv fn probe_yuv(d: h3gpu.Device, path: str)
             let rgb = Vec.filled<f32>(12,0.0)
             rgb[11] = std.f32.from_bits(bits)
             let pixels = g.floats(3,4,move rgb)?
-            assert (try media.yuv(d,index,mut g,pixels,2,2,1)).is_err()
+            assert (try media.yuv(d,index,g,pixels,2,2,1)).is_err()
             assert media.sources.is_empty() && media.weights.held() == 0
         }
     }
@@ -189,7 +189,7 @@ priv fn decoder_lifetime(d: h3gpu.Device, path: str)
     let bad = h3graph.Graph.new()
     let index = cold.probe_source(path,.VideoVae,.Some(offer.version))?
     let short = bad.floats(1,1,[0.0])?
-    assert (try cold.yuv(d,index,mut bad,short,2,2,1)).is_err()
+    assert (try cold.yuv(d,index,bad,short,2,2,1)).is_err()
     let cleaned = cold.sources.is_empty()
     std.sys.Fs.write(other,decoder_fixture(6.0))?
     let refused = try {
@@ -237,7 +237,7 @@ priv fn probe_tight_video(mut d: h3gpu.Device, path: str)
     let pixels = g.floats(3,2*256*256,move rgb)?
     d.limit(1.5/1024.0)?
     assert pixels.bytes == d.budget
-    let actual = media.yuv(d,i,mut g,pixels,256,256,2)?
+    let actual = media.yuv(d,i,g,pixels,256,256,2)?
     d.limit(0.0)?
     assert actual == expected
 }

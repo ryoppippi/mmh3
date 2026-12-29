@@ -113,7 +113,7 @@ fn worker_video(mut media: MediaCache, d: h3gpu.Device, offers: [Offer], r: h3wi
             }
         })?
         if whole {
-            media.yuv(d,i,mut g,output,w*16,h*16,count)?
+            media.yuv(d,i,g,output,w*16,h*16,count)?
         } else {
             let canvas = media.run(d,i,g,Map.new(),output)?
             h3lead.wire_floats(canvas)

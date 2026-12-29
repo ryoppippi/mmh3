@@ -24,12 +24,6 @@ blood/build/mmh3-blood server --models models
 
 Set `MMH3_ROOT` to the repository to start the program from another directory. `MMH3_READ_WORKERS`
 sets the number of checkpoint readers from 1 (the Blood default) to 64.
-
-For ffmpeg and whole video replies, the Metal graph packs the decoded pixels into BT.709
-limited-range YUV420. A separate status word lets the host reject non-finite pixels before
-sending any frames. The host does the conversion on CUDA or if both buffers would exceed
-the working set. VideoToolbox still receives a Metal buffer. Unblended worker chunks stay
-in FP32.
 The [Rust loader](../docs/metal.md#checkpoint-reads) accepts the same setting and defaults
 to at most eight readers. On macOS, set
 `MMH3_NOCACHE=1` to keep checkpoint reads out of the page cache. See the [CLI](h3cli/README.md)
@@ -39,6 +33,12 @@ With two or more readers, the host can read one upcoming weight larger than 8 Mi
 while the graph runs. It skips resident weights and uses only space left after budgeting
 for the graph and retained weights. Small reads share the same concurrency limit.
 A single reader keeps the original synchronous path.
+
+For FFmpeg and whole video replies, Metal packs the decoded pixels into limited-range
+BT.709 YUV420. A separate status word lets the host reject non-finite pixels before
+sending any frames. On CUDA, or when a second buffer does not fit or cannot be allocated,
+the host converts the same decoded RGB frames. VideoToolbox still receives a Metal buffer.
+Unblended worker chunks stay in FP32.
 
 The Metal video decoder can run the packed INT8 projections of up to six spatial
 tiles together. Each tile keeps its own attention heads and separate input and
