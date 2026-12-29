@@ -27,6 +27,7 @@ use mmh3_core::{
     tensor::Tensor,
 };
 use std::cell::RefCell;
+use std::ops::Range;
 use std::time::Instant;
 
 /// A transport's failure in this backend's terms, since a block reports one error type.
@@ -544,6 +545,34 @@ impl MetalDit {
             .linear(&attended, &format!("{prefix}.attn.out_proj"))
     }
 
+    fn projection_rows(&self, heads: Range<usize>) -> Result<[Range<usize>; 3]> {
+        let c = &self.config;
+        if heads.is_empty() || heads.end > c.heads {
+            return Err(Error::new("invalid attention head range".into()));
+        }
+        // Q, K and V are stacked, so each rank needs the same span in three runs.
+        Ok(std::array::from_fn(|tensor| {
+            let offset = tensor * c.inner();
+            offset + heads.start * c.head_dim..offset + heads.end * c.head_dim
+        }))
+    }
+
+    fn partial_rows(&self, heads: Range<usize>) -> Result<Option<[Range<usize>; 3]>> {
+        let full = heads == (0..self.config.heads);
+        let rows = self.projection_rows(heads)?;
+        Ok((!full).then_some(rows))
+    }
+
+    fn select_heads(&self, stream: &mut Stream, rows: Option<[Range<usize>; 3]>) -> Result<()> {
+        let c = &self.config;
+        stream.select_rows(&self.weights, c.refiner_layers, rows, |t| {
+            (t.name.ends_with(".attn.qkv_proj.weight")
+                || t.name.ends_with(".attn.qkv_proj.weight_scale")
+                || t.name.ends_with(".attn.qkv_proj.bias"))
+                && t.shape.first() == Some(&(3 * c.inner()))
+        })
+    }
+
     /// This rank's heads of a block's attention inputs, projected from the rotated INT8 rows the
     /// exchange delivered rather than from the FP32 a whole block would have had. The rows are
     /// every token's: a rank attends its own heads over the whole sequence, which is what the
@@ -554,19 +583,9 @@ impl MetalDit {
         input: &crate::shard::Memory,
         scales: &Array,
         tokens: usize,
-        own_heads: std::ops::Range<usize>,
+        own_heads: Range<usize>,
     ) -> Result<Array> {
-        let c = &self.config;
-        // The three tensors sit side by side in the projection's outputs, so this rank's heads are
-        // three runs of rows rather than one. Taking them here is what `pack` used to do after the
-        // whole product had been computed and all but these thrown away.
-        let whole = c.heads * c.head_dim;
-        let keep: Vec<_> = (0..3)
-            .map(|tensor| {
-                tensor * whole + own_heads.start * c.head_dim
-                    ..tensor * whole + own_heads.end * c.head_dim
-            })
-            .collect();
+        let keep = self.projection_rows(own_heads)?;
         self.weights.linear_quantized(
             input.buffer(),
             scales,
@@ -850,10 +869,22 @@ impl MetalDit {
     /// Plans the patched model with the session's working memory and reads it
     /// before accepting the first step when all blocks fit.
     pub fn prepare_worker(&self, tokens: usize, release: &mut dyn FnMut() -> bool) -> Result<()> {
+        self.prepare_rank(tokens, 0..self.config.heads, release)
+    }
+
+    /// Prepares a worker for its assigned attention heads. A later session may
+    /// assign a different range without changing the checkpoint or adapters.
+    pub fn prepare_rank(
+        &self,
+        tokens: usize,
+        heads: Range<usize>,
+        release: &mut dyn FnMut() -> bool,
+    ) -> Result<()> {
+        let rows = self.partial_rows(heads)?;
         if let Some(stream) = &self.stream {
-            stream
-                .borrow_mut()
-                .prepare_worker(&self.weights, self.work_bytes(tokens), release)?;
+            let mut stream = stream.borrow_mut();
+            self.select_heads(&mut stream, rows)?;
+            stream.prepare_worker(&self.weights, self.work_bytes(tokens), release)?;
         }
         Ok(())
     }
@@ -887,7 +918,7 @@ impl MetalDit {
             )?)?;
             text = text.add(&self.mlp(&w.norm(&text, &format!("{p}.norm2"), c.norm_eps)?, &p)?)?;
             if let Some(pass) = &mut pass {
-                pass.leave(layer);
+                pass.leave();
             }
         }
         drop(pass);
@@ -1037,11 +1068,7 @@ impl MetalDit {
         let return_rows = shard.is_some();
         let mut shard = match shard {
             Some(ctx) if ctx.shard.ranks() == 1 => {
-                if ctx.shard.rank != 0
-                    || ctx.shard.tokens[0] != (0..layout.len())
-                    || ctx.shard.heads.len() != 1
-                    || ctx.shard.heads[0] != (0..c.heads)
-                {
+                if !ctx.shard.covers(layout.len(), c.heads) {
                     return Err(Error::new(
                         "a single rank must cover every token and head".into(),
                     ));
@@ -1114,9 +1141,7 @@ impl MetalDit {
             Some(context) => {
                 let shard = &context.shard;
                 let tokens = layout.len();
-                if shard.tokens.iter().map(|rows| rows.len()).sum::<usize>() != tokens
-                    || shard.heads.iter().map(|heads| heads.len()).sum::<usize>() != c.heads
-                {
+                if !shard.covers(tokens, c.heads) {
                     return Err(Error::new("a shard that does not cover the step".into()));
                 }
                 if !capture.is_empty() {
@@ -1133,9 +1158,6 @@ impl MetalDit {
                     )));
                 }
                 let rows = shard.own_tokens();
-                // The text rows are refined once, at the front of the sequence, so they fall to
-                // the first rank that carries anything. That is rank 0 while every rank takes a
-                // share, and is not once a rank keeps its number and stops taking one.
                 let first = shard.tokens.iter().position(|taken| !taken.is_empty());
                 if !rows.is_empty()
                     && Some(shard.rank) != first
@@ -1236,6 +1258,10 @@ impl MetalDit {
 
         let mut stream = self.stream.as_ref().map(RefCell::borrow_mut);
         if let Some(stream) = &mut stream {
+            let heads = shard
+                .as_ref()
+                .map_or(0..c.heads, |ctx| ctx.shard.own_heads());
+            self.select_heads(stream, self.partial_rows(heads)?)?;
             stream.settle(w, self.work_bytes(layout.len() * count))?;
         }
         let refiner = c.refiner_layers;
@@ -1327,7 +1353,7 @@ impl MetalDit {
                 hidden = hidden.add_gated(&self.mlp(&norm, &p)?, &m, &rows, 5)?;
             }
             if let Some(pass) = &mut pass {
-                pass.leave(refiner + layer);
+                pass.leave();
             }
 
             if capture.contains(&layer) {
@@ -1469,6 +1495,13 @@ mod tests {
     /// The tiny fixture cannot stand in: ConvRot wants a multiple of 256 features and its weights
     /// are FP32 rather than INT8, so it fails the sharded path on both counts.
     fn checkpoint(with_lora: bool) -> Option<MetalDit> {
+        read_checkpoint(with_lora, MetalDit::load)
+    }
+
+    fn read_checkpoint(
+        with_lora: bool,
+        load: fn(&SafeTensors, &str) -> Result<MetalDit>,
+    ) -> Option<MetalDit> {
         let models = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../models"));
         let path = models.join("diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors");
         if !path.exists() {
@@ -1477,7 +1510,7 @@ mod tests {
         }
 
         let started = std::time::Instant::now();
-        let mut dit = match MetalDit::load(&SafeTensors::open(&path).unwrap(), "") {
+        let mut dit = match load(&SafeTensors::open(&path).unwrap(), "") {
             Ok(dit) => dit,
             Err(error) if error.is_out_of_memory() => {
                 eprintln!("{error}, skipping");
@@ -1993,6 +2026,76 @@ mod tests {
                 worst <= largest * 1e-5,
                 "heads {own:?}: off by {worst} against {largest}"
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "loads a 20 GB checkpoint and the turbo adapter"]
+    fn streaming_uneven_heads_matches_gathering_from_the_complete_weight() {
+        let Some(mut full) = checkpoint(true) else {
+            return;
+        };
+        let mut split = read_checkpoint(true, MetalDit::load_fitting).unwrap();
+        split.stream.as_mut().unwrap().get_mut().keep_none();
+        let tokens = 19;
+        let cols = full.config.hidden;
+        let device = full.device().clone();
+        let input = crate::shard::Memory::zeroed(&device, tokens * cols).unwrap();
+        let x = Array::from_f32(
+            &device,
+            tokens,
+            cols,
+            &(0..tokens * cols)
+                .map(|i| ((i * 29) % 197) as f32 / 197.0 - 0.5)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let scales = input.write_quantized(0, &x).unwrap();
+        for precision in [
+            crate::LinearPrecision::Int8,
+            crate::LinearPrecision::Fp16,
+            crate::LinearPrecision::Fp32,
+        ] {
+            if !device.supports_tensor_ops() && precision != crate::LinearPrecision::Fp32 {
+                continue;
+            }
+            full.set_linear_precision(precision).unwrap();
+            split.set_linear_precision(precision).unwrap();
+            let layer = split.config.refiner_layers;
+            for heads in [
+                3..20,
+                3..20,
+                20..split.config.heads,
+                0..split.config.heads,
+                0..3,
+            ] {
+                split
+                    .prepare_rank(tokens, heads.clone(), &mut || false)
+                    .unwrap();
+                let mut stream = split.stream.as_ref().unwrap().borrow_mut();
+                let mut pass = stream.pass(&split.weights, [layer]).unwrap();
+                pass.enter(layer).unwrap();
+                let project = |model: &MetalDit| {
+                    model
+                        .project_exchanged_inputs(
+                            "blocks.0",
+                            &input,
+                            &scales,
+                            tokens,
+                            heads.clone(),
+                        )
+                        .unwrap()
+                        .to_f32()
+                        .unwrap()
+                };
+                let expected = project(&full);
+                let found = project(&split);
+                assert!(
+                    found == expected,
+                    "{precision:?} projection differs for heads {heads:?}"
+                );
+                pass.leave();
+            }
         }
     }
 

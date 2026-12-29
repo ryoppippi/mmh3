@@ -738,6 +738,100 @@ fn packed_image_checkpoint() -> Checkpoint {
 }
 
 #[test]
+fn a_worker_reads_its_heads_and_can_switch_to_the_other_half_or_all_heads() {
+    use mmh3_core::safetensors::DType;
+    use mmh3_metal::{ops::Array, shard::Memory};
+
+    let checkpoint = packed_image_checkpoint();
+    let mut whole = MetalDit::load(&checkpoint.file, "").unwrap();
+    let mut worker = MetalDit::load_resident(&checkpoint.file, "").unwrap();
+    let (cols, outputs) = (worker.config().hidden, 3 * worker.config().inner());
+    assert_eq!(worker.config().heads, 2);
+    let tokens = 7;
+    let values = (0..tokens * cols)
+        .map(|i| (i % 43) as f32 / 43.0 - 0.5)
+        .collect::<Vec<_>>();
+    let input = Memory::zeroed(worker.device(), tokens * cols).unwrap();
+    let x = Array::from_f32(worker.device(), tokens, cols, &values).unwrap();
+    let scales = input.write_quantized(0, &x).unwrap();
+    let project = |dit: &MetalDit, heads| {
+        dit.project_exchanged_inputs("blocks.0", &input, &scales, tokens, heads)
+            .and_then(|a| a.to_f32())
+    };
+
+    let tensor = |name: &str, shape: Vec<usize>| Stored {
+        name: format!("diffusion_model.blocks.0.attn.qkv_proj.{name}"),
+        dtype: DType::F32,
+        bytes: (0..shape.iter().product::<usize>())
+            .flat_map(|i| (((i * 13 + 1) % 31) as f32 * 0.0002).to_le_bytes())
+            .collect(),
+        shape,
+    };
+    let patch = write_checkpoint(
+        &[
+            Stored {
+                name: "diffusion_model.blocks.0.attn.qkv_proj.weight".into(),
+                dtype: DType::I8,
+                shape: vec![outputs, cols],
+                bytes: (0..outputs * cols)
+                    .map(|i| ((i * 41 + i / 23) % 251) as u8)
+                    .collect(),
+            },
+            tensor("weight_scale", vec![outputs]),
+            tensor("bias", vec![outputs]),
+            tensor("lora_A.weight", vec![16, cols]),
+            tensor("lora_B.weight", vec![outputs, 16]),
+            Stored {
+                bytes: 16.0_f32.to_le_bytes().to_vec(),
+                ..tensor("alpha", vec![1])
+            },
+        ],
+        &[],
+    );
+    let before = project(&whole, 0..1).unwrap();
+    for apply in [false, true] {
+        if apply {
+            whole.add_lora(&patch.file, 1.0).unwrap();
+            worker.add_lora(&patch.file, 1.0).unwrap();
+            assert_ne!(project(&whole, 0..1).unwrap(), before);
+        }
+        for (own, other) in [(0..1, 1..2), (1..2, 0..1), (1..2, 0..1), (0..1, 1..2)] {
+            worker
+                .prepare_rank(tokens, own.clone(), &mut || false)
+                .unwrap();
+            assert!(project(&worker, other).is_err());
+            assert_eq!(
+                project(&worker, own.clone()).unwrap(),
+                project(&whole, own).unwrap()
+            );
+        }
+        for bad in [0..0, 1..3] {
+            assert!(
+                worker
+                    .prepare_rank(tokens, bad.clone(), &mut || false)
+                    .is_err()
+            );
+            assert!(whole.prepare_rank(tokens, bad, &mut || false).is_err());
+        }
+        assert_eq!(
+            project(&worker, 0..1).unwrap(),
+            project(&whole, 0..1).unwrap()
+        );
+        let inputs = image_inputs(0.75);
+        let local = worker.forward(&inputs, &[], None).unwrap();
+        assert_eq!(
+            local.video,
+            whole.forward(&inputs, &[], None).unwrap().video
+        );
+        worker.prepare_worker(tokens, &mut || false).unwrap();
+        assert_eq!(
+            project(&worker, 0..2).unwrap(),
+            project(&whole, 0..2).unwrap()
+        );
+    }
+}
+
+#[test]
 fn packed_image_steps_match_both_seeds_at_each_attention_precision() {
     use mmh3_metal::{AttentionPrecision, Device, LinearPrecision};
 

@@ -440,7 +440,7 @@ impl MetalTextEncoder {
             let gate_up = w.linear(&normalized, &format!("{p}.mlp.gate_up_proj"))?;
             hidden = hidden.add(&w.linear_gated(&gate_up, &format!("{p}.mlp.down_proj"))?)?;
             if let Some(pass) = &mut pass {
-                pass.leave(layer);
+                pass.leave();
             }
 
             if capture.contains(&layer) {
