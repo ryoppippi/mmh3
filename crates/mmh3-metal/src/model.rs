@@ -26,8 +26,12 @@ impl Weight {
                 info.name, info.dtype
             )));
         }
+        Self::load(device, file, info)
+    }
+
+    fn load(device: &Device, file: &SafeTensors, info: &TensorInfo) -> Result<Self> {
         Ok(Self {
-            buffer: device.alloc(info.byte_count(), Some(file.data(info)))?,
+            buffer: device.read_weight(file, info)?,
             shape: info.shape.clone(),
             dtype: info.dtype,
         })
@@ -1191,13 +1195,7 @@ impl Weights {
         info: &TensorInfo,
     ) -> Result<()> {
         self.check_replacement(name, info)?;
-        let weight = Weight {
-            buffer: self
-                .device
-                .alloc(info.byte_count(), Some(file.data(info)))?,
-            shape: info.shape.clone(),
-            dtype: info.dtype,
-        };
+        let weight = Weight::load(&self.device, file, info)?;
         self.tensors.insert(name.to_owned(), weight);
         Ok(())
     }
@@ -1373,6 +1371,32 @@ mod tests {
         assert!(Adapter::check_sizes(long, short, true).is_err());
         assert!(Adapter::check_sizes(short, long, false).is_ok());
         assert!(Adapter::check_sizes(i32::MAX as usize, short, true).is_ok());
+    }
+
+    #[test]
+    fn reads_standalone_weights_into_shared_storage() {
+        let device = Device::new().unwrap();
+        let path = std::env::temp_dir().join(format!("mmh3-upload-{}", std::process::id()));
+        let values = (0..crate::PAGE / 4 + 1)
+            .map(|n| n as f32 - 17.5)
+            .collect::<Vec<_>>();
+        mmh3_core::safetensors::write_f32(
+            &path,
+            &[("a", &[values.len()], &values), ("b", &[1], &[-0.0])],
+            &[],
+        )
+        .unwrap();
+        let file = SafeTensors::open(&path).unwrap();
+        for info in file.tensors() {
+            let weight = Weight::floating(&device, &file, info).unwrap();
+            assert_eq!(weight.shape, info.shape);
+            assert_eq!(weight.dtype, info.dtype);
+            assert_eq!(weight.buffer.to_bytes().unwrap(), file.data(info));
+        }
+        let mut info = file.get("a").unwrap().clone();
+        info.dtype = DType::I8;
+        assert!(Weight::floating(&device, &file, &info).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

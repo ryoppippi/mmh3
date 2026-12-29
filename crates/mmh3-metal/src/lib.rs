@@ -20,6 +20,7 @@ pub mod veda;
 pub mod video_encoder;
 pub mod vision;
 
+use mmh3_core::safetensors::{SafeTensors, TensorInfo};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     fmt,
@@ -132,6 +133,11 @@ unsafe extern "C" {
     fn mmh3_metal_name(context: *mut c_void) -> *const c_char;
     fn mmh3_metal_synchronize(context: *mut c_void) -> i32;
     fn mmh3_metal_alloc(context: *mut c_void, bytes: usize, data: *const c_void) -> *mut c_void;
+    fn mmh3_metal_storage(
+        buffer: *mut c_void,
+        bytes: usize,
+        weight: bool,
+    ) -> *mut std::mem::MaybeUninit<u8>;
     fn mmh3_metal_wrap(
         context: *mut c_void,
         pointer: *mut c_void,
@@ -408,6 +414,22 @@ impl Device {
             bytes,
             device: self.clone(),
         })))
+    }
+
+    fn read_weight(&self, file: &SafeTensors, info: &TensorInfo) -> Result<Buffer> {
+        let size = info.byte_count();
+        let buffer = self.alloc(size, None)?;
+        // SAFETY: this allocation has no other owner or pending GPU work, even on a pool hit.
+        let storage = unsafe { mmh3_metal_storage(buffer.0.pointer.as_ptr(), size, true) };
+        if storage.is_null() {
+            return Err(Error::new("Metal weight storage is unavailable".into()));
+        }
+        // SAFETY: the bridge checked the exact size and shared storage mode. The
+        // allocation stays private to this read until every byte has been filled.
+        file.read_into(info, unsafe {
+            std::slice::from_raw_parts_mut(storage, size)
+        })?;
+        Ok(buffer)
     }
 
     /// A buffer over `bytes` of `region`, `offset` bytes in, which the GPU reads where they lie.

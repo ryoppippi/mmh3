@@ -38,14 +38,7 @@ public func gpuAlloc(_ ctx: UnsafeMutableRawPointer, _ count: Int, _ data: Unsaf
 // A new shared buffer is exclusively writable until its first dispatch.
 @_cdecl("mmh3_gpu_storage")
 public func gpuStorage(_ pointer: UnsafeMutableRawPointer, _ length: Int) -> UnsafeMutableRawPointer? {
-    // The bridge to MTLBuffer can retain the allocation until an outer worker pool drains.
-    autoreleasepool {
-        let object = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
-        guard let buffer = object as? MTLBuffer, buffer.storageMode == .shared, length == buffer.length else {
-            return nil
-        }
-        return buffer.contents()
-    }
+    metalStorage(pointer, length, false)
 }
 
 // Only resident weights bypass reuse. Streamed tensors can reuse the same storage
