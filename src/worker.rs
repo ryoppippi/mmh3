@@ -1192,13 +1192,14 @@ fn publish_registered(
     writer.flush()?;
     let read = reader.get_ref().read_timeout()?;
     let write = writer.get_ref().write_timeout()?;
+    let deadline = Instant::now() + timeout;
     let mut transfer = RegisteredTransfer {
         reader,
         writer: writer.get_ref(),
-        deadline: Instant::now() + timeout,
+        deadline,
     };
     let result = worker::send(&mut transfer, Kind::Canvas, request, descriptor, &[])
-        .and_then(|()| wait_for_release(&mut transfer));
+        .and_then(|()| wait_for_release(&mut transfer, deadline));
     reader.get_ref().set_read_timeout(read)?;
     writer.get_ref().set_write_timeout(write)?;
     match result {
@@ -1208,8 +1209,12 @@ fn publish_registered(
 }
 
 #[cfg(any(feature = "cuda", test))]
-fn wait_for_release(reader: &mut impl std::io::Read) -> std::io::Result<()> {
+fn wait_for_release(reader: &mut impl std::io::Read, deadline: Instant) -> std::io::Result<()> {
     let (header, _) = worker::receive(reader, 0)?;
+    // The last socket read may return just after its rounded timeout.
+    if Instant::now() >= deadline {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
     if header.kind != Kind::Release {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -4870,8 +4875,9 @@ mod tests {
     }
 
     #[test]
-    fn only_an_empty_release_returns_the_registration() {
-        use super::{Kind, worker};
+    fn only_a_timely_empty_release_returns_the_registration() {
+        use super::{Duration, Instant, Kind, worker};
+        let deadline = Instant::now() + Duration::from_secs(10);
         for (kind, payload, ok) in [
             (Kind::Release, &[][..], true),
             (Kind::Release, &[1][..], false),
@@ -4880,10 +4886,15 @@ mod tests {
             let mut wire = Vec::new();
             worker::send(&mut wire, kind, 9, &[], payload).unwrap();
             let mut reader = wire.as_slice();
-            assert_eq!(super::wait_for_release(&mut reader).is_ok(), ok);
+            assert_eq!(super::wait_for_release(&mut reader, deadline).is_ok(), ok);
             assert_eq!(reader, payload);
+            if ok {
+                let error =
+                    super::wait_for_release(&mut wire.as_slice(), Instant::now()).unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            }
         }
-        assert!(super::wait_for_release(&mut &[][..]).is_err());
+        assert!(super::wait_for_release(&mut &[][..], deadline).is_err());
     }
 
     #[test]
