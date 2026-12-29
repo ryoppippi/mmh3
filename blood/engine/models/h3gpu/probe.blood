@@ -41,6 +41,41 @@ priv fn check_scratch(d: h3gpu.Device, files: h3gpu.Files, width: u64)
     assert after[2] == before[2] + 1
 }
 
+priv fn check_shared_pool(mut d: h3gpu.Device, files: h3gpu.Files)
+    needs { h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
+    let mib = 1048576u64
+    d.worker_limit(0.25,[0,0])?
+    assert (try d.worker_limit(1.0,[1])).is_err()
+    assert d.budget == 256*mib
+    let oversized = h3graph.Graph.new()
+    let _ = oversized.raw(257*mib)?
+    assert (try d.execute(files,oversized,Map.new(),[])).is_err()
+
+    // A live output stands in for another slot's weights while this slot changes shape.
+    let other = h3graph.Graph.new()
+    let weights = other.empty(1,48*mib)?
+    let held = d.output(files,other,weights)?
+    defer h3gpu.Output.close(move held)
+    let before = d.stats()
+    for size in [96u64,80,96] {
+        let g = h3graph.Graph.new()
+        let _ = g.raw(size*mib)?
+        let _ = d.execute(files,g,Map.new(),[])?
+    }
+    assert d.stats()[2] == before[2]+1
+
+    // The next allocation fits this graph but forces the aggregate above 512 MiB.
+    let large = h3graph.Graph.new()
+    let _ = large.raw(240*mib)?
+    let _ = d.execute(files,large,Map.new(),[])?
+    let reused = d.stats()[2]
+    let again = h3graph.Graph.new()
+    let _ = again.raw(96*mib)?
+    let _ = d.execute(files,again,Map.new(),[])?
+    assert d.stats()[2] == reused
+    d.limit(0.0)?
+}
+
 priv fn check_pool_pressure(mut d: h3gpu.Device, files: h3gpu.Files)
     needs { h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
     d.limit(32.0 / 1024.0)?
@@ -226,6 +261,7 @@ pub fn main() fails { h3graph.Problem, std.sys.IoError } {
         if h3gpu.Gpu.backend() == 1 {
             check_capacity(mut d,files)?
             check_pool_pressure(mut d,files)?
+            check_shared_pool(mut d,files)?
             let file = files.add(args[0])?
             let before = d.stats()
             for offset in [0u64,4u64] {

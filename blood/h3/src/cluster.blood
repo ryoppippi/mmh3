@@ -51,7 +51,7 @@ fn worker_cli(root: str, args: [str])
     for index in ids {
         let card = device_on(root,index.to_u32())?
         errdefer h3gpu.Device.close(move card)
-        card.limit(budget)?
+        card.worker_limit(budget,ids)?
         any_fast = any_fast || card.fast
         let steps = card.fast && diffusion
         let speed = if steps { worker_speed(card)? } else { Option<h3wire.Speed>.None }
