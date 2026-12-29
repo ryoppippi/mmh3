@@ -179,6 +179,13 @@ A machine with no RoCE port, which is every Mac and most of what else could take
 socket path and is otherwise an ordinary rank. `mmh3 worker --transport socket` keeps a port to
 itself so that the socket path can be exercised between two machines that both have one.
 
+A standalone worker binds its peer port on the interface selected by `--listen`. A listener on
+loopback accepts calls only from the same machine. If a remote rank would have to call it, the
+leader refuses the run before handing out the address table. Use a worker address reachable by
+all the ranks. The control socket of `--local-worker` stays on loopback and its peer port remains
+reachable over IPv4. The optional loopback flag in the protocol 5 welcome lets a leader tell
+the two bindings apart. Older workers do not report that flag.
+
 The barriers always go over the socket. A connection carries payloads and says nothing about when
 they arrive, so it cannot stand in for the thing that orders two ranks.
 

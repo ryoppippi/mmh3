@@ -48,7 +48,7 @@ priv layer Inference(card: h3gpu.Device, models: str, offers: [Offer], steps: bo
     defer release_sessions(move state)
     fn select(device: u32, consistent: bool) -> h3wire.Welcome fails { h3net.Remote } {
         if device != 0 { fail invalid_work("no such device slot") }
-        let capabilities = if steps { h3wire.CAPABILITY_DIT_SHARD } else { 0u32 }
+        let capabilities = if steps { h3wire.CAPABILITY_DIT_SHARD | h3net.listener_flags(address) } else { 0u32 }
         let checkpoints = Vec.new<h3wire.Checkpoint>()
         for model in offers {
             capabilities = capabilities | model.unit

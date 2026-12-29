@@ -14,6 +14,7 @@ pub const CAPABILITY_ENCODE_TEXT: u32 = 1
 pub const CAPABILITY_DECODE_VIDEO: u32 = 2
 pub const CAPABILITY_DECODE_AUDIO: u32 = 4
 pub const CAPABILITY_DIT_SHARD: u32 = 8
+pub const PEER_LISTENER_LOOPBACK: u32 = 16
 pub const TRANSPORT_TCP: u32 = 1
 pub const TRANSPORT_RDMA: u32 = 2
 pub const BACKEND_CUDA: u8 = 1
