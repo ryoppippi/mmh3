@@ -7,16 +7,18 @@ priv fn tensor(mut g: h3graph.Graph, key: str, dtype: str, shape: Vec<u64>) {
     g.tensors.insert(key.clone(), h3graph.Tensor { shape: shape.clone(), dtype: dtype.clone(), offset: 0, bytes: len * size })
 }
 
-priv fn attention_graph() -> h3graph.Graph {
+priv fn named_attention(prefix: str) -> h3graph.Graph {
     let g = h3graph.Graph.new()
-    tensor(mut g, "b.attn.qkv_proj.weight", "I8", [768, 256])
-    tensor(mut g, "b.attn.qkv_proj.weight_scale", "F32", [768, 1])
-    tensor(mut g, "b.attn.out_proj.weight", "I8", [256, 256])
-    tensor(mut g, "b.attn.out_proj.weight_scale", "F32", [256, 1])
-    tensor(mut g, "b.attn.q_norm.weight", "F32", [128])
-    tensor(mut g, "b.attn.k_norm.weight", "F32", [128])
+    tensor(mut g, "${prefix}.attn.qkv_proj.weight", "I8", [768, 256])
+    tensor(mut g, "${prefix}.attn.qkv_proj.weight_scale", "F32", [768, 1])
+    tensor(mut g, "${prefix}.attn.out_proj.weight", "I8", [256, 256])
+    tensor(mut g, "${prefix}.attn.out_proj.weight_scale", "F32", [256, 1])
+    tensor(mut g, "${prefix}.attn.q_norm.weight", "F32", [128])
+    tensor(mut g, "${prefix}.attn.k_norm.weight", "F32", [128])
     g
 }
+
+priv fn attention_graph() -> h3graph.Graph { named_attention("b") }
 
 priv fn count(g: h3graph.Graph, expected: str) -> u64 {
     let n: u64 = 0
@@ -62,4 +64,32 @@ test "dense CUDA BF16 bypasses both FP16 preparation paths" {
         assert count(g,"mpp_int8_qkv_inside") == 0 && count(g,"attention_inputs") == 0
         assert count(g,"mpp_attention_unmasked_128") == 0
     }
+}
+
+test "only the main denoiser quantises CUDA attention" {
+    let options = h3cli.parse("image",["--prompt","boat","--out","boat.png","--attention-precision","int8-fp8"])?
+    let g = attention_graph()
+    let x = g.input("tokens", 130, 256)?
+    let precision = h3lead.denoiser_precision(options)?
+    let mode = Attention { precision, fused_qkv: true, windows: 2 }
+    let out = self_attention(mut g,.Plain(x),"b",2,.None,mode,0)?
+    assert out.rows == 130 && out.cols == 256
+    assert count(g,"mpp_attention_int8_fp8_128") == 1 && count(g,"mpp_qk_norm_rope_bf16") == 1
+    assert count(g,"mpp_attention_bf16_128") == 0 && count(g,"attention_inputs") == 0
+    let sparse = Attention { precision, vsa: true }
+    assert (try self_attention(mut g,.Plain(x),"b",2,.None,sparse,0)).is_err()
+
+    let r = named_attention("token_refiner.blocks.0")
+    tensor(mut r,"condition_proj.weight","F32",[256,256])
+    for name in ["blocks.0.norm1","blocks.0.norm2","final_norm"] {
+        tensor(mut r,"token_refiner.${name}.weight","F32",[256])
+    }
+    tensor(mut r,"token_refiner.blocks.0.mlp.fc1.weight","F32",[512,256])
+    tensor(mut r,"token_refiner.blocks.0.mlp.fc2.weight","F32",[256,256])
+    let m = h3lead.Model { heads: 2, head_dim: 128, width: 256, layers: 1, refiners: 1, rank: 1,
+        grid: 1, video_cols: 24, audio_cols: 0, text_cols: 256, table: [], freq: [], sigmas: [] }
+    let text = r.input("text",5,256)?
+    let y = refine(mut r,m,text,Attention { precision, fused_qkv: true })?
+    assert y.rows == 5 && y.cols == 256
+    assert count(r,"mpp_attention_bf16_128") == 1 && count(r,"mpp_attention_int8_fp8_128") == 0
 }

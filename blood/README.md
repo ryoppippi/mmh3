@@ -72,7 +72,13 @@ On CUDA, use `--attention dense --attention-precision bf16` to run the local
 denoiser and its token refiner with the BF16 attention kernels used by Rust.
 The image command already selects dense attention. For video, select it explicitly
 because a checkpoint with gates can otherwise select sparse attention.
-The graph rejects this option on Metal or with workers. The default is FP16.
+For a local build targeting compute capability 8.9 or later, you can also try
+`--attention dense --attention-precision int8-fp8`. It quantises the denoiser's
+queries and keys to INT8 and values to FP8. The refiner stays in BF16. This
+option can change the result. The executable checks the device against the
+build target before loading the model.
+
+Both modes require local CUDA execution without workers. The default is FP16.
 Prompt encoding and decoding still use their existing precision.
 
 Build for the target GPU, for example `make -C blood CUDA_ARCH=sm_89 app tools`

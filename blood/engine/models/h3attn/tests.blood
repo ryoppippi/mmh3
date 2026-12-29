@@ -294,3 +294,23 @@ test "the BF16 refiner omits rotary embeddings and rejects incompatible inputs b
     let norm = kernel(g,"mpp_qk_norm_rope_bf16",[5,1,0,eps.to_bits()],2,true)
     assert norm.len() == 3
 }
+
+test "quantised CUDA attention reuses scratch across windows and pads each V head independently" {
+    for tokens in [1u64,63,64,65,129] {
+        let g = h3graph.Graph.new()
+        let rows = 3 * tokens
+        let x = g.empty(rows,768)?
+        let w = g.empty(1,128)?
+        let rope = g.empty(rows,24)?
+        let eps: f32 = 0.00001
+        let out = dense_cuda(mut g,x,2,w,w,eps,.Some(rope),3,true)?
+        let blocks: u64 = if tokens <= 64 { 1 } else if tokens == 65 { 2 } else { 3 }
+        let norm = kernel(g,"mpp_qk_norm_rope_bf16",[rows.to_u32(),2,24,eps.to_bits()],(2*rows+3)/4,true)
+        let args = kernel(g,"mpp_attention_int8_fp8_128",[rows.to_u32(),2,3],6*blocks,true)
+        assert args.len() == 3 && args[0] == norm[0] && args[1].bytes == rows*256*2
+        assert args[2].bytes == 512*tokens+16384*blocks+8*(3*blocks+1)
+        assert args[2].index() != args[0].index() && args[2].index() != args[1].index()
+        let unpacked = kernel(g,"from_bf16",[(rows*256).to_u32(),0],rows*256,false)
+        assert unpacked[0] == args[1] && unpacked[1] == out
+    }
+}

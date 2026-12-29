@@ -17,6 +17,7 @@ int status(cudaError_t err, const char *where) {
 
 struct Context {
     int gpu;
+    bool int8_fp8 = false;
 
     // Blood tasks can resume on another host thread.
     bool bind() const { return status(cudaSetDevice(gpu), "cudaSetDevice") == 0; }
@@ -111,8 +112,11 @@ Context *mmh3_gpu_create_on(uint32_t gpu, const char *, const char *) {
         delete ctx;
         return nullptr;
     }
+    ctx->int8_fp8 = supports_int8_fp8(ctx->gpu);
     return ctx;
 }
+
+int mmh3_gpu_int8_fp8(Context *ctx) { return ctx && ctx->int8_fp8; }
 
 void mmh3_gpu_destroy(Context *ctx) { delete ctx; }
 bool mmh3_gpu_supports_tensor_ops(Context *ctx) { return ctx && ctx->blas; }
@@ -216,11 +220,16 @@ int mmh3_gpu_dispatch(Context *ctx, const char *name, Buffer *const *buffers, si
     }
     ++ctx->submitted;
     if (std::strncmp(name, "mpp_", 4) == 0) {
-        if (!std::strcmp(name, "mpp_qk_norm_rope_bf16") ||
+        const bool quantized = !std::strcmp(name, "mpp_attention_int8_fp8_128");
+        if (quantized || !std::strcmp(name, "mpp_qk_norm_rope_bf16") ||
             !std::strcmp(name, "mpp_attention_bf16_128")) {
             size_t sizes[32];
             for (size_t i = 0; i < n; ++i)
                 sizes[i] = buffers[i]->bytes;
+            if (quantized)
+                return status(launch_int8_fp8(ctx->int8_fp8, b, sizes, n, p, words, count, group,
+                                              groups, ctx->stream),
+                              name);
             return status(
                 launch_bf16(name, b, sizes, n, p, words, count, group, groups, ctx->stream), name);
         }

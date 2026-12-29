@@ -1,7 +1,7 @@
 namespace h3lead
 
 @derive(Copy, Eq)
-pub enum AttentionPrecision { Fp32, Fp16, Int8Fp16, Bf16 }
+pub enum AttentionPrecision { Fp32, Fp16, Int8Fp16, Bf16, Int8Fp8 }
 
 pub fn denoiser_precision(o: h3cli.Options) -> AttentionPrecision fails { h3graph.Problem } {
     match o.attention_precision {
@@ -9,6 +9,7 @@ pub fn denoiser_precision(o: h3cli.Options) -> AttentionPrecision fails { h3grap
         "fp32" => .Fp32
         "int8-fp16" => .Int8Fp16
         "bf16" => .Bf16
+        "int8-fp8" => .Int8Fp8
         _ => fail h3graph.Problem { message: "unsupported denoiser attention precision" }
     }
 }
