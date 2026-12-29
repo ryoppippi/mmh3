@@ -421,3 +421,68 @@ test "CUDA INT8 VSA prepares raw rows in plan order with scales for every tile" 
     }
     assert released == 2 && plan.scratch[args[10].index()]
 }
+
+test "picture prefix retains partial query lanes and complete grouped keys and values" {
+    let lengths: Vec<u64> = [63, 64, 65, 127, 128, 129]
+    for rows in lengths {
+        let tail = rows % 64
+        let stride = tail * 512 + rows * 512
+        for resume in [false, true] {
+            let g = h3graph.Graph.new()
+            let store = g.raw(2 * stride)?
+            let prefix = Prefix { store, rows, resume }
+            let n = if resume { 2 } else { rows + 2 }
+            let q = g.empty(n, 256)?
+            let k = g.empty(n, 128)?
+            let v = g.empty(n, 128)?
+            let result = prefix_attention(mut g, q, k, v, prefix, 1)?
+            assert result.rows == n && result.cols == 256
+            let queries = if resume { tail + 2 } else { n }
+            let args = kernel(g, "mpp_attention_128", [(rows + 2).to_u32(), 2, 1, 128, 1, queries.to_u32()], ((queries + 63) / 64) * 2, true)
+            assert args[0].bytes == queries * 512 && args[1].bytes == (rows + 2) * 256 && args[2].bytes == args[1].bytes
+            let cursor = stride
+            let copies: u64 = 0
+            for op in g.ops {
+                if op is .Kernel { name, args: buffers, params, count, .. } {
+                    if name != "copy_bytes" { continue }
+                    copies += 1
+                    if resume && buffers[0] != store {
+                        assert params[1] == 0 && params[2].to_u64() + count == buffers[1].bytes
+                        continue
+                    }
+                    let query = tail != 0 && cursor == stride
+                    assert count == (if query { tail * 512 } else { rows * 256 })
+                    if resume {
+                        assert params[1].to_u64() == cursor && params[2] == 0
+                    } else {
+                        assert buffers[1] == store && params[2].to_u64() == cursor
+                        assert params[1].to_u64() == (if query { (rows - tail) * 512 } else { 0 })
+                    }
+                    cursor += count
+                }
+            }
+            assert cursor == 2 * stride
+            assert copies == (if tail == 0 { 2 } else { 3 }) * (if resume { 2 } else { 1 })
+            if resume && tail != 0 {
+                let sliced = kernel(g, "slice_rows", [512, 256, 256, tail.to_u32(), 0], 512, false)
+                assert sliced[0] == args[3] && sliced[1] == result
+            } else { assert result == args[3] }
+        }
+    }
+}
+
+test "resuming checks the combined extent before any packing" {
+    for rows in [2u64,64] {
+        let g = h3graph.Graph.new()
+        let n: u64 = 2147483647 / 8192
+        let store = g.raw(prefix_layer_bytes(rows,8192,8192) ?? 0)?
+        let x = g.empty(n,8192)?
+        let before = g.ops.len()
+        let prefix = Prefix { store, rows, resume: true }
+        assert (try prefix_attention(mut g,x,x,x,prefix,0)).is_err()
+        assert g.ops.len() == before
+        let y = g.empty(n-rows,8192)?
+        let within = prefix_attention(mut g,y,y,y,prefix,0)?
+        assert within.rows == n-rows
+    }
+}

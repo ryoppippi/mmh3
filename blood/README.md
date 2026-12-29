@@ -186,6 +186,20 @@ and reference input, and the tokeniser and encoder files. A longer local prompt 
 Explicit context input, context saving and requests to remote encoders skip this cache.
 `--idle-unload` clears all entries.
 
+On Metal, the server can reuse the part of a local prompt through its last picture
+when the instruction changes. This skips the vision tower and the corresponding
+language tokens. It checks the fitted pictures in order, their token spans, IDs and
+positions, the command, precision and both input files. Only picture references,
+INT8 language projections and FP16 matrix attention qualify. Sound, clips and a
+non-zero `--vram-budget` disable this path.
+
+Each slot keeps at most one such prefix, separately from the prompt history.
+The language states and attention buffers together are capped at 256 MiB.
+If the graph with those buffers would exceed the working set, the server
+discards it before dispatch and uses the ordinary graph. If a device
+allocation fails after that check, it drains submitted work and frees the
+prefix before the ordinary pass. Idle unload also releases the prefix.
+
 A worker keeps text encodings across connections. It checks the requested
 role, checkpoint digest, local file version and ordered token IDs on each use. A change of
 seed alone can reuse the encoded prompt. The worker retains at most 4096 tokens and 80 MiB
