@@ -172,6 +172,34 @@ priv fn check_adjacent_graphs(mut d: h3gpu.Device)
     assert kept.execute(d,g,Map.new(),[out])?[0][0] == 1.0
     assert kept.prepare(d,setup,Map.new(),[input])?[0][0] == 3.0
     assert kept.stats().0 == 8 && kept.stats().1 == 4 && kept.stats().2 == 20
+
+    let decoder = kept.files.add(right)?
+    let video = h3graph.Graph.new()
+    let pixel = video.bind(1,1,4,.Checkpoint { file: decoder,offset: 0,key: "decoder" })?
+    d.budget = 16
+    for _i in 0..2 { assert kept.decode(d,decoder,video,Map.new(),pixel)?[0] == 2.0 }
+    assert kept.held() == 12 && kept.retained(decoder)
+    assert kept.decoder_stats().1 == 1 && kept.decoder_stats().2 == 4
+    d.budget = 12
+    assert kept.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    assert kept.held() == 8 && !kept.retained(decoder)
+    assert kept.stats().1 == 5 && kept.stats().2 == 20
+    d.budget = 16
+    assert kept.decode(d,decoder,video,Map.new(),pixel)?[0] == 2.0
+    kept.forget(file,file+1)
+    assert kept.held() == 4 && kept.retained(decoder)
+    assert (try kept.execute(d,g,Map.new(),[out])).is_err()
+    assert kept.files.add(left)? > decoder
+    assert kept.decode(d,decoder,video,Map.new(),pixel)?[0] == 2.0
+    assert kept.decoder_stats().1 == 2 && kept.decoder_stats().2 == 8
+    d.budget = 4
+    assert kept.alongside(d,other,g,Map.new(),[out])?[0][0] == 2.0
+    assert kept.held() == 0 && !kept.retained(decoder)
+    d.budget = 16
+    assert kept.decode(d,decoder,video,Map.new(),pixel)?[0] == 2.0
+    kept.forget(decoder,decoder+1)
+    assert kept.held() == 0 && !kept.retained(decoder)
+    assert (try kept.decode(d,decoder,video,Map.new(),pixel)).is_err()
 }
 
 pub fn main() fails { h3graph.Problem, std.sys.IoError } {

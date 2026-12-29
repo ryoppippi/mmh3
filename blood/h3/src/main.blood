@@ -41,7 +41,9 @@ pub fn render(root: str, move o: h3cli.Options) needs { h3net.Route, std.sys.Net
     defer h3gpu.Device.close(move d)
     configure(mut d, o)?
     let (shape,prompt,conditions) = conditioning(d,mut o,root)?
-    let remote = provide { h3server.Status.Silent } { shared_sample(d,o,shape,prompt,conditions)? }
+    let weights = h3gpu.Weights.new(d, h3gpu.Files.new())
+    defer h3gpu.Weights.close(move weights)
+    let remote = provide { h3server.Status.Silent } { shared_sample(d,mut weights,o,shape,prompt,conditions)? }
     if remote is .Some(samples) {
         let path = h3cli.output_path(o,o.seed)
         write_media(d,o,shape,samples,path)?
@@ -49,8 +51,6 @@ pub fn render(root: str, move o: h3cli.Options) needs { h3net.Route, std.sys.Net
     }
     let seeds = o.seeds.clone()
     if seeds.is_empty() { seeds.push(o.seed) }
-    let weights = h3gpu.Weights.new(d, h3gpu.Files.new())
-    defer h3gpu.Weights.close(move weights)
     let dit = prepare_model(d, mut weights, o, shape, prompt)?
     dit.conditions = move conditions
     let batch = std.num.min(seeds.len(), std.num.max(o.batch_size, 1u64))

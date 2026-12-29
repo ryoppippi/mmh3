@@ -37,7 +37,7 @@ pub fn upscaler_inputs(path: str, header: h3file.Index, plan: h3upscale.Plan) ->
     inputs
 }
 
-fn enlarge(d: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationShape, latent: Vec<f32>) -> Vec<f32>
+fn enlarge(d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, shape: h3layout.GenerationShape, latent: Vec<f32>) -> Vec<f32>
     needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     let h = shape.height / 16
     let w = shape.width / 16
@@ -53,16 +53,17 @@ fn enlarge(d: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationShape, l
     let x = g.floats(24, frames * h * w, latent.clone())?
     let plan = h3upscale.upscale(mut g, x, frames, h, w)?
     let inputs = upscaler_inputs(o.latent_upscaler, header, plan)?
-    run_one(d, files, g, inputs, plan.output)?
+    let result = weights.alongside(d,files,g,inputs,[plan.output])?
+    result.pop() ?? fail h3graph.Problem { message: "missing upscaled latent" }
 }
 
-fn redraw(d: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationShape, cfg: Step, latent: [f32], velocity: [f32],
+fn redraw(d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, shape: h3layout.GenerationShape, cfg: Step, latent: [f32], velocity: [f32],
     mut rng: h3sampler.NormalSampler) -> Vec<f32>
     needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     if latent.len() != velocity.len() { fail h3graph.Problem { message: "invalid draft velocity" } }
     let clean = Vec.with_capacity<f32>(latent.len())
     for i in 0..latent.len() { clean.push(latent[i] - cfg.sigma * velocity[i]) }
-    let pixels = enlarge(d, o, shape, clean)?
+    let pixels = enlarge(d, mut weights, o, shape, clean)?
     let fresh = rng.samples(pixels.len())
     for i in 0..pixels.len() { pixels[i] = (1.0 - cfg.next) * pixels[i] + cfg.next * fresh[i] }
     pixels

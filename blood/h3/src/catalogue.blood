@@ -85,12 +85,6 @@ fn Offer.verify(o: Offer) needs { std.sys.Fs } fails { h3net.Remote } {
     if !same_version(o.version, version) { fail h3net.Remote { message: "checkpoint changed, reconnect" } }
 }
 
-fn offered(offers: [Offer], request: h3wire.Checkpoint, unit: u32) -> Offer needs { std.sys.Fs } fails { h3net.Remote } {
-    let o = select_offer(offers,request,unit)?
-    o.verify()?
-    move o
-}
-
 fn wire_floats(data: [f32]) -> Vec<u8> {
     let bytes = std.bytes.Bytes.with_capacity(data.len()*4)
     for x in data { bytes.push_u32_le(x.to_bits()) }

@@ -93,7 +93,7 @@ fn worker_cli(root: str, args: [str])
             std.sys.Stdio.eprintln("card $index throughput ${s.gemm_tops} TOPS at the block product, ${s.attention_tops} TOPS at attention and ${s.bandwidth_gbytes} GB/s copying")
         }
         let prompt = PromptCache<WorkerPrompt> { limit: configured_prompts() }
-        let state = std.sync.Shared.new_mutex<StepState>(StepState { prompt: move prompt })
+        let state = std.sync.Shared.new_mutex<StepState>(StepState { prompt: move prompt, media: MediaCache.new(card,true) })
         slots.push_linear(std.sync.Shared.new_mutex<Option<WorkerSlot>>(.Some(WorkerSlot { card: move card, steps, speed, state: move state })))
     }
     let offers = catalogue(models,any_fast)?

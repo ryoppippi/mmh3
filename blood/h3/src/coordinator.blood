@@ -108,7 +108,7 @@ fn combined_step(mut peers: [h3net.Worker], request: h3wire.OpenSession, layout:
     h3shard.assemble_velocity(layout,24,32,sparse,parts)?
 }
 
-fn shared_sample(d: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32], conditions: Conditions)
+fn shared_sample(d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32], conditions: Conditions)
     -> Option<Samples> needs { h3net.Route, h3numeric.HostMath, h3server.Status, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Reader, h3gpu.Disk }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     if o.workers.is_empty() || o.command == "image" || o.attention == "veda" { return .None }
@@ -138,7 +138,7 @@ fn shared_sample(d: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationSh
                 let start = std.perf.now_ns()
                 let cfg = setting(o,grid,i,layout.len(),gated)?
                 let v = combined_step(mut peers,request,layout,tr,i.to_u32(),grid.video[i])?
-                tr.apply_velocity(d,o,current,cfg,grid,i,v.video,v.audio)?
+                tr.apply_velocity(d,mut weights,o,current,cfg,grid,i,v.video,v.audio)?
                 h3server.Status.progress(.Some(h3server.Progress { step: i + 1, steps: grid.steps() }))
                 std.sys.Stdio.eprintln("step ${i+1}/${grid.steps()} over ${peers.len()} ranks in ${(std.perf.now_ns()-start)/1000000} ms")
             }

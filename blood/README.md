@@ -111,10 +111,16 @@ new model. A failed step discards the old weights when the session closes.
 A full model can occupy about 20 GiB per slot. Use `--vram-budget GIB` to limit the
 working set. The worker reserves room for live buffers before each graph. It keeps
 weights needed on every diffusion step ahead of weights used only to project the prompt.
-An independent encoder or decoder can release the cached weights if an allocation fails.
-Each worker reports bytes read, bytes retained and weights reused after a successful session.
+The server and workers use spare capacity for video, image, DWD and audio decoder
+weights. They read each decoder header and its weights from the same open file
+and check the version before reuse and after decoding. The draft upscaler shares
+the same memory budget. Replacing a decoder leaves the diffusion weights intact.
+A worker still requires a restart to advertise a different checkpoint.
+If an allocation fails, the running graph
+can release weights from inactive caches. Each worker reports diffusion bytes
+read, bytes retained and weights reused after a successful session.
 
-Use `worker --idle-unload SECONDS` to release both caches after a quiet period. Zero
+Use `worker --idle-unload SECONDS` to release prompts and model weights after a quiet period. Zero
 (the default) disables expiry. Probes and checkpoint hints leave the timeout unchanged.
 Expiry waits for an active shard session to finish.
 

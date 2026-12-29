@@ -16,6 +16,7 @@ linear struct ActiveStep {
 }
 
 linear struct StepState {
+    media: MediaCache
     session: Option<ActiveStep> = .None
     model: Option<ResidentModel> = .None
     prompt: PromptCache<WorkerPrompt> = PromptCache<WorkerPrompt> {}
@@ -31,7 +32,8 @@ fn dispose_session(move session: Option<ActiveStep>) needs { std.sys.Net } {
 fn StepState.unload(mut state: StepState) needs { h3gpu.Gpu, h3gpu.Disk } {
     if state.session.is_some() { return }
     state.prompt.entries.clear()
-    close_model(state.model.take())
+    close_model(mut state.media.weights,state.model.take())
+    state.media.unload()
 }
 
 fn Denoiser.clear_request(mut dit: Denoiser) {
@@ -46,19 +48,20 @@ fn StepState.finish(mut state: StepState) needs { std.sys.Net, std.sys.Fs, std.s
     defer dispose_session(.Some(move s))
     let .Some(m) = state.model.take() else { return }
     if !s.reusable || file_change(m.identity.files) != .Unchanged {
-        close_model(.Some(move m))
+        close_model(mut state.media.weights,.Some(move m))
         return
     }
-    let (bytes,hits,reads) = m.weights.stats()
+    let (bytes,hits,reads) = state.media.weights.stats()
     std.sys.Stdio.eprintln("worker DiT read ${reads - s.reads} bytes, retained $bytes bytes, reused ${hits - s.hits} weights")
     m.dit.clear_request()
-    close_model(std.mem.replace(mut state.model,.Some(move m)))
+    close_model(mut state.media.weights,std.mem.replace(mut state.model,.Some(move m)))
 }
 
 fn StepState.close(move state: StepState) needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Net } {
-    let StepState { session, model, .. } = move state
+    let StepState { session, model, media, .. } = move state
     dispose_session(move session)
-    close_model(move model)
+    close_model(mut media.weights,move model)
+    MediaCache.close(move media)
 }
 
 fn release_sessions(move state: std.sync.Shared<std.sync.Mutex<StepState>>) needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Net } {
@@ -117,13 +120,13 @@ fn session_options(models: str, request: h3wire.OpenSession, shape: h3layout.Gen
     (move o,move identity)
 }
 
-fn worker_model(mut slot: Option<ResidentModel>, card: h3gpu.Device, o: h3cli.Options, move wanted: ModelIdentity)
+fn worker_model(mut slot: Option<ResidentModel>, mut weights: h3gpu.Weights, o: h3cli.Options, move wanted: ModelIdentity)
     -> ResidentModel needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     if slot.take() is .Some(m) {
         if same_model(m.identity,wanted) && file_change(m.identity.files) == .Unchanged { return move m }
-        close_model(.Some(move m))
+        close_model(mut weights,.Some(move m))
     }
-    load_model(card,o,move wanted)?
+    load_model(mut weights,o,move wanted)?
 }
 
 fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str, address: std.sys.SocketAddr, request: h3wire.OpenSession, data: [u8]) -> h3wire.SessionReady
@@ -133,24 +136,24 @@ fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str,
         .Some(m) => file_change(m.identity.files) != .Unchanged
         .None => false
     }
-    if stale { close_model(state.model.take()) }
+    if stale { close_model(mut state.media.weights,state.model.take()) }
     if request.ranks > 1 && request.sparse.method != h3wire.DENSE { fail invalid_work("multiple ranks require dense attention") }
     let (shape,prompt,conditions) = decode_session_inputs(request,data) ?? fail invalid_work("invalid model inputs")
     let (o,wanted) = session_options(models,request,shape)?
     let layout = conditions.layout(shape,request.context_shape[0].to_u64()) ?? fail invalid_work("invalid step layout")
     let m = try {
-        worker_model(mut state.model,d,o,move wanted)?
+        worker_model(mut state.model,mut state.media.weights,o,move wanted)?
     } catch {
         h3graph.Problem { message } => fail invalid_work("cannot prepare diffusion model: $message")
         std.sys.IoError { .. } => fail invalid_work("diffusion checkpoint unavailable")
         std.Malformed { .. } => fail invalid_work("invalid diffusion checkpoint")
     }
-    errdefer close_model(.Some(move m))
+    errdefer close_model(mut state.media.weights,.Some(move m))
     if m.dit.model.sigmas.len() >= 2 { fail invalid_work("worker needs a video diffusion checkpoint") }
-    let (_,hits,reads) = m.weights.stats()
+    let (_,hits,reads) = state.media.weights.stats()
     try {
         m.dit.plan(o,shape,prompt)?
-        m.dit.read_prompt(d,mut m.weights,o,prompt)?
+        m.dit.read_prompt(d,mut state.media.weights,o,prompt)?
         require_unchanged(m.identity.files)?
     } catch {
         h3graph.Problem { message } => fail invalid_work("cannot prepare diffusion model: $message")
@@ -166,7 +169,7 @@ fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str,
     m.dit.conditions = move conditions
     let active = ActiveStep { mesh: move mesh, span: shard.own(), whole: shard.is_whole(), hits, reads, shape, layout: move layout,
         sparse: request.sparse, video_shift: request.shift_video, audio_shift: request.shift_audio, steps: request.steps }
-    close_model(std.mem.replace(mut state.model,.Some(move m)))
+    close_model(mut state.media.weights,std.mem.replace(mut state.model,.Some(move m)))
     dispose_session(std.mem.replace(mut state.session,.Some(move active)))
     offer
 }
@@ -204,7 +207,7 @@ fn session_attention(s: h3wire.SparseSettings, i: u32, steps: u32, tokens: u64)
     }
 }
 
-fn do_step(s: ActiveStep, mut m: ResidentModel, d: h3gpu.Device, step: h3wire.StepShard, data: [u8]) -> h3net.Output<h3wire.VelocityPart>
+fn do_step(s: ActiveStep, mut m: ResidentModel, mut weights: h3gpu.Weights, d: h3gpu.Device, step: h3wire.StepShard, data: [u8]) -> h3net.Output<h3wire.VelocityPart>
     needs { std.sys.Net, h3gpu.Gpu, h3gpu.Reader } fails { h3net.Remote } {
     if !step.sigma.is_finite() || step.sigma < 0.0 || step.sigma > 1.0 || step.step >= s.steps { fail invalid_work("out of range sampler step") }
     let split = 24*s.shape.latent_frames*(s.shape.height/16)*(s.shape.width/16)*4
@@ -217,7 +220,7 @@ fn do_step(s: ActiveStep, mut m: ResidentModel, d: h3gpu.Device, step: h3wire.St
     let (rows,outputs) = provide { Peers(s.mesh) } {
         try {
             let (g, rows) = m.dit.step_graph(d,s.layout,cfg)?
-            let outputs = m.dit.predict(d,mut m.weights,s.shape,g,rows,[move tr],true)?
+            let outputs = m.dit.predict(d,mut weights,s.shape,g,rows,[move tr],true)?
             (move rows, move outputs)
         } catch {
             h3graph.Problem { message } => fail invalid_work("diffusion step failed: $message")
@@ -236,9 +239,9 @@ fn current_step(mut held: StepState, card: h3gpu.Device, request: h3wire.StepSha
     let .Some(active) = held.session.take() else { fail invalid_work("no active session") }
     defer dispose_session(std.mem.replace(mut held.session,.Some(move active)))
     let .Some(m) = held.model.take() else { fail invalid_work("no active model") }
-    defer close_model(std.mem.replace(mut held.model,.Some(move m)))
+    defer close_model(mut held.media.weights,std.mem.replace(mut held.model,.Some(move m)))
     active.reusable = false
-    let result = do_step(active,mut m,card,request,latents)?
+    let result = do_step(active,mut m,mut held.media.weights,card,request,latents)?
     if file_change(m.identity.files) == .Rewritten { fail invalid_work("a model file was overwritten during sampling") }
     // Changing resolution ends a session between steps. Only the immutable
     // weights survive, so reuse depends on the last graph having finished.

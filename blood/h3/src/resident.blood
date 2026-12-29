@@ -117,26 +117,32 @@ struct EncodedPrompt { identity: Option<PromptIdentity>, context: Vec<f32>, moda
 
 linear struct ResidentModel {
     identity: ModelIdentity
-    weights: h3gpu.Weights
+    first: u64
+    end: u64
     dit: Denoiser
     refined: Option<PromptIdentity> = .None
 }
 
-linear struct ResidentDevice { card: h3gpu.Device, model: Option<ResidentModel> = .None }
+linear struct ResidentDevice {
+    card: h3gpu.Device
+    media: MediaCache
+    model: Option<ResidentModel> = .None
+}
 
 linear struct Resident { device: Option<ResidentDevice> = .None, prompt: PromptCache<EncodedPrompt> = PromptCache<EncodedPrompt> {} }
 
-fn close_model(move held: Option<ResidentModel>) needs { h3gpu.Gpu, h3gpu.Disk } {
+fn close_model(mut weights: h3gpu.Weights, move held: Option<ResidentModel>) needs { h3gpu.Gpu, h3gpu.Disk } {
     if move held is .Some(m) {
-        let ResidentModel { weights, .. } = move m
-        h3gpu.Weights.close(move weights)
+        let ResidentModel { first, end, .. } = move m
+        weights.forget(first,end)
     }
 }
 
 fn close_device(move held: Option<ResidentDevice>) needs { h3gpu.Gpu, h3gpu.Disk } {
     if move held is .Some(r) {
-        let ResidentDevice { card, model } = move r
-        close_model(move model)
+        let ResidentDevice { card, media, model } = move r
+        close_model(mut media.weights,move model)
+        MediaCache.close(move media)
         h3gpu.Device.close(move card)
     }
 }
@@ -154,26 +160,26 @@ fn release_resident(move state: std.sync.Shared<std.sync.Mutex<Resident>>) needs
     })
 }
 
-fn load_model(card: h3gpu.Device, o: h3cli.Options, move identity: ModelIdentity) -> ResidentModel
+fn load_model(mut weights: h3gpu.Weights, o: h3cli.Options, move identity: ModelIdentity) -> ResidentModel
     needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
-    let weights = h3gpu.Weights.new(card,h3gpu.Files.new())
-    errdefer h3gpu.Weights.close(move weights)
+    let first = weights.files.position()
+    errdefer { let end = weights.files.position(); weights.forget(first,end) }
     let dit = load_denoiser(mut weights,o)?
     dit.keep = true
     require_unchanged(identity.files)?
-    ResidentModel { identity: move identity, weights: move weights, dit: move dit }
+    ResidentModel { identity: move identity, first, end: weights.files.position(), dit: move dit }
 }
 
-fn ResidentModel.sample(mut m: ResidentModel, card: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationShape,
+fn ResidentModel.sample(mut m: ResidentModel, mut weights: h3gpu.Weights, card: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationShape,
     prompt: EncodedPrompt, seeds: [u64]) -> Vec<Trajectory>
     needs { h3numeric.HostMath, h3server.Status, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
     fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     if !same_prompt(m.refined,prompt.identity) {
         m.refined = .None
-        m.dit.read_prompt(card,mut m.weights,o,prompt.context)?
+        m.dit.read_prompt(card,mut weights,o,prompt.context)?
         m.refined = prompt.identity.clone()
     }
-    let paths = m.dit.sample(card,mut m.weights,o,shape,seeds)?
+    let paths = m.dit.sample(card,mut weights,o,shape,seeds)?
     if file_change(m.identity.files) == .Rewritten { fail h3graph.Problem { message: "a model file was overwritten during sampling" } }
     paths
 }
@@ -185,17 +191,10 @@ fn ResidentDevice.holds(r: ResidentDevice, wanted: ModelIdentity) -> bool {
     }
 }
 
-fn ResidentDevice.held_bytes(r: ResidentDevice) -> u64 {
-    match r.model {
-        .Some(m) => m.weights.stats().0
-        .None => 0
-    }
-}
-
 fn ResidentDevice.evict(mut r: ResidentDevice) needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Stdio } {
-    let bytes = r.held_bytes()
+    let bytes = r.media.weights.stats().0
     if bytes > 0 { std.sys.Stdio.eprintln("released $bytes bytes of DiT weights") }
-    close_model(r.model.take())
+    close_model(mut r.media.weights,r.model.take())
 }
 
 fn remaining_memory(usable: u64, budget: u64, held: u64) -> u64 {
@@ -203,16 +202,16 @@ fn remaining_memory(usable: u64, budget: u64, held: u64) -> u64 {
     if held < limit { limit-held } else { 0 }
 }
 
-// The device budget makes every graph of the next stage prove that it fits beside the DiT before
-// it runs anything. The answer is false when there is no DiT to make way for the stage.
+// Encoders use their own file numbers and cannot borrow the resident caches.
 fn ResidentDevice.confine(mut r: ResidentDevice) -> bool needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Stdio } {
-    let held = r.held_bytes()
+    let held = r.media.weights.held()
     if held == 0 { return false }
     let counts = r.card.memory() ?? [0u64,0u64]
     let usable = counts[0]/4*3
     let left = remaining_memory(usable,r.card.budget,held)
     if left == 0 {
         r.evict()
+        r.media.unload()
         return false
     }
     r.card.budget = left
@@ -243,13 +242,16 @@ fn ResidentDevice.inputs(mut r: ResidentDevice, o: h3cli.Options, root: str, med
     fails { std.sys.IoError, std.Malformed, h3graph.Problem, h3cli.Error } {
     let budget = r.card.budget
     if r.confine() {
-        let first = try { Option.Some(encode_inputs(r.card,o,root,media,mut kept)?) } catch {
+        let first = try {
+            defer { r.card.budget = budget }
+            Option.Some(encode_inputs(r.card,o,root,media,mut kept)?)
+        } catch {
             h3graph.Problem { .. } => .None
             _ => ?
         }
-        r.card.budget = budget
         if move first is .Some(conditions) { return conditions }
         r.evict()
+        r.media.unload()
     }
     encode_inputs(r.card,o,root,media,mut kept)?
 }
@@ -257,17 +259,10 @@ fn ResidentDevice.inputs(mut r: ResidentDevice, o: h3cli.Options, root: str, med
 fn ResidentDevice.write(mut r: ResidentDevice, o: h3cli.Options, shape: h3layout.GenerationShape, samples: Samples, path: str)
     needs { std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { h3media.Error, std.sys.IoError, h3graph.Problem, std.Malformed } {
-    let budget = r.card.budget
-    if r.confine() {
-        let fits = try { write_media(r.card,o,shape,samples,path)?; true } catch {
-            h3graph.Problem { .. } => false
-            _ => ?
-        }
-        r.card.budget = budget
-        if fits { return }
-        r.evict()
-    }
-    write_media(r.card,o,shape,samples,path)?
+    let (_,hits,reads) = r.media.weights.decoder_stats()
+    write_media_using(r.card,mut r.media,o,shape,samples,path)?
+    let (bytes,reused,loaded) = r.media.weights.decoder_stats()
+    std.sys.Stdio.eprintln("decoders read ${loaded-reads} bytes, retained $bytes bytes, reused ${reused-hits} weights")
 }
 
 fn ResidentDevice.ready(mut r: ResidentDevice, o: h3cli.Options, shape: h3layout.GenerationShape, conditions: Conditions, prompt: EncodedPrompt)
@@ -275,10 +270,11 @@ fn ResidentDevice.ready(mut r: ResidentDevice, o: h3cli.Options, shape: h3layout
     let identity = model_identity(o)?
     if !r.holds(identity) {
         r.evict()
-        close_model(std.mem.replace(mut r.model,.Some(load_model(r.card,o,move identity)?)))
+        let loaded = load_model(mut r.media.weights,o,move identity)?
+        close_model(mut r.media.weights,std.mem.replace(mut r.model,.Some(move loaded)))
     }
     let .Some(m) = r.model.take() else { fail h3graph.Problem { message: "no resident DiT" } }
-    defer close_model(std.mem.replace(mut r.model,.Some(move m)))
+    defer close_model(mut r.media.weights,std.mem.replace(mut r.model,.Some(move m)))
     m.dit.plan(o,shape,prompt.context)?
     m.dit.conditions = conditions.clone()
 }
@@ -288,12 +284,12 @@ fn ResidentDevice.sample(mut r: ResidentDevice, o: h3cli.Options, shape: h3layou
     needs { h3numeric.HostMath, h3server.Status, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
     fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     let .Some(m) = r.model.take() else { fail h3graph.Problem { message: "no resident DiT" } }
-    errdefer close_model(.Some(move m))
-    let (_, previous_hits, previous_reads) = m.weights.stats()
-    let paths = m.sample(r.card,o,shape,prompt,seeds)?
-    let (bytes, hits, reads) = m.weights.stats()
+    errdefer close_model(mut r.media.weights,.Some(move m))
+    let (_, previous_hits, previous_reads) = r.media.weights.stats()
+    let paths = m.sample(mut r.media.weights,r.card,o,shape,prompt,seeds)?
+    let (bytes, hits, reads) = r.media.weights.stats()
     std.sys.Stdio.eprintln("DiT read ${reads - previous_reads} bytes, retained $bytes bytes, reused ${hits - previous_hits} weights")
-    close_model(std.mem.replace(mut r.model,.Some(move m)))
+    close_model(mut r.media.weights,std.mem.replace(mut r.model,.Some(move m)))
     paths
 }
 
@@ -308,7 +304,7 @@ fn ResidentDevice.generate(mut r: ResidentDevice, root: str, mut o: h3cli.Option
     let conditions = r.inputs(o,root,media,mut kept)?
     report_memory(r.card)
     let prompt = kept.entries[0]
-    if shared_sample(r.card,o,shape,prompt.context,conditions)? is .Some(samples) {
+    if shared_sample(r.card,mut r.media.weights,o,shape,prompt.context,conditions)? is .Some(samples) {
         r.write(o,shape,samples,h3cli.output_path(o,o.seed))?
         return
     }
@@ -337,8 +333,8 @@ fn report_memory(card: h3gpu.Device) needs { h3server.Status, h3gpu.Gpu } {
 }
 
 fn Resident.report(held: Resident) needs { h3server.Status, h3gpu.Gpu } {
-    let bytes = match held.device { .Some(r) => r.held_bytes(), .None => 0 }
-    h3server.Status.models(.Some(if bytes > 0 { [.Dit] } else { [] }))
+    let loaded = match held.device { .Some(r) => r.media.loaded(), .None => [] }
+    h3server.Status.models(.Some(move loaded))
     if held.device is .Some(r) { report_memory(r.card) } else { h3server.Status.memory(.None) }
 }
 
@@ -359,7 +355,9 @@ fn Resident.generate(mut held: Resident, root: str, args: [str])
     let changed = match held.device { .Some(r) => r.card.index != index, .None => false }
     if changed { held.unload() }
     if held.device.is_none() {
-        close_device(std.mem.replace(mut held.device,.Some(ResidentDevice { card: device_on(root,index)? })))
+        let card = device_on(root,index)?
+        let media = MediaCache.new(card,true)
+        close_device(std.mem.replace(mut held.device,.Some(ResidentDevice { card: move card, media: move media })))
     }
     let .Some(r) = held.device.take() else { fail h3graph.Problem { message: "no resident device" } }
     defer close_device(std.mem.replace(mut held.device,.Some(move r)))

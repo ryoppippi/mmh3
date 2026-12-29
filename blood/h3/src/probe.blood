@@ -1,7 +1,7 @@
 namespace h3.probe
 
 pub fn main() fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3net.Remote } {
-    provide { std.sys.Host, h3gpu.Gpu, h3gpu.Disk, h3gpu.Serial } {
+    provide { std.sys.Host, h3numeric.HostMath, h3gpu.Gpu, h3gpu.Disk, h3gpu.Serial } {
         let tmp = std.r#test.TempDir.with_prefix("mmh3-worker")?
         defer tmp.close_quiet()
         let d = h3.device("..")?
