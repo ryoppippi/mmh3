@@ -221,17 +221,19 @@ int mmh3_gpu_dispatch(Context *ctx, const char *name, Buffer *const *buffers, si
     ++ctx->submitted;
     if (std::strncmp(name, "mpp_", 4) == 0) {
         const bool quantized = !std::strcmp(name, "mpp_attention_int8_fp8_128");
-        const bool sparse =
-            !std::strcmp(name, "mpp_sol_bf16_128") || !std::strcmp(name, "mpp_vsa_bf16_128");
+        const bool sparse = !std::strcmp(name, "mpp_sol_bf16_128") ||
+                            !std::strcmp(name, "mpp_vsa_bf16_128") ||
+                            !std::strcmp(name, "mpp_sol_int8_fp8_128") ||
+                            !std::strcmp(name, "mpp_vsa_int8_fp8_128");
         if (sparse || quantized || !std::strcmp(name, "mpp_qk_norm_rope_bf16") ||
             !std::strcmp(name, "mpp_attention_bf16_128")) {
             size_t sizes[32];
             for (size_t i = 0; i < n; ++i)
                 sizes[i] = buffers[i]->bytes;
             if (sparse)
-                return status(
-                    launch_sparse(name, b, sizes, n, p, words, count, group, groups, ctx->stream),
-                    name);
+                return status(launch_sparse(ctx->int8_fp8, name, b, sizes, n, p, words, count,
+                                            group, groups, ctx->stream),
+                              name);
             if (quantized)
                 return status(launch_int8_fp8(ctx->int8_fp8, b, sizes, n, p, words, count, group,
                                               groups, ctx->stream),

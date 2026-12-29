@@ -94,7 +94,7 @@ test "only the main denoiser quantises CUDA attention" {
     assert count(r,"mpp_attention_bf16_128") == 1 && count(r,"mpp_attention_int8_fp8_128") == 0
 }
 
-test "CUDA BF16 sparse denoising bypasses the portable attention kernels" {
+test "CUDA BF16 and INT8 sparse denoising bypass the portable attention kernels" {
     for vsa in [false,true] {
         let g = attention_graph()
         let x = g.input("tokens",130,256)?
@@ -110,7 +110,12 @@ test "CUDA BF16 sparse denoising bypasses the portable attention kernels" {
         assert count(g,"sparse_pool") == 0 && count(g,"attention_inputs") == 0
         assert count(g,"mpp_attention_bf16_128") == 0 && count(g,"mpp_sparse_attention_128") == 0
         mode.precision = .Int8Fp8
-        assert (try self_attention(mut g,.Plain(x),"b",2,.None,mode,0)).is_err()
+        let quantised = self_attention(mut g,.Plain(x),"b",2,.None,mode,0)?
+        assert quantised.rows == out.rows && quantised.cols == out.cols
+        let native = if vsa { "mpp_vsa_int8_fp8_128" } else { "mpp_sol_int8_fp8_128" }
+        assert count(g,native) == 1 && count(g,"mpp_attention_int8_fp8_128") == 0
+        let norms: u64 = if vsa { 1 } else { 2 }
+        assert count(g,"mpp_qk_norm_rope_bf16") == norms
     }
 }
 

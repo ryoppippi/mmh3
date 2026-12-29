@@ -80,8 +80,7 @@ fn sparse_gate(mut g: h3graph.Graph, x: Rows, p: str, vsa: bool) -> Option<h3gra
 
 fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Option<h3graph.Buffer>, mode: Attention, layer: u64) -> h3graph.Buffer fails { h3graph.Problem } {
     if mode.precision == .Bf16 || mode.precision == .Int8Fp8 {
-        if mode.rank.is_some() || mode.veda.is_some() || (mode.vsa && mode.sparse.is_none()) ||
-            (mode.precision == .Int8Fp8 && mode.sparse.is_some()) {
+        if mode.rank.is_some() || mode.veda.is_some() || (mode.vsa && mode.sparse.is_none()) {
             fail h3graph.Problem { message: "unsupported native CUDA attention mode" }
         }
         let q = g.vector("${p}.attn.q_norm.weight")?
@@ -89,7 +88,7 @@ fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Opt
         let qkv = x.project(mut g,"${p}.attn.qkv_proj")?
         let result = if mode.sparse is .Some(pass) {
             let gate = sparse_gate(mut g,x,p,mode.vsa)?
-            h3attn.sparse_bf16(mut g,pass,qkv,heads,q,k,0.00001,angles,mode.windows,gate)?
+            h3attn.sparse_cuda(mut g,pass,qkv,heads,q,k,0.00001,angles,mode.windows,gate,mode.precision == .Int8Fp8)?
         } else {
             h3attn.dense_cuda(mut g,qkv,heads,q,k,0.00001,angles,mode.windows,mode.precision == .Int8Fp8)?
         }

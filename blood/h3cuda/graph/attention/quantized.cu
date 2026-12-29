@@ -2,7 +2,7 @@
 #include "../launch.h"
 #include "tensor_core.cuh"
 #endif
-#include "attention_workspace.cuh"
+#include "quantized_workspace.cuh"
 
 #include <climits>
 #include <cmath>
@@ -47,19 +47,13 @@ cudaError_t launch_int8_fp8(bool supported, void *const *b, const size_t *sizes,
             count != uint64_t(windows) * heads * blocks)
             return cudaErrorInvalidValue;
         const int64_t width = heads * 128, stride = 3 * width;
-        const size_t elements = tokens * width, scales = blocks * heads;
-        const size_t scratch = 2 * elements + padded * width + sizeof(float) * (3 * scales + heads);
+        const size_t elements = tokens * width;
+        Mmh3QuantizedWorkspace workspace{};
         if (sizes[0] != rows * stride * sizeof(__nv_bfloat16) ||
-            sizes[1] != rows * width * sizeof(__nv_bfloat16) || sizes[2] != scratch)
+            sizes[1] != rows * width * sizeof(__nv_bfloat16) ||
+            !quantized_workspace(b[2], sizes[2], tokens, heads, blocks, workspace))
             return cudaErrorInvalidValue;
 
-        auto *q = static_cast<uint8_t *>(b[2]);
-        auto *k = q + elements;
-        auto *v = k + elements;
-        auto *qs = reinterpret_cast<float *>(v + padded * width);
-        auto *ks = qs + scales;
-        auto *vs = ks + scales;
-        const Mmh3QuantizedWorkspace workspace{q, k, v, qs, ks, vs, vs + heads};
         const Mmh3AttentionLayout layout{
             {stride, stride, stride, width}, {128, 128, 128, 128}, {}, 0, 0};
         for (size_t i = 0; i < windows; ++i) {

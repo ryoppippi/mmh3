@@ -6,9 +6,9 @@ pub fn dense_bf16(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q: h3gr
     dense_cuda(mut g,qkv,heads,q,k,epsilon,angles,windows,false)?
 }
 
-fn prepare_bf16(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q: h3graph.Buffer, k: h3graph.Buffer,
+fn cuda_pairs(qkv: h3graph.Buffer, heads: u64, q: h3graph.Buffer, k: h3graph.Buffer,
     epsilon: f32, angles: Option<h3graph.Buffer>, windows: u64)
-    -> (h3graph.Buffer,h3graph.Buffer) fails { h3graph.Problem } {
+    -> u64 fails { h3graph.Problem } {
     let rows = qkv.rows
     if rows == 0 || heads == 0 || heads > 65535 || windows == 0 || windows > 65535 || rows % windows != 0 ||
         qkv.cols != 3*heads*128 || rows > 4294967295/qkv.cols || qkv.bytes != 4*qkv.len() ||
@@ -23,6 +23,19 @@ fn prepare_bf16(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q: h3grap
         }
         pairs = a.cols
     }
+    pairs
+}
+
+fn quantised_workspace(mut g: h3graph.Graph, tokens: u64, heads: u64, blocks: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let bytes = (2*tokens+blocks*64)*heads*128 + 4*heads*(3*blocks+1)
+    g.bind(1,bytes/4,bytes,.Empty)?
+}
+
+fn prepare_bf16(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q: h3graph.Buffer, k: h3graph.Buffer,
+    epsilon: f32, angles: Option<h3graph.Buffer>, windows: u64)
+    -> (h3graph.Buffer,h3graph.Buffer) fails { h3graph.Problem } {
+    let pairs = cuda_pairs(qkv,heads,q,k,epsilon,angles,windows)?
+    let rows = qkv.rows
     let packed = g.to_bf16(qkv)?
     let query = g.to_bf16(q)?
     let key = g.to_bf16(k)?
@@ -43,8 +56,7 @@ pub fn dense_cuda(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q: h3gr
     if quantised {
         // Each seed uses its own scales. Windows run in order on one stream and reuse the same workspace.
         let blocks = (tokens+63)/64
-        let bytes = (2*tokens+blocks*64)*heads*128 + 4*heads*(3*blocks+1)
-        let scratch = g.bind(1,bytes/4,bytes,.Empty)?
+        let scratch = quantised_workspace(mut g,tokens,heads,blocks)?
         g.run("mpp_attention_int8_fp8_128",[packed,out,scratch],layout,windows*heads*blocks,true)?
     } else {
         g.run("mpp_attention_bf16_128",[packed,out],layout,windows*heads*((tokens+127)/128),true)?

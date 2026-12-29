@@ -120,7 +120,7 @@ OBJECTS += $(OBJ)/sparse.o $(OBJ)/native_sparse_attention.o $(OBJ)/native_vsa_at
 
 FP8_SM := $(shell echo "$(CUDA_ARCH)" | sed -En 's/^sm_(89|9[0-9]|[1-9][0-9]{2,})[af]?$$/\1/p')
 ifneq ($(FP8_SM),)
-OBJECTS += $(OBJ)/native_quantized_attention.o
+OBJECTS += $(OBJ)/native_quantized_attention.o $(OBJ)/native_attention_inputs.o
 endif
 
 $(OBJ):
@@ -135,7 +135,7 @@ $(OBJ)/ops.o: $(OUT)/ops.cu | $(OBJ)
 $(OBJ)/attention.o: $(CUDA)/attention/attention.cu | $(OBJ)
 	$(NVCC) $(NVFLAGS) -c "$<" -o "$@"
 
-$(OBJ)/quantized.o $(OBJ)/sparse.o: $(OBJ)/%.o: $(CUDA)/attention/%.cu $(CUDA)/launch.h $(CUDA_KERNELS)/tensor_core.cuh $(CUDA_KERNELS)/attention_workspace.cuh | $(OBJ)
+$(OBJ)/quantized.o $(OBJ)/sparse.o: $(OBJ)/%.o: $(CUDA)/attention/%.cu $(CUDA)/attention/quantized_workspace.cuh $(CUDA)/launch.h $(CUDA_KERNELS)/tensor_core.cuh $(CUDA_KERNELS)/attention_workspace.cuh | $(OBJ)
 	$(NVCC) $(NVFLAGS) -DMMH3_FP8_SM=$(or $(FP8_SM),0) $(if $(filter %a,$(CUDA_ARCH)),-DMMH3_EXACT_SM) \
 	    -I$(CUDA_KERNELS) -c "$<" -o "$@"
 

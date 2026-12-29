@@ -108,6 +108,12 @@ priv fn check_gate(p: SparsePass, gate: Option<h3graph.Buffer>) fails { h3graph.
 pub fn sparse_bf16(mut g: h3graph.Graph, p: SparsePass, qkv: h3graph.Buffer, heads: u64,
     q: h3graph.Buffer, k: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>,
     windows: u64, gate: Option<h3graph.Buffer>) -> h3graph.Buffer fails { h3graph.Problem } {
+    sparse_cuda(mut g,p,qkv,heads,q,k,epsilon,angles,windows,gate,false)?
+}
+
+pub fn sparse_cuda(mut g: h3graph.Graph, p: SparsePass, qkv: h3graph.Buffer, heads: u64,
+    q: h3graph.Buffer, k: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>,
+    windows: u64, gate: Option<h3graph.Buffer>, quantised: bool) -> h3graph.Buffer fails { h3graph.Problem } {
     if qkv.rows != p.rows || heads != p.heads || windows != p.windows.len() {
         fail h3graph.Problem { message: "sparse inputs do not match pass" }
     }
@@ -120,7 +126,6 @@ pub fn sparse_bf16(mut g: h3graph.Graph, p: SparsePass, qkv: h3graph.Buffer, hea
             if kept == 0 { fail h3graph.Problem { message: "CUDA VSA requires a retained tile" } }
         }
     }
-    let (packed,out) = prepare_bf16(mut g,qkv,heads,q,k,epsilon,angles,windows)?
     let tiles = p.lengths.len()
     let groups = windows * heads * tiles
     let rows = p.rows.to_u32()
@@ -129,18 +134,38 @@ pub fn sparse_bf16(mut g: h3graph.Graph, p: SparsePass, qkv: h3graph.Buffer, hea
     let t = tiles.to_u32()
     match p.routing {
         .Sol { tau, keys, queries } => {
+            let (packed,out) = prepare_bf16(mut g,qkv,heads,q,k,epsilon,angles,windows)?
             let offsets = g.empty(heads,p.rows/windows)?
-            g.run("mpp_sol_bf16_128",[packed,out,p.q,p.k,p.v,p.mean,p.variance,offsets,p.routes,p.counts,p.tails],
+            let args: Vec<h3graph.Buffer> = [packed,out,p.q,p.k,p.v,p.mean,p.variance,offsets,p.routes,p.counts,p.tails]
+            if quantised { args.push(quantised_workspace(mut g,p.rows/windows,heads,tiles)?) }
+            let name = if quantised { "mpp_sol_int8_fp8_128" } else { "mpp_sol_bf16_128" }
+            g.run(name,args,
                 [rows,h,w,t,tau.to_bits(),keys.0.to_u32(),keys.1.to_u32(),queries.0.to_u32(),queries.1.to_u32()],groups,true)?
+            g.from_bf16(out)?
         }
         .Vsa { prefix, kept } => {
+            let params: Vec<u32> = [rows,h,w,t,prefix.to_u32(),kept.to_u32()]
+            let (packed,out) = if quantised {
+                // The native tile pass normalises and rotates raw QKV while pooling it.
+                let pairs = cuda_pairs(qkv,heads,q,k,epsilon,angles,windows)?
+                params.push(pairs.to_u32())
+                params.push(epsilon.to_bits())
+                (g.to_bf16(qkv)?,g.bind(p.rows,heads*128,p.rows*heads*256,.Empty)?)
+            } else { prepare_bf16(mut g,qkv,heads,q,k,epsilon,angles,windows)? }
             // The launcher advances the QKV and gate pointers. Tile offsets stay relative to one seed.
             let args: Vec<h3graph.Buffer> = [packed,out,p.windows[0].starts,p.lengths,p.q,p.k,p.v,p.routes,p.counts,p.tails]
+            if quantised {
+                args.push(quantised_workspace(mut g,p.rows/windows,heads,tiles)?)
+                args.push(g.to_bf16(q)?)
+                args.push(g.to_bf16(k)?)
+                if angles is .Some(a) { args.push(a) }
+            }
             if gate is .Some(b) { args.push(g.to_bf16(b)?) }
-            g.run("mpp_vsa_bf16_128",args,[rows,h,w,t,prefix.to_u32(),kept.to_u32()],groups,true)?
+            let name = if quantised { "mpp_vsa_int8_fp8_128" } else { "mpp_vsa_bf16_128" }
+            g.run(name,args,params,groups,true)?
+            g.from_bf16(out)?
         }
     }
-    g.from_bf16(out)?
 }
 
 /// Returns FP32 rows of heads × 128. Only VSA accepts a gate of the same shape.

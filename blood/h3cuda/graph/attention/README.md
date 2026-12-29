@@ -1,5 +1,14 @@
 # CUDA attention
 
+Native CUDA Sol and VSA use the shared BF16 and INT8/FP8 kernels. Sol
+receives normalised rows. Quantised VSA calls `mmh3_attention_inputs`
+on each window before selection, with local tile starts and the window's
+rotary angles. Its scales and padded values use the plan's tile count.
+The graph owns one quantised workspace per dispatch. The stream processes
+windows in order and releases scratch after the last window.
+
+## Portable attention
+
 Each graph group describes up to 64 queries for one head. Eight CUDA blocks
 split those queries across warps. Dense groups run in window, head, block
 order. Sparse groups run in head, tile order and consume precomputed routes.

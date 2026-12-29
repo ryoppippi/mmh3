@@ -76,7 +76,8 @@ VSA for a checkpoint with gates and dense attention otherwise. Images
 default to dense attention. Switching methods or precision can change the output.
 
 For a local build targeting compute capability 8.9 or later, you can also try
-`--attention dense --attention-precision int8-fp8`. It quantises the denoiser's
+`--attention-precision int8-fp8` with the same choice of dense, Sol or VSA
+attention, including automatic selection. It quantises the denoiser's
 queries and keys to INT8 and values to FP8. The refiner stays in BF16. This
 option can change the result. The executable checks the device against the
 build target before loading the model.
@@ -86,6 +87,8 @@ Prompt encoding and decoding still use their existing precision.
 
 Build for the target GPU, for example `make -C blood CUDA_ARCH=sm_89 app tools`
 on Linux with the CUDA toolkit. The native attention code needs a machine target.
+For INT8/FP8 builds use a toolkit with `cuda_fp8.h`. The attention kernels
+do not require the NVFP4 headers. We tested compilation with CUDA 12.8.
 The graph and launch arguments have host tests. Numerical parity and speed on
 NVIDIA hardware remain unverified.
 
