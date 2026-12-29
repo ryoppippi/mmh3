@@ -29,12 +29,17 @@ fn MediaCache.source(mut media: MediaCache, path: str) -> Source needs { h3gpu.D
     Source { path: path.clone(), id: media.weights.files.add(path)?, header: move header, activations: Map.new() }
 }
 
-fn MediaCache.video_graph(mut media: MediaCache, mut g: h3graph.Graph, path: str, shape: h3layout.GenerationShape, samples: Samples, half: bool) -> h3graph.Buffer
-    needs { h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
+pub fn vae_precision(d: h3gpu.Device, accelerated: bool, half: bool) -> h3vae.Precision needs { h3gpu.Gpu } {
+    let available = if d.fused_qkv && accelerated && half { d.available() ?? 0 } else { 0 }
+    h3vae.Precision { accelerated, half_attention: half, fused_qkv: d.fused_qkv, available }
+}
+
+fn MediaCache.video_graph(mut media: MediaCache, d: h3gpu.Device, mut g: h3graph.Graph, path: str, shape: h3layout.GenerationShape, samples: Samples, half: bool) -> h3graph.Buffer
+    needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
     let known = match media.video { .Some(source) => source.path == path, .None => false }
     if !known { media.video = .Some(media.source(path)?) }
     let .Some(source) = media.video else { fail h3graph.Problem { message: "no video checkpoint" } }
-    video_plan(mut g, source.header, source.id, shape, samples, half, media.dwd)?
+    video_plan(mut g, source.header, source.id, shape, samples, vae_precision(d, true, half), media.dwd)?
 }
 
 fn MediaCache.run(mut media: MediaCache, d: h3gpu.Device, g: h3graph.Graph, inputs: Map<str,Vec<f32>>, out: h3graph.Buffer) -> Vec<f32>
@@ -52,7 +57,7 @@ fn MediaCache.output(mut media: MediaCache, d: h3gpu.Device, g: h3graph.Graph, o
 fn MediaCache.decode_video(mut media: MediaCache, d: h3gpu.Device, path: str, shape: h3layout.GenerationShape, samples: Samples, half: bool) -> Vec<f32>
     needs { h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
     let g = h3graph.Graph.new()
-    let out = media.video_graph(mut g, path, shape, samples, half)?
+    let out = media.video_graph(d, mut g, path, shape, samples, half)?
     media.run(d, g, Map.new(), out)?
 }
 
@@ -99,7 +104,7 @@ pub fn decode_video(d: h3gpu.Device, path: str, shape: h3layout.GenerationShape,
     media.decode_video(d, path, shape, samples, half)?
 }
 
-fn video_plan(mut g: h3graph.Graph, header: h3file.Index, id: u64, shape: h3layout.GenerationShape, samples: Samples, half: bool, dwd: h3dwd.Precision) -> h3graph.Buffer
+fn video_plan(mut g: h3graph.Graph, header: h3file.Index, id: u64, shape: h3layout.GenerationShape, samples: Samples, precision: h3vae.Precision, dwd: h3dwd.Precision) -> h3graph.Buffer
     fails { h3graph.Problem } {
     let h = shape.height / 16
     let w = shape.width / 16
@@ -110,7 +115,7 @@ fn video_plan(mut g: h3graph.Graph, header: h3file.Index, id: u64, shape: h3layo
         h3dwd.decode_using(mut g, x, shape.latent_frames, h / 2, w / 2, dwd)?
     } else {
         let x = g.floats(24, shape.latent_frames * h * w, samples.video.clone())?
-        h3vae.decode_using(mut g, x, shape.latent_frames, h, w, 256, if shape.audio_frames == 0 { 64 } else { 32 }, h3vae.Precision { accelerated: true, half_attention: half })?
+        h3vae.decode_using(mut g, x, shape.latent_frames, h, w, 256, if shape.audio_frames == 0 { 64 } else { 32 }, precision)?
     }
     if out.len() != shape.width * shape.height * shape.frames * 3 { fail h3graph.Problem { message: "unexpected decoder output $out" } }
     out
@@ -146,7 +151,7 @@ fn write_media_using(d: h3gpu.Device, mut media: MediaCache, o: h3cli.Options, s
     }
     if native && h3codec.Media.apple() != 0 {
         let g = h3graph.Graph.new()
-        let out = media.video_graph(mut g,path,shape,samples,half)?
+        let out = media.video_graph(d, mut g,path,shape,samples,half)?
         let frames = media.output(d,g,out)?
         defer h3gpu.Output.close(move frames)
         std.sys.Stdio.eprintln("decoded ${shape.frames} frames on device in ${(std.perf.now_ns()-start)/1000000} ms")

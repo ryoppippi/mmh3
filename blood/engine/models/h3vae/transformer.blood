@@ -31,19 +31,46 @@ struct Decoder {
     layers: u64, frames: u64, height: u64, width: u64, patch: u64
 }
 
+@derive(Copy)
+enum Edge { Input, Output }
+
+fn Decoder.project_edge(d: Decoder, mut g: h3graph.Graph, x: h3graph.Buffer, edge: Edge) -> h3graph.Buffer fails { h3graph.Problem } {
+    match edge {
+        .Input => {
+            let mode: h3linear.Precision = if d.precision.accelerated { .Int8 } else { .Fp32 }
+            let conv = h3linear.project(mut g, x, "post_quant_conv", mode, false)?
+            h3linear.project(mut g, conv, "decoder.x_embedder", mode, false)?
+        }
+        .Output => {
+            let normal = norm(mut g, x, "decoder.norm_out")?
+            d.linear(mut g, normal, "decoder.proj_out")?
+        }
+    }
+}
+
+// Keep the MPS row count of each video projection so the dot products round identically.
+fn Decoder.project_tiles(d: Decoder, mut g: h3graph.Graph, x: h3graph.Buffer, batch: u64, edge: Edge) -> h3graph.Buffer fails { h3graph.Problem } {
+    if d.patch == 1 || batch == 1 { return d.project_edge(mut g, x, edge)? }
+    let n = x.rows / batch
+    let flat = x.reshape(n, batch * x.cols)?
+    let parts = Vec.with_capacity<h3graph.Buffer>(batch)
+    for i in 0..batch {
+        let tile = g.slice(flat, 0, n, i * x.cols, x.cols)?
+        parts.push(d.project_edge(mut g, tile, edge)?)
+    }
+    g.concat(parts, true)?.reshape(x.rows, parts[0].cols)?
+}
+
 fn tiles(mut g: h3graph.Graph, d: Decoder, rows: h3graph.Buffer, batch: u64) -> h3graph.Buffer fails { h3graph.Problem } {
     let dim = d.registers.cols
-    let mode: h3linear.Precision = if d.precision.accelerated { .Int8 } else { .Fp32 }
-    let conv = h3linear.project(mut g, rows, "post_quant_conv", mode, false)?
-    let embedded = h3linear.project(mut g, conv, "decoder.x_embedder", mode, false)?
+    let embedded = d.project_tiles(mut g, rows, batch, .Input)?
     let copies = Vec.filled(batch, d.registers)
     let repeated = g.concat(copies, true)?
     let registers = repeated.reshape(batch * d.registers.rows, dim)?
     let zeros = filled(mut g, batch, dim, 0.0)?
     let x = g.concat([embedded, registers, zeros], false)?
     x = d.layers_for_tiles(mut g, x, batch)?
-    let normal = norm(mut g, x, "decoder.norm_out")?
-    let output = d.linear(mut g, normal, "decoder.proj_out")?
+    let output = d.project_tiles(mut g, x, batch, .Output)?
     let projected = g.slice(output, 0, rows.rows, 0, output.cols)?
     let f = d.frames * d.patch
     let h = d.height * 16

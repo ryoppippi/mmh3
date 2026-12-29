@@ -98,7 +98,7 @@ fn worker_video(mut model: Option<ResidentModel>, d: h3gpu.Device, offers: [Offe
     let pixels = try {
         index(mut g,checkpoint(path)?,files.add(path)?,"")?
         let x = g.floats(24,frames*h*w,from_wire(data)?)?
-        let precision = h3vae.Precision { accelerated: d.fast,half_attention: d.fast }
+        let precision = vae_precision(d, d.fast, d.fast)
         let output = if whole {
             h3vae.decode_using(mut g,x,frames,h,w,size,overlap,precision)?
         } else {
