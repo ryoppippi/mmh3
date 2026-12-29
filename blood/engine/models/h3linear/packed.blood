@@ -106,6 +106,12 @@ fn qkv_product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish, la
 // Each signed weight contributes at most 128 * 127 to the integer accumulator.
 pub fn int8_fits(cols: u64) -> bool { cols <= 2147483647 / 16256 }
 
+// Keep the same product lanes and leave enough rows to avoid the short kernel.
+pub fn discardable(prefix: u64, rows: u64) -> u64 {
+    if rows < 64 { return 0 }
+    std.num.min(prefix,rows-64) / 128 * 128
+}
+
 fn product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish) -> h3graph.Buffer fails { h3graph.Problem } {
     let x = p.values
     let m = x.rows

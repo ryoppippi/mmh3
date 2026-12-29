@@ -78,10 +78,10 @@ fn at_window(segment: h3layout.Segment, offset: u64) -> h3layout.Segment {
     h3layout.Segment { start: segment.start + offset, end: segment.end + offset, ..segment }
 }
 
-fn carried(s: h3layout.Segment, rank: Option<h3wire.ShardSpan>) -> h3layout.Segment {
-    let .Some(span) = rank else { return s }
-    let lo = span.tokens[0].to_u64()
-    let hi = span.tokens[1].to_u64()
+fn carried(s: h3layout.Segment, rank: Option<h3wire.ShardSpan>, skipped: u64) -> h3layout.Segment {
+    let (lo,hi) = if rank is .Some(span) {
+        (span.tokens[0].to_u64(),span.tokens[1].to_u64())
+    } else { (skipped,std.u64.MAX) }
     let first = std.num.min(std.num.max(s.start,lo),hi)
     let last = std.num.min(std.num.max(s.end,lo),hi)
     h3layout.Segment { start: first-lo,end: last-lo,kind: s.kind }
@@ -130,7 +130,6 @@ pub fn step(mut g: h3graph.Graph, model: h3lead.Model, layout: h3layout.PackedLa
         for idx in indices[lo..hi] { local.push(idx) }
         indices = move local
     }
-    let rows = g.words(move indices)?
     let time = g.floats(steps.values.len(), model.rank, steps.time_embedding(model.table, model.grid, model.rank))?
     let mode = Attention { precision: cfg.precision, windows: cfg.windows, rank: cfg.rank, fused_qkv: cfg.fused_qkv }
     let plan: Option<h3layout.VsaPlan> = .None
@@ -158,14 +157,17 @@ pub fn step(mut g: h3graph.Graph, model: h3lead.Model, layout: h3layout.PackedLa
         for _ in 1..cfg.windows { rotation.append_copy(one) }
     }
     let angles = g.floats(layout.len()*cfg.windows, model.freq.len() * 3, move rotation)?
-    hidden = layers(mut g, model, hidden, time, rows, angles, mode)?
+    let first = std.num.min(layout.segment(.Audio).start,layout.segment(.Video).start)
+    let before = hidden.rows
+    hidden = layers(mut g, model, hidden, time, move indices, angles, mode, first)?
+    let skipped = before - hidden.rows
     let table = h3linear.linear(mut g, time, "final_layer.adaln_proj.linear")?
     let m = table.reshape(table.len() / (2 * model.width), 2 * model.width)?
     let outputs = Vec.new<h3graph.Buffer>()
     let weights = Vec.new<f32>()
     for window in 0..cfg.windows {
         let offset = window * layout.len()
-        let video = carried(at_window(layout.segment(.Video), offset),cfg.rank)
+        let video = carried(at_window(layout.segment(.Video), offset),cfg.rank,skipped)
         if cfg.dwd {
             outputs.push(dwd_output(mut g, hidden, time, video, steps.video)?)
         } else if !video.is_empty() {
@@ -180,7 +182,7 @@ pub fn step(mut g: h3graph.Graph, model: h3lead.Model, layout: h3layout.PackedLa
                 }
             }
         }
-        let audio = carried(at_window(layout.segment(.Audio),offset),cfg.rank)
+        let audio = carried(at_window(layout.segment(.Audio),offset),cfg.rank,skipped)
         if !audio.is_empty() {
             let a = output_state(mut g, hidden, m, audio, steps.audio)?
             outputs.push(h3linear.linear(mut g, a, "final_layer.audio_out")?)
