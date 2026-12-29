@@ -851,11 +851,29 @@ fn packed_image_steps_match_both_seeds_at_each_attention_precision() {
         ] {
             dit.set_attention_precision(attention).unwrap();
             let prepared = dit.prepare_text(&pair[0].context).unwrap();
-            let results = prepared.forward_batch(&pair, None, false).unwrap();
-            assert_ne!(results[0].0.video, results[1].0.video);
-            for ((out, _), input) in results.iter().zip(&pair) {
-                let alone = prepared.forward(input, &[], None).unwrap();
-                assert_eq!(out.video, alone.video, "{linear:?} {attention:?}");
+            use mmh3_core::dit::sparse::{SparseAttention, SparseMethod};
+            for method in [
+                None,
+                Some(SparseMethod::Sol { tau: 1.3 }),
+                Some(SparseMethod::Vsa { sparsity: 0.5 }),
+            ] {
+                let sparse = method.map(|method| SparseAttention {
+                    method,
+                    min_tokens: 0,
+                    start_fraction: 0.0,
+                });
+                let results = prepared
+                    .forward_batch(&pair, sparse.as_ref(), false)
+                    .unwrap();
+                assert_ne!(results[0].0.video, results[1].0.video);
+                for ((out, _), input) in results.iter().zip(&pair) {
+                    let alone = prepared.forward(input, &[], sparse.as_ref()).unwrap();
+                    assert_eq!(
+                        out.video, alone.video,
+                        "{linear:?} {attention:?} {method:?}"
+                    );
+                    assert_eq!(out.routed_fraction, alone.routed_fraction);
+                }
             }
         }
     }

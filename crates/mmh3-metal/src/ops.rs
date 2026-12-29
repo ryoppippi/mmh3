@@ -52,7 +52,12 @@ fn matrix_fits(a: usize, b: usize) -> bool {
         .is_some_and(|n| n > 0 && n <= i32::MAX as usize)
 }
 
-fn product_fits(rows: usize, outputs: usize, cols: usize, precision: LinearPrecision) -> bool {
+pub(crate) fn product_fits(
+    rows: usize,
+    outputs: usize,
+    cols: usize,
+    precision: LinearPrecision,
+) -> bool {
     matrix_fits(rows, cols)
         && matrix_fits(outputs, cols)
         && matrix_fits(rows, outputs)

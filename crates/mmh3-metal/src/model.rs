@@ -538,6 +538,29 @@ impl Weights {
             .is_some_and(|(dtype, _)| dtype == DType::I8)
     }
 
+    pub(crate) fn can_stack_rows(&self, name: &str, rows: usize) -> bool {
+        if !matches!(
+            self.linear_precision,
+            LinearPrecision::Int8 | LinearPrecision::Fp16
+        ) {
+            return false;
+        }
+        let Some((DType::I8, shape)) = self.describe(&format!("{name}.weight")) else {
+            return false;
+        };
+        let [outputs, cols] = shape.as_slice() else {
+            return false;
+        };
+        if !crate::ops::product_fits(rows, *outputs, *cols, self.linear_precision) {
+            return false;
+        }
+        match self.adapters.get(name) {
+            None => true,
+            Some(Adapter::Fp32 { .. }) => false,
+            Some(Adapter::Fp16 { rank, .. }) => *rank <= i32::MAX as usize / rows,
+        }
+    }
+
     /// Whether a layer's weights are FP16, which `linear_fp16` reads as they are.
     pub(crate) fn is_half(&self, name: &str) -> bool {
         self.describe(&format!("{name}.weight"))
@@ -1618,6 +1641,11 @@ mod tests {
                     .unwrap(),
                 );
                 w.linear_precision = precision;
+                assert_eq!(
+                    w.can_stack_rows("linear", rows * 2),
+                    half && precision != LinearPrecision::MpsFp16
+                );
+                assert!(!w.can_stack_rows("linear", i32::MAX as usize / inputs + 1));
                 let got = w
                     .linear(
                         &Array::from_f32(&device, rows, inputs, &x).unwrap(),
