@@ -5,18 +5,27 @@ struct SessionPlan { model: Model, gated: bool, digest: u64, adapters: Vec<h3wir
 fn session_plan(o: h3cli.Options) -> SessionPlan needs { std.sys.Fs }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     let graph = h3graph.Graph.new()
-    let model = transformer(mut graph,o.dit,0,o.patch,1,1.0)?
+    let base = Source.open(o.dit)?
+    defer Source.close(move base)
+    let tables = base_tables(mut graph,base.fd,base.header,0)?
+    let digest = base.fingerprint()?
+    let adapters = Vec.new<h3wire.Adapter>()
+    if !o.patch.is_empty() {
+        let patch = Source.open(o.patch)?
+        defer Source.close(move patch)
+        tables.overlay(mut graph,patch.fd,patch.header,1,1.0)?
+        adapters.push(h3wire.Adapter { digest: patch.fingerprint()?, strength: 1.0, mode: h3wire.ADAPTER })
+    }
+    let model = Tables.infer(move tables,graph)?
     if !o.lora.is_empty() {
-        adapter(mut graph,checkpoint(o.lora)?,2,o.lora,o.lora_strength)?
+        let lora = Source.open(o.lora)?
+        defer Source.close(move lora)
+        adapter_from(mut graph,lora.header,2,lora.fd,o.lora_strength)?
+        adapters.push(h3wire.Adapter { digest: lora.fingerprint()?, strength: o.lora_strength, mode: h3wire.ADAPTER })
     }
     let gated = graph.has("blocks.0.attn.to_gate_compress.weight")
     if model.video_cols != 96 || model.audio_cols != 32 || model.text_cols != CONTEXT_WIDTH {
         fail h3graph.Problem { message: "incompatible transformer for distributed video" }
-    }
-    let (digest,_) = identify(o.dit)?
-    let adapters = Vec.new<h3wire.Adapter>()
-    for (file,strength) in [(o.patch.clone(),1.0f32),(o.lora.clone(),o.lora_strength)] {
-        if !file.is_empty() { adapters.push(h3wire.Adapter { digest: identify(file)?.0, strength, mode: h3wire.ADAPTER }) }
     }
     SessionPlan { model: move model, gated, digest, adapters: move adapters }
 }

@@ -60,6 +60,23 @@ fn arguments(opts: [str], vid: str, aud: str, out: str, frames: u64) -> Vec<str>
     args
 }
 
+priv fn output_extension(path: str, ffmpeg: [str]) -> str fails { Error } {
+    let ext = std.text.ascii_lower_str(std.path.extension(path) ?? "")
+    if ffmpeg.is_empty() && ext != "mp4" && ext != "webm" { fail bad("expected MP4 or WebM") }
+    ext
+}
+
+pub fn check_ffmpeg(path: str, ffmpeg: [str], frames: u64) needs { std.sys.Process } fails { Error } {
+    let ext = output_extension(path,ffmpeg)?
+    let _ = arguments(ffmpeg,"video.y4m","audio.wav","output.$ext",frames)?
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-version"]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let result = std.sys.Process.run_status(cmd) ?? fail bad("cannot start ffmpeg")
+    if result.status != (std.sys.Exit.Code { code: 0 }) { fail bad("ffmpeg -version failed") }
+}
+
 pub fn video(path: str, pixels: [f32], audio: [f32], width: u64, height: u64, frames: u64, ffmpeg: [str]) needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let data = yuv420(pixels,width,height,frames)?
     video_yuv(path,data,audio,width,height,frames,ffmpeg)?
@@ -67,8 +84,7 @@ pub fn video(path: str, pixels: [f32], audio: [f32], width: u64, height: u64, fr
 
 pub fn video_yuv(path: str, frames420: [u8], audio: [f32], width: u64, height: u64, frames: u64, ffmpeg: [str]) needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let stream = y4m(frames420,width,height,frames)?
-    let ext = std.text.ascii_lower_str(std.path.extension(path) ?? "")
-    if ffmpeg.is_empty() && ext != "mp4" && ext != "webm" { fail bad("expected MP4 or WebM") }
+    let ext = output_extension(path,ffmpeg)?
     let dir = scratch(path)?
     defer std.sys.Fs.remove_tree(dir)?
     let out = "$dir/output.$ext"

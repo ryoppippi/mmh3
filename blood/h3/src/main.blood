@@ -115,7 +115,7 @@ fn run_command(args: [str]) -> Option<str> needs { h3codec.Media, std.sys.Env, s
 }
 
 pub fn main() {
-    provide { h3codec.Media, std.sys.Host, std.tasks.PoolTasks, std.os.Libc, SocketRoute, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
+    provide { h3codec.Media, std.sys.Host, std.tasks.PoolTasks, std.os.Libc, h3lead.SocketRoute, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
         let args = std.os.args()
         let .Some(n) = h3gpu.reader_count() else { std.os.exit(1); return }
         let result = if n == 1 {

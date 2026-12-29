@@ -7,33 +7,3 @@ fn shared_sample(d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, 
         try enlarge(d,mut weights,o,current,move latent)
     })?
 }
-
-layer SocketRoute: h3net.Route needs { std.os.Libc } {
-    fn local_address(fd: std.os.Fd) -> std.sys.SocketAddr fails { std.sys.IoError } {
-        let addr = std.os.sockaddr_in(0,0)
-        let len = std.os.SockLen { len: std.mem.size_of<std.os.SockAddrIn>().to_u32() }
-        try {
-            let _ = std.os.Libc.getsockname(fd.borrow().raw_fd(),mut addr,mut len)?
-            std.os.sockaddr_decode(addr,len.len)?
-        } catch {
-            std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: "getsockname" }
-        }
-    }
-}
-
-test "the leader route reports the source address of the connected socket" {
-    provide { std.sys.Host, std.os.Libc, SocketRoute } {
-        for address in [std.sys.SocketAddr.localhost(0),std.sys.SocketAddr.localhost_v6(0)] {
-            let listener = h3net.listen(address)?
-            defer std.sys.Net.close_quiet(move listener)
-            let addr = address.with_port(std.sys.Net.local_port(listener)?)
-            let client = std.sys.Net.connect(addr, .None)?
-            defer std.sys.Net.close_quiet(move client)
-            let peer = std.sys.Net.accept(listener)?
-            defer std.sys.Net.close_quiet(move peer)
-            let mine = h3net.Route.local_address(client)?
-            assert mine == address.with_port(std.sys.Net.local_port(client)?)
-            assert h3net.Route.local_address(peer)? == addr
-        }
-    }
-}

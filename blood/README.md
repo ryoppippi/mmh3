@@ -74,12 +74,44 @@ on Linux with the CUDA toolkit. The native attention code needs a machine target
 The graph and launch arguments have host tests. Numerical parity and speed on
 NVIDIA hardware remain unverified.
 
+## Run a leader without a GPU
+
+A separate executable can coordinate video generation on a machine with no device
+runtime. Build it from the repository root with Blood 0.0.25. The tests serve a
+tiny model on loopback and require no model download.
+
+```sh
+make -C blood lead lead-test
+blood/build/mmh3-lead-blood generate --worker 127.0.0.1:7833 \
+  --models models --schedule pih3 --patch minimax_h3_pih3_2step_dwd.safetensors \
+  --steps 2 --attention dense --width 640 --height 384 --frames 73 \
+  --prompt 'A red boat drifts down a river.' --seed 1 --out boat.mp4 --ffmpeg
+```
+
+Start a [worker](../docs/distributed.md) separately. Use the same `--token FILE`
+on both ends when the worker requires a token. The leader speaks protocol 5 over TCP
+to Rust and Blood workers. Repeat `--worker` to add machines. Use `--worker-units`
+after an address to assign any subset of `prompt,steps,video,audio`.
+
+The leader reads the DiT and any patch or LoRA to plan the steps and identify the
+weights. Keep those files available to the leader and the workers running the steps.
+The leader tokenises the prompt using the repository under `MMH3_ROOT` (the current
+directory by default). A worker runs the text encoder. A saved `--context` replaces
+both operations. The leader updates the latents and can resize a draft on the CPU.
+Workers return the decoded frames and stereo samples. The leader needs FFmpeg on
+`PATH` to write the video. Put `--ffmpeg` last, followed by any encoder options.
+
+The worker protocol used here needs an INT8 video decoder and an FP32 audio decoder.
+Use the GPU application for images, reference media, DWD, VEDA, a learned upscaler,
+a local rank or native video encoding. The patch in the example selects the two-step
+weights. The workers decode the video with the standard VAE.
+
 ## Worker placement
 
 Use `--devices 1` with `image`, `generate` or `server` to select the second visible CUDA
 card. Local generation requires one card. On a multi-card host select one explicitly.
-A remote-only coordinator uses card zero for local supporting stages. Metal exposes
-the system default device as card zero.
+When the GPU application delegates all steps, it still uses card zero for local
+supporting stages. Metal exposes the system default device as card zero.
 
 A worker serves every visible card by default. With `worker --devices 2,0`, protocol
 slots 0 and 1 report cards 2 and 0 respectively. The six connection handlers allow

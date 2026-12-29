@@ -2,20 +2,30 @@ namespace h3lead
 
 pub const CONTEXT_WIDTH: u64 = 5120
 
-pub fn finish_workers(move peers: Vec<h3net.Worker>) needs { std.sys.Net } {
+fn finish_workers(move peers: Vec<h3net.Worker>) needs { std.sys.Net } {
     peers.drain_with({ move peer => h3net.disconnect(move peer) ?? () })
 }
 
-pub fn step_workers(o: h3cli.Options, mut peers: Vec<h3net.Worker>)
+fn offered(address: str, token: str, consistent: bool, slot: u32) -> Option<h3net.Worker>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Stdio } {
+    let connection: Option<h3net.Worker> = try connect_worker(address,token,consistent,slot)
+    if connection.is_none() { std.sys.Stdio.eprintln("worker $address slot $slot did not answer the handshake") }
+    move connection
+}
+
+fn step_workers(o: h3cli.Options, mut peers: Vec<h3net.Worker>)
     needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { h3graph.Problem } {
     let token = h3cli.read_token(o) ?? fail h3graph.Problem { message: "cannot read worker token" }
     let measured = false
     for m in o.workers {
         if m.units & h3wire.CAPABILITY_DIT_SHARD == 0 || m.local { continue }
         let i = 0u32
-        loop {
-            let w = connect_worker(m.address,token,o.consistent,i) ?? fail h3graph.Problem { message: "cannot reach diffusion worker ${m.address}" }
-            let slots = w.welcome.devices
+        let slots = 1u32
+        while i < slots {
+            let slot = i
+            i += 1
+            let .Some(w) = offered(m.address,token,o.consistent,slot) else { continue }
+            if slot == 0 { slots = std.num.min(w.welcome.devices,64u32) }
             let eligible = w.welcome.capabilities & h3wire.CAPABILITY_DIT_SHARD != 0
             let rated = usable_speed(w.welcome.speed).is_some()
             // A mixed cluster uses only measured ranks. A wholly unmeasured cluster splits evenly.
@@ -26,8 +36,6 @@ pub fn step_workers(o: h3cli.Options, mut peers: Vec<h3net.Worker>)
             if eligible && (rated || !measured) {
                 peers.push(move w)
             } else { h3net.disconnect(move w) ?? () }
-            i += 1
-            if i == slots || i >= 64 { break }
         }
     }
     if !peers.is_empty() { std.sys.Stdio.eprintln("sending diffusion steps to ${peers.len()} ranks") }
@@ -35,24 +43,47 @@ pub fn step_workers(o: h3cli.Options, mut peers: Vec<h3net.Worker>)
 
 linear struct Assignment { node: h3net.Worker, checkpoint: h3wire.Checkpoint }
 
-fn assign(o: h3cli.Options, unit: u32, role: str) -> Option<Assignment>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { h3graph.Problem } {
-    for machine in o.workers {
-        if machine.units & unit == 0 { continue }
-        if machine.local { return .None }
-        let token = h3cli.read_token(o) ?? fail h3graph.Problem { message: "cannot read the worker token" }
-        let w = connect_worker(machine.address,token,o.consistent,0) ?? fail h3graph.Problem { message: "cannot connect to worker ${machine.address}" }
-        if w.welcome.capabilities & unit != 0 {
-            for declared in w.welcome.checkpoints {
-                if declared.role == role {
-                    let checkpoint = declared.clone()
-                    std.sys.Stdio.eprintln("assigned $role to ${machine.address} on ${w.welcome.device}")
-                    return .Some(Assignment { node: move w, checkpoint })
-                }
+fn candidate(o: h3cli.Options, i: u64, token: str, unit: u32, role: str) -> Option<Assignment>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Stdio } {
+    let machine = o.workers[i]
+    let .Some(w) = offered(machine.address,token,o.consistent,0) else { return .None }
+    if w.welcome.capabilities & unit != 0 {
+        for declared in w.welcome.checkpoints {
+            if declared.role == role {
+                let checkpoint = declared.clone()
+                return .Some(Assignment { node: move w, checkpoint })
             }
         }
-        h3net.disconnect(move w) ?? ()
     }
+    h3net.disconnect(move w) ?? ()
+    .None
+}
+
+fn assign(o: h3cli.Options, unit: u32, role: str) -> Option<Assignment>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { h3graph.Problem } {
+    let token = h3cli.read_token(o) ?? fail h3graph.Problem { message: "cannot read the worker token" }
+    let spare: Option<u64> = .None
+    let last = 0u64
+    for i in 0..o.workers.len() {
+        if o.workers[i].units & unit != 0 { last = i }
+    }
+    for i in 0..o.workers.len() {
+        let machine = o.workers[i]
+        if machine.units & unit == 0 { continue }
+        if machine.local { break }
+        let .Some(job) = candidate(o,i,token,unit,role) else { continue }
+        // Keep diffusion workers available for the next run. Release the slot
+        // while looking, since two addresses may refer to the same listener.
+        if unit != h3wire.CAPABILITY_DECODE_AUDIO || job.node.welcome.capabilities & h3wire.CAPABILITY_DIT_SHARD == 0 ||
+            (i == last && spare.is_none()) {
+            std.sys.Stdio.eprintln("assigned $role to ${machine.address} on ${job.node.welcome.device}")
+            return .Some(move job)
+        }
+        if spare.is_none() { spare = .Some(i) }
+        let Assignment { node, .. } = move job
+        h3net.disconnect(move node) ?? ()
+    }
+    if spare is .Some(i) { return candidate(o,i,token,unit,role) }
     .None
 }
 
@@ -87,18 +118,26 @@ pub fn remote_video(o: h3cli.Options, shape: h3layout.GenerationShape, video: [f
     needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { h3graph.Problem } {
     if o.command == "image" || !o.dwd.is_empty() { return .None }
     let role = if o.video_vae.ends_with(h3cli.VIDEO_VAE_FILE) { "video_vae.h3.fp16" } else { "video_vae.h3.int8_convrot" }
-    let .Some(job) = assign(o,h3wire.CAPABILITY_DECODE_VIDEO,role)? else { return .None }
-    let Assignment { node, checkpoint } = move job
-    defer h3net.disconnect(move node) ?? ()
-    let request = h3wire.DecodeVideo {
-        checkpoint,chunk: 0,tile_size: 256,tile_overlap: 32,hand_over: false,
-        shape: [24,shape.latent_frames.to_u32(),(shape.height/16).to_u32(),(shape.width/16).to_u32()]
+    let token = h3cli.read_token(o) ?? fail h3graph.Problem { message: "cannot read the worker token" }
+    let unit = h3wire.CAPABILITY_DECODE_VIDEO
+    for i in 0..o.workers.len() {
+        let machine = o.workers[i]
+        if machine.units & unit == 0 { continue }
+        if machine.local { break }
+        let .Some(job) = candidate(o,i,token,unit,role) else { continue }
+        let Assignment { node, checkpoint } = move job
+        defer h3net.disconnect(move node) ?? ()
+        let request = h3wire.DecodeVideo {
+            checkpoint,chunk: 0,tile_size: 256,tile_overlap: 32,hand_over: false,
+            shape: [24,shape.latent_frames.to_u32(),(shape.height/16).to_u32(),(shape.width/16).to_u32()]
+        }
+        let frames: Option<h3net.Reply<h3wire.Frames>> = try h3net.decode_whole(mut node,request,wire_floats(video))
+        if frames is .Some(reply) && reply.value.width.to_u64() == shape.width &&
+            reply.value.height.to_u64() == shape.height && reply.value.frames.to_u64() == shape.frames {
+            std.sys.Stdio.eprintln("decoded video on ${machine.address}")
+            return move frames
+        }
+        std.sys.Stdio.eprintln("worker ${machine.address} did not return the requested frames")
     }
-    let reply = h3net.decode_whole(mut node,request,wire_floats(video)) ??
-        fail h3graph.Problem { message: "video worker failed to decode the latent" }
-    if reply.value.width.to_u64() != shape.width || reply.value.height.to_u64() != shape.height ||
-        reply.value.frames.to_u64() != shape.frames {
-        fail h3graph.Problem { message: "unexpected worker frame shape" }
-    }
-    .Some(move reply)
+    .None
 }

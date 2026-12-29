@@ -15,11 +15,17 @@ HOST_TESTS := h3numeric h3graph h3cpu h3gpu h3linear h3attn h3vae h3dwd h3audio 
               h3veda h3file h3sampler h3layout h3cli h3wire h3picture h3tokens h3net h3server \
               h3media h3codec h3shard h3proof h3tools h3lead h3
 
-.PHONY: all app tools check test host-test probe
+.PHONY: all app lead lead-test tools check test host-test probe
 all: app tools
 
 app: $(RUNTIME) codecs | $(OUT)
 	$(BLOOD) build h3.main --release -o "$(OUT)/mmh3-blood"
+
+lead: | $(OUT)
+	$(BLOOD) build h3lead.main --release -o "$(OUT)/mmh3-lead-blood"
+
+lead-test:
+	$(BLOOD) test h3lead --timeout 60
 
 tools: $(RUNTIME) codecs | $(OUT)
 	$(BLOOD) build h3tools.main --release -o "$(OUT)/mmh3-tools-blood"

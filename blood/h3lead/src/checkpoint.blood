@@ -40,10 +40,9 @@ pub fn tensor_values(fd: std.os.Fd, h: h3file.Index, key: str) -> Vec<f32> needs
 }
 
 pub fn load_values(path: str, key: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
-    let h = h3file.open(path)?
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    tensor_values(fd, h, key)?
+    tensor_values(fd, h3file.read_header(fd)?, key)?
 }
 
 fn head_sigmas(json: str) -> Vec<f32> fails { std.json.Bad } {
@@ -102,9 +101,15 @@ priv fn implicit_gate(g: h3graph.Graph, stem: str, weight: h3file.Tensor, scales
     rows > 0 && cols > 0 && cols % 256 == 0 && scales.shape == [rows,1u64] && g.shape("${qkv}.weight")? == [3*rows,cols]
 }
 
-pub fn adapter(mut g: h3graph.Graph, h: h3file.Index, id: u64, path: str, strength: f32) needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
-    let fd = std.sys.Fs.open(path, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
+pub fn add_lora(mut g: h3graph.Graph, path: str, id: u64, strength: f32)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let source = Source.open(path)?
+    defer Source.close(move source)
+    adapter_from(mut g,source.header,id,source.fd,strength)?
+}
+
+fn adapter_from(mut g: h3graph.Graph, h: h3file.Index, id: u64, fd: std.os.Fd, strength: f32)
+    needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
     let count: u64 = 0
     let prefix = "diffusion_model."
     for t in h.tensors {
@@ -142,11 +147,11 @@ pub fn adapter(mut g: h3graph.Graph, h: h3file.Index, id: u64, path: str, streng
     if count == 0 { fail h3graph.Problem { message: "empty adapter" } }
 }
 
-pub fn transformer(mut g: h3graph.Graph, path: str, file: u64, patch: str, extra: u64, strength: f32) -> Model needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
-    let h = checkpoint(path)?
+struct Tables { table: Vec<f32>, freq: Vec<f32>, sigmas: Vec<f32> }
+
+fn base_tables(mut g: h3graph.Graph, fd: std.os.Fd, h: h3file.Index, file: u64) -> Tables
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     index(mut g, h, file, "")?
-    let fd = std.sys.Fs.open(path, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
     let table = tensor_values(fd, h, "adaln_t_table")?
     let freq = tensor_values(fd, h, "rope.inv_freq")?
     let sigmas = Vec.new<f32>()
@@ -155,13 +160,29 @@ pub fn transformer(mut g: h3graph.Graph, path: str, file: u64, patch: str, extra
             sigmas = try { head_sigmas(pair.1)? } catch { std.json.Bad { at, .. } => fail std.Malformed { at } }
         }
     }
+    Tables { table: move table, freq: move freq, sigmas: move sigmas }
+}
+
+fn Tables.overlay(mut tables: Tables, mut g: h3graph.Graph, fd: std.os.Fd, h: h3file.Index, file: u64, strength: f32)
+    needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+    adapter_from(mut g,h,file,fd,strength)?
+    if h.lookup("diffusion_model.adaln_t_table") is .Some(t) { tables.table = values(fd,t)? }
+    if h.lookup("diffusion_model.rope.inv_freq") is .Some(t) { tables.freq = values(fd,t)? }
+}
+
+fn Tables.infer(move tables: Tables, g: h3graph.Graph) -> Model fails { h3graph.Problem } {
+    Model.infer(g,move tables.table,move tables.freq,move tables.sigmas)?
+}
+
+pub fn transformer(mut g: h3graph.Graph, path: str, file: u64, patch: str, extra: u64, strength: f32) -> Model
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let base = Source.open(path)?
+    defer Source.close(move base)
+    let tables = base_tables(mut g,base.fd,base.header,file)?
     if !patch.is_empty() {
-        let other = checkpoint(patch)?
-        adapter(mut g, other, extra, patch, strength)?
-        let more = std.sys.Fs.open(patch, .Read)?
-        defer std.sys.Fs.close_quiet(move more)
-        if other.lookup("diffusion_model.adaln_t_table") is .Some(t) { table = values(more, t)? }
-        if other.lookup("diffusion_model.rope.inv_freq") is .Some(t) { freq = values(more, t)? }
+        let more = Source.open(patch)?
+        defer Source.close(move more)
+        tables.overlay(mut g,more.fd,more.header,extra,strength)?
     }
-    Model.infer(g, move table, move freq, move sigmas)?
+    Tables.infer(move tables,g)?
 }

@@ -8,8 +8,7 @@ pub fn add_transformer(mut g: h3graph.Graph, mut files: h3gpu.Files, o: h3cli.Op
         model.plans = predictor(mut g, mut files, o.veda_predictor, model.layers, model.heads)?
     }
     if !o.lora.is_empty() {
-        let h = h3lead.checkpoint(o.lora)?
-        h3lead.adapter(mut g, h, files.add(o.lora)?, o.lora, o.lora_strength)?
+        h3lead.add_lora(mut g, o.lora, files.add(o.lora)?, o.lora_strength)?
     }
     model
 }

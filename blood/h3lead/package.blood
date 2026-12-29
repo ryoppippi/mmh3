@@ -1,5 +1,7 @@
 Package {
     name: "h3lead"
+    entry: "h3lead.main"
+    ffi: Ffi { symbols: ["exit"] }
     deps: [
         Dep { name: "h3cli" }
         Dep { name: "h3file" }
@@ -14,5 +16,6 @@ Package {
         Dep { name: "h3server" }
         Dep { name: "h3tokens" }
         Dep { name: "h3upscale" }
+        Dep { name: "h3media" }
     ]
 }
