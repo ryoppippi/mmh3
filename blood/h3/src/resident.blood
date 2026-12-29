@@ -198,8 +198,8 @@ fn remaining_memory(usable: u64, budget: u64, held: u64) -> u64 {
 fn ResidentDevice.confine(mut r: ResidentDevice) -> bool needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Stdio } {
     let held = r.held_bytes()
     if held == 0 { return false }
-    let counts: [u64;2] = [0,0]
-    let usable = if h3gpu.Gpu.memory(mut counts) == 0 { counts[0]/4*3 } else { 0 }
+    let counts = h3gpu.memory_info() ?? [0u64,0u64]
+    let usable = counts[0]/4*3
     let left = remaining_memory(usable,r.card.budget,held)
     if left == 0 {
         r.evict()
@@ -320,9 +320,8 @@ fn ResidentDevice.generate(mut r: ResidentDevice, root: str, mut o: h3cli.Option
 }
 
 fn report_memory() needs { h3server.Status, h3gpu.Gpu } {
-    let counts: [u64;2] = [0,0]
-    let known = h3gpu.Gpu.memory(mut counts) == 0 && counts[0] > 0
-    h3server.Status.memory(if known {
+    let counts = h3gpu.memory_info() ?? [0u64,0u64]
+    h3server.Status.memory(if counts[0] > 0 {
         .Some(h3server.Memory { free: counts[0]-std.num.min(counts[0],counts[1]), total: counts[0] })
     } else { .None })
 }

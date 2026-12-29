@@ -6,8 +6,7 @@ fn device(root: str) needs { std.sys.Fs, std.sys.Stdio, h3gpu.Gpu } fails { std.
     let d = h3.device(root)?
     defer h3gpu.Device.close(move d)
     let backend = if h3gpu.Gpu.backend() == 2 { "CUDA" } else { "Metal" }
-    let data: [u64;2] = [0,0]
-    if h3gpu.Gpu.memory(mut data) != 0 { fail h3graph.Problem { message: "cannot query GPU memory" } }
+    let data = h3gpu.memory_info()?
     line("device: $backend")?
     line("  tensor operations       ${d.fast}")?
     let free = data[0] - std.num.min(data[0], data[1])

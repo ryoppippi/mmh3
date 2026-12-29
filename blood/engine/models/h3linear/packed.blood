@@ -91,12 +91,18 @@ fn qkv_product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish, he
     (q, k, v)
 }
 
+// Each signed weight contributes at most 128 * 127 to the integer accumulator.
+fn int8_fits(cols: u64) -> bool { cols <= 2147483647 / 16256 }
+
 fn product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish) -> h3graph.Buffer fails { h3graph.Problem } {
     let x = p.values
     let m = x.rows
     let n = w.rows
     let k = x.cols
     let width = if f.gated { n / 2 } else { n }
+    if p.precision == .Int8 && !int8_fits(k) {
+        fail h3graph.Problem { message: "INT8 dot product exceeds signed accumulation range" }
+    }
     if x.cols != w.cols || x.len() > 2147483647 || w.len() > 2147483647 || m * width > 2147483647 {
         fail h3graph.Problem { message: "packed product exceeds signed matrix extents" }
     }
@@ -128,4 +134,12 @@ fn product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish) -> h3g
     g.run(kernel, [x, w, out, p.scales, scales, bias, mid, up],
         [m.to_u32(), n.to_u32(), k.to_u32(), flags, rank, band], tiles(m, 128) * tiles(n, tile), true)?
     out
+}
+
+/// Projects plain rows with a signed byte matrix and no output scaling or bias.
+pub fn unscaled_int8(mut g: h3graph.Graph, x: h3graph.Buffer, w: h3graph.Buffer)
+    -> h3graph.Buffer fails { h3graph.Problem } {
+    if w.len() != w.bytes { fail h3graph.Problem { message: "expected INT8 weights" } }
+    let packed = pack_rows(mut g,x,.Int8,.Plain)?
+    product(mut g,packed,w,Finish {})?
 }

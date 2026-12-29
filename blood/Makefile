@@ -10,7 +10,7 @@ METAL := ../crates/mmh3-metal
 CUDA := h3cuda/graph
 MODEL_OPS := $(METAL)/kernels/ops.metal engine/models/h3audio/prepare.metal \
              engine/models/h3reference/prepare.metal engine/models/h3upscale/layout.metal
-HOST_TESTS := h3numeric h3graph h3cpu h3linear h3attn h3vae h3dwd h3audio h3qwen h3reference h3upscale \
+HOST_TESTS := h3numeric h3graph h3cpu h3gpu h3linear h3attn h3vae h3dwd h3audio h3qwen h3reference h3upscale \
               h3veda h3file h3sampler h3layout h3cli h3wire h3picture h3tokens h3net h3server \
               h3media h3codec h3shard h3proof h3tools h3
 

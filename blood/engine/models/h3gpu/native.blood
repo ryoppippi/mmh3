@@ -59,13 +59,23 @@ pub fn Device.limit(mut d: Device, gib: f32) fails { h3graph.Problem } {
     d.budget = (gib.to_f64() * 1073741824.0).to_u64()
 }
 
+fn checked_memory(status: i32, data: [u64; 2]) -> [u64; 2] fails { h3graph.Problem } {
+    if status != 0 { fail h3graph.Problem { message: "cannot query GPU memory" } }
+    data
+}
+
+pub fn memory_info() -> [u64; 2] needs { Gpu } fails { h3graph.Problem } {
+    let data: [u64; 2] = [0,0]
+    let status = Gpu.memory(mut data)
+    checked_memory(status, data)?
+}
+
 priv fn room(d: Device, plan: h3graph.Schedule, cached: u64) -> u64 needs { Gpu } fails { h3graph.Problem } {
     let peak = plan.peak
     if d.budget != 0 && peak > d.budget {
         fail h3graph.Problem { message: "graph needs $peak live bytes, above budget ${d.budget}" }
     }
-    let data: [u64; 2] = [0,0]
-    if Gpu.memory(mut data) != 0 { return 0 }
+    let data = memory_info() ?? return 0
     plan.cache_limit(data[0],data[1],cached,d.budget)
 }
 

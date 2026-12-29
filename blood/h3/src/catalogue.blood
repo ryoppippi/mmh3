@@ -41,7 +41,7 @@ fn identify(path: str) -> (u64, std.sys.Stat) needs { std.sys.Fs } fails { std.s
     (hash, before)
 }
 
-fn catalogue(dir: str) -> Vec<Offer> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+fn catalogue(dir: str, tensor_ops: bool) -> Vec<Offer> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let offers = Vec.new<Offer>()
     for (role, name, unit) in [
         ("text_encoder.h3.int8_convrot",h3cli.TEXT_ENCODER_FILE,h3wire.CAPABILITY_ENCODE_TEXT),
@@ -49,6 +49,7 @@ fn catalogue(dir: str) -> Vec<Offer> needs { std.sys.Fs } fails { std.sys.IoErro
         ("video_vae.h3.fp16",h3cli.VIDEO_VAE_FILE,h3wire.CAPABILITY_DECODE_VIDEO),
         ("audio_vae.h3.fp32",h3cli.AUDIO_VAE_FILE,h3wire.CAPABILITY_DECODE_AUDIO)
     ] {
+        if unit == h3wire.CAPABILITY_ENCODE_TEXT && !tensor_ops { continue }
         let path = std.path.join(dir,name)
         if !std.sys.Fs.exists(path)? { continue }
         let (digest, version) = identify(path)?

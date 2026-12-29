@@ -7,12 +7,16 @@ pub struct Schedule {
     traffic: u64
 }
 
-pub fn Schedule.cache_limit(plan: Schedule, total: u64, used: u64, cached: u64, budget: u64) -> u64 {
+pub fn working_set(total: u64, used: u64, cached: u64, budget: u64) -> u64 {
     // Device usage already includes this cache. Only other allocations compete with the new plan.
     let outside = used - std.num.min(used, cached)
     let available = total - std.num.min(total, outside)
     let recommended = std.num.min(total / 4 * 3, available)
-    let limit = if budget == 0 { recommended } else { std.num.min(budget, recommended) }
+    if budget == 0 { recommended } else { std.num.min(budget, recommended) }
+}
+
+pub fn Schedule.cache_limit(plan: Schedule, total: u64, used: u64, cached: u64, budget: u64) -> u64 {
+    let limit = working_set(total, used, cached, budget)
     limit - std.num.min(limit, plan.peak)
 }
 

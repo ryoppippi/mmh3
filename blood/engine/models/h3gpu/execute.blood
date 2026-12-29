@@ -26,6 +26,24 @@ priv fn clear(d: Device, handles: [u64], borrowed: [bool]) needs { Gpu } {
     for i in 0..handles.len() { if handles[i] != 0 && !borrowed[i] { Gpu.release(d.ctx, handles[i]) } }
 }
 
+fn submit(d: Device, op: h3graph.Op, handles: [u64], mut ids: Vec<u64>, i: u64) needs { Gpu } fails { h3graph.Problem } {
+    match op {
+        .Product { x,w,out,offset,half } => {
+            if Gpu.product(d.ctx, handles[x.index()], handles[w.index()], handles[out.index()], x.rows, w.rows, x.cols, out.cols, offset, half) != 0 {
+                fail h3graph.Problem { message: "failed matrix multiplication at op $i" }
+            }
+        }
+        .Kernel { name,args,params,count,groups } => {
+            ids.clear()
+            for b in args { ids.push(handles[b.index()]) }
+            if Gpu.run(d.ctx, terminated(name)?, ids, params, params.len() * 4, count, group_size(name), groups) != 0 {
+                fail h3graph.Problem { message: "failed dispatch of $name at op $i" }
+            }
+        }
+        _ => fail h3graph.Problem { message: "expected a device operation at op $i" }
+    }
+}
+
 priv fn launch(d: Device, files: Files, mut cache: Cache, limit: u64, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str, Vec<f32>>, mut handles: [u64], mut borrowed: [bool]) needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
     let ids = Vec.with_capacity<u64>(30)
     for i in 0..g.ops.len() {
@@ -50,18 +68,7 @@ priv fn launch(d: Device, files: Files, mut cache: Cache, limit: u64, g: h3graph
                 let columns = Collective.scatter(download(handles,sent)?)?
                 upload(handles,received,columns)?
             }
-            .Product { x,w,out,offset,half } => {
-                if Gpu.product(d.ctx, handles[x.index()], handles[w.index()], handles[out.index()], x.rows, w.rows, x.cols, out.cols, offset, half) != 0 {
-                    fail h3graph.Problem { message: "failed matrix multiplication at op $i" }
-                }
-            }
-            .Kernel { name,args,params,count,groups } => {
-                ids.clear()
-                for b in args { ids.push(handles[b.index()]) }
-                if Gpu.run(d.ctx, terminated(name)?, ids, params, params.len() * 4, count, group_size(name), groups) != 0 {
-                    fail h3graph.Problem { message: "failed dispatch of $name at op $i" }
-                }
-            }
+            _ => submit(d, g.ops[i], handles, mut ids, i)?
         }
         for id in plan.release[i] {
             if !borrowed[id] { Gpu.release(d.ctx, handles[id]) }

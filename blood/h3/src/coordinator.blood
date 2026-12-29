@@ -7,6 +7,7 @@ fn finish_workers(move peers: Vec<h3net.Worker>) needs { std.sys.Net } {
 fn step_workers(o: h3cli.Options, mut peers: Vec<h3net.Worker>, mut hosts: Vec<str>)
     needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { h3graph.Problem } {
     let token = h3cli.read_token(o) ?? fail h3graph.Problem { message: "cannot read worker token" }
+    let measured = false
     for m in o.workers {
         if m.units & h3wire.CAPABILITY_DIT_SHARD == 0 || m.local { continue }
         let address = endpoint(m.address)?
@@ -14,7 +15,15 @@ fn step_workers(o: h3cli.Options, mut peers: Vec<h3net.Worker>, mut hosts: Vec<s
         loop {
             let w = connect_worker(m.address,token,o.consistent,i) ?? fail h3graph.Problem { message: "cannot reach diffusion worker ${m.address}" }
             let slots = w.welcome.devices
-            if w.welcome.capabilities & h3wire.CAPABILITY_DIT_SHARD != 0 {
+            let eligible = w.welcome.capabilities & h3wire.CAPABILITY_DIT_SHARD != 0
+            let rated = usable_speed(w.welcome.speed).is_some()
+            // A mixed cluster uses only measured ranks. A wholly unmeasured cluster splits evenly.
+            if eligible && rated && !measured {
+                measured = true
+                finish_workers(std.mem.replace(mut peers,Vec.new_linear<h3net.Worker>()))
+                hosts.clear()
+            }
+            if eligible && (rated || !measured) {
                 hosts.push(address.ip().text())
                 peers.push(move w)
             } else { h3net.disconnect(move w) ?? () }
@@ -42,7 +51,9 @@ fn plan_session(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32]
     let processes = Vec.new<u64>()
     for p in peers { processes.push(p.welcome.process) }
     let ranks = peers.len().to_u32()
-    let shard = h3shard.Shard.even(0,ranks,layout.len(),model.heads,1)?
+    let speeds = Vec.new<Option<h3wire.Speed>>()
+    for p in peers { speeds.push(usable_speed(p.welcome.speed)) }
+    let shard = step_shard(speeds,layout.len(),model.heads,layout.segment(.Text).end)?
     let request = h3wire.OpenSession {
         checkpoint: h3wire.Checkpoint { role: "dit.h3",digest }, ranks,rank: 0,
         video_shape: [24,shape.latent_frames.to_u32(),(shape.height/16).to_u32(),(shape.width/16).to_u32()],
