@@ -66,12 +66,15 @@ With automatic sizing, a large temporary can reuse up to twice its logical size
 if the working set has space for the extra capacity after all retained and
 incoming weights.
 
-## Dense CUDA attention
+## CUDA attention
 
-On CUDA, use `--attention dense --attention-precision bf16` to run the local
-denoiser and its token refiner with the BF16 attention kernels used by Rust.
-The image command already selects dense attention. For video, select it explicitly
-because a checkpoint with gates can otherwise select sparse attention.
+Use `--attention-precision bf16` to run the local denoiser and its token
+refiner with the BF16 CUDA kernels used by Rust. The refiner always uses
+dense attention. For video, the denoiser supports `--attention dense`,
+`--attention sol` and `--attention vsa`. With no explicit method it uses
+VSA for a checkpoint with gates and dense attention otherwise. Images
+default to dense attention. Switching methods or precision can change the output.
+
 For a local build targeting compute capability 8.9 or later, you can also try
 `--attention dense --attention-precision int8-fp8`. It quantises the denoiser's
 queries and keys to INT8 and values to FP8. The refiner stays in BF16. This

@@ -93,3 +93,49 @@ test "only the main denoiser quantises CUDA attention" {
     assert y.rows == 5 && y.cols == 256
     assert count(r,"mpp_attention_bf16_128") == 1 && count(r,"mpp_attention_int8_fp8_128") == 0
 }
+
+test "CUDA BF16 sparse denoising bypasses the portable attention kernels" {
+    for vsa in [false,true] {
+        let g = attention_graph()
+        let x = g.input("tokens",130,256)?
+        let pass = if vsa {
+            tensor(mut g,"b.attn.to_gate_compress.weight","F32",[256,256])
+            h3attn.vsa_windows(mut g,2,[0,1],[1,64],1,1,2)?
+        } else { h3attn.sol_windows(mut g,65,2,1.3,(0,1),(1,2),2)? }
+        let mode = Attention { precision: .Bf16, windows: 2, sparse: .Some(move pass), vsa }
+        let out = self_attention(mut g,.Plain(x),"b",2,.None,mode,0)?
+        assert out.rows == 130 && out.cols == 256
+        let kind = if vsa { "mpp_vsa_bf16_128" } else { "mpp_sol_bf16_128" }
+        assert count(g,kind) == 1 && count(g,"mpp_qk_norm_rope_bf16") == 1
+        assert count(g,"sparse_pool") == 0 && count(g,"attention_inputs") == 0
+        assert count(g,"mpp_attention_bf16_128") == 0 && count(g,"mpp_sparse_attention_128") == 0
+        mode.precision = .Int8Fp8
+        assert (try self_attention(mut g,.Plain(x),"b",2,.None,mode,0)).is_err()
+    }
+}
+
+test "a floating-point VSA gate keeps the unrounded input of the attention layer" {
+    for vsa in [true,false] {
+        let g = named_attention("blocks.0")
+        tensor(mut g,"blocks.0.attn.to_gate_compress.weight","F32",[256,256])
+        tensor(mut g,"blocks.0.adaln_proj.linear.weight","F32",[4608,256])
+        tensor(mut g,"blocks.0.norm1.weight","F32",[256])
+        tensor(mut g,"blocks.0.norm2.weight","F32",[256])
+        tensor(mut g,"blocks.0.mlp.fc1.weight","I8",[512,256])
+        tensor(mut g,"blocks.0.mlp.fc1.weight_scale","F32",[512,1])
+        tensor(mut g,"blocks.0.mlp.fc2.weight","F32",[256,256])
+        let m = h3lead.Model { heads: 2, head_dim: 128, width: 256, layers: 1, refiners: 0, rank: 1,
+            grid: 1, video_cols: 24, audio_cols: 0, text_cols: 256, table: [], freq: [], sigmas: [] }
+        let x = g.input("tokens",65,256)?
+        let time = g.input("time",1,256)?
+        let rows = g.input("rows",65,1)?
+        let angles = g.input("angles",65,64)?
+        let pass = if vsa { h3attn.vsa_windows(mut g,2,[0,1],[1,64],1,1,1)? }
+            else { h3attn.sol_windows(mut g,65,2,1.3,(0,1),(1,2),1)? }
+        let mode = Attention { precision: .Bf16, sparse: .Some(move pass), vsa }
+        let output = layers(mut g,m,x,time,rows,angles,mode)?
+        assert output.rows == 65 && output.cols == 256
+        let expected: u64 = if vsa { 0 } else { 2 }
+        assert count(g,"add_norm_pack") == expected
+    }
+}

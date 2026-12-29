@@ -73,15 +73,26 @@ fn attention_inputs(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: O
     h3attn.inputs(mut g, qkv, heads, q, k, 0.00001, angles, mode.precision != .Fp32, false, mode.precision == .Int8Fp16)?
 }
 
+fn sparse_gate(mut g: h3graph.Graph, x: Rows, p: str, vsa: bool) -> Option<h3graph.Buffer> fails { h3graph.Problem } {
+    let gate = "${p}.attn.to_gate_compress"
+    if vsa && g.has("${gate}.weight") { .Some(x.project(mut g, gate)?) } else { .None }
+}
+
 fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Option<h3graph.Buffer>, mode: Attention, layer: u64) -> h3graph.Buffer fails { h3graph.Problem } {
     if mode.precision == .Bf16 || mode.precision == .Int8Fp8 {
-        if !mode.rank.is_none() || !mode.veda.is_none() || !mode.sparse.is_none() || mode.vsa {
-            fail h3graph.Problem { message: "native CUDA attention requires a local dense step" }
+        if mode.rank.is_some() || mode.veda.is_some() || (mode.vsa && mode.sparse.is_none()) ||
+            (mode.precision == .Int8Fp8 && mode.sparse.is_some()) {
+            fail h3graph.Problem { message: "unsupported native CUDA attention mode" }
         }
         let q = g.vector("${p}.attn.q_norm.weight")?
         let k = g.vector("${p}.attn.k_norm.weight")?
         let qkv = x.project(mut g,"${p}.attn.qkv_proj")?
-        let result = h3attn.dense_cuda(mut g,qkv,heads,q,k,0.00001,angles,mode.windows,mode.precision == .Int8Fp8)?
+        let result = if mode.sparse is .Some(pass) {
+            let gate = sparse_gate(mut g,x,p,mode.vsa)?
+            h3attn.sparse_bf16(mut g,pass,qkv,heads,q,k,0.00001,angles,mode.windows,gate)?
+        } else {
+            h3attn.dense_cuda(mut g,qkv,heads,q,k,0.00001,angles,mode.windows,mode.precision == .Int8Fp8)?
+        }
         return h3linear.linear(mut g,result,"${p}.attn.out_proj")?
     }
     if mode.rank is .Some(span) {
@@ -106,8 +117,7 @@ fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Opt
         let inputs = h3veda.Inputs.wrap(move prepared)?
         h3veda.attend(mut g, pass, inputs, layer)?
     } else if mode.sparse is .Some(pass) {
-        let gate = "${p}.attn.to_gate_compress"
-        let scores: Option<h3graph.Buffer> = if mode.vsa && g.has("${gate}.weight") { .Some(x.project(mut g, gate)?) } else { .None }
+        let scores = sparse_gate(mut g,x,p,mode.vsa)?
         h3attn.sparse(mut g, pass, prepared, scores)?
     } else {
         h3attn.attend_inputs(mut g, prepared, mode.windows)?
@@ -156,10 +166,12 @@ fn Rows.qkv(x: Rows, mut g: h3graph.Graph, name: str, heads: u64, q_norm: h3grap
     }
 }
 
-fn can_fuse(g: h3graph.Graph, model: h3lead.Model) -> bool fails { h3graph.Problem } {
+fn can_fuse(g: h3graph.Graph, model: h3lead.Model, vsa: bool) -> bool fails { h3graph.Problem } {
     if !h3linear.supports_residual(model.width) { return false }
     for i in 0..model.layers {
         let p = "blocks.$i"
+        let gate = "${p}.attn.to_gate_compress.weight"
+        if vsa && g.has(gate) && g.kind(gate)? != "I8" { return false }
         if g.kind("${p}.attn.qkv_proj.weight")? != "I8" || g.kind("${p}.mlp.fc1.weight")? != "I8" ||
             g.has("${p}.norm1.bias") || g.has("${p}.norm2.bias") { return false }
     }
@@ -169,7 +181,7 @@ fn can_fuse(g: h3graph.Graph, model: h3lead.Model) -> bool fails { h3graph.Probl
 fn layers(mut g: h3graph.Graph, model: h3lead.Model, initial: h3graph.Buffer, time: h3graph.Buffer, rows: h3graph.Buffer, angles: h3graph.Buffer,
     mode: Attention) -> h3graph.Buffer fails { h3graph.Problem } {
     let state = initial
-    let fused = mode.rank.is_none() && can_fuse(g, model)?
+    let fused = mode.rank.is_none() && can_fuse(g, model, mode.vsa && mode.sparse.is_some())?
     let pending: Option<h3linear.Update> = .None
     for i in 0..model.layers {
         let p = "blocks.$i"
