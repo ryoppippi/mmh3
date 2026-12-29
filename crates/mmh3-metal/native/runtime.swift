@@ -189,6 +189,7 @@ private final class Context {
     func synchronize() throws {
         try flush(leaving: 0)
         lastSync = submissions
+        allocatedSinceSync = 0
         startingBatch = true
     }
 

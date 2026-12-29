@@ -143,6 +143,10 @@ Buffer *mmh3_gpu_alloc(Context *ctx, size_t bytes, const void *data) {
     return b;
 }
 
+Buffer *mmh3_gpu_scratch(Context *ctx, size_t bytes, bool) {
+    return mmh3_gpu_alloc(ctx, bytes, nullptr);
+}
+
 void *mmh3_gpu_storage(Buffer *b, size_t bytes) {
     if (!b || b->bytes != bytes || b->staging)
         return nullptr;
