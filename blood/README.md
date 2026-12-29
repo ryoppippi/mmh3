@@ -23,7 +23,9 @@ blood/build/mmh3-blood server --models models
 ```
 
 Set `MMH3_ROOT` to the repository to start the program from another directory. `MMH3_READ_WORKERS`
-sets the number of checkpoint readers from 1 (the default) to 64. On macOS, set
+sets the number of checkpoint readers from 1 (the Blood default) to 64.
+The [Rust loader](../docs/metal.md#checkpoint-reads) accepts the same setting and defaults
+to at most eight readers. On macOS, set
 `MMH3_NOCACHE=1` to keep checkpoint reads out of the page cache. See the [CLI](h3cli/README.md)
 and [HTTP server](h3server/README.md) for differences from the [Rust program](../docs/README.md).
 
