@@ -29,6 +29,11 @@ to at most eight readers. On macOS, set
 `MMH3_NOCACHE=1` to keep checkpoint reads out of the page cache. See the [CLI](h3cli/README.md)
 and [HTTP server](h3server/README.md) for differences from the [Rust program](../docs/README.md).
 
+For `--seeds`, `--batch-size` is an upper bound. Before each denoising step the host
+checks the projection shapes and available device memory, including on dense steps
+before sparse attention starts. It reduces the group size if the scheduled graph
+would exceed the budget. Each seed keeps its own random stream and attention window.
+
 With two or more readers, the host can read one upcoming weight larger than 8 MiB
 while the graph runs. It skips resident weights and uses only space left after budgeting
 for the graph and retained weights. Small reads share the same concurrency limit.

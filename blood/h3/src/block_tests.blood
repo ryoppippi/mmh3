@@ -189,3 +189,48 @@ test "only the final output products lose complete conditioning tiles" {
     tensor(mut g,"blocks.0.mlp.fc2.weight","F32",[256,256])
     assert output_prefix(g,mode,512,513,"blocks.0")? == 0
 }
+
+priv fn batch_denoiser() -> Denoiser {
+    let g = h3graph.Graph.new()
+    tensor(mut g, "blocks.0.attn.qkv_proj.weight", "I8", [21504,5376])
+    tensor(mut g, "blocks.0.attn.out_proj.weight", "I8", [5376,7168])
+    tensor(mut g, "blocks.0.mlp.fc1.weight", "I8", [28672,5376])
+    tensor(mut g, "blocks.0.mlp.fc2.weight", "I8", [5376,14336])
+    let model = h3lead.Model { heads: 56, head_dim: 128, width: 5376, layers: 1, refiners: 0, rank: 1,
+        grid: 1, video_cols: 96, audio_cols: 32, text_cols: 5120, table: [], freq: [], sigmas: [] }
+    Denoiser { base: move g, model, grid: h3sampler.Schedule { video: [1.0,0.5,0.0], audio: [] },
+        text: [], tokens: 47, gated: false }
+}
+
+test "dense steps and Sol warm-up respect the same projection limits as sparse steps" {
+    let dit = batch_denoiser()
+    let layout = h3layout.GenerationShape.new(1344,768,124)?.layout(dit.tokens)
+    assert layout.len() == 37757
+    for method in ["dense","sol"] {
+        let o = h3cli.Options { command: "generate", out: "", attention: method.clone(), sparse_start: 0.5 }
+        for i in 0..2 {
+            let cfg = h3lead.setting(o,dit.grid,i,layout.len(),false)?
+            assert cfg.sparse.is_some() == (method == "sol" && i == 1)
+            assert dit.window_count(layout,cfg,4,std.u64.MAX)? == 1
+        }
+    }
+}
+
+test "dense seeds share only packed projections within the available memory" {
+    let dit = batch_denoiser()
+    let layout = h3layout.GenerationShape.image(2048,2048)?.layout(dit.tokens)
+    let cfg = h3lead.Step { sigma: 1.0, next: 0.0 }
+    let bytes = layout.len() * (32*5376 + 30*7168 + 8*28672)
+    assert dit.window_count(layout,cfg,4,0)? == 1
+    assert dit.window_count(layout,cfg,4,bytes*2-1)? == 1
+    assert dit.window_count(layout,cfg,4,bytes*2)? == 2
+    assert dit.window_count(layout,cfg,4,bytes*4)? == 4
+    tensor(mut dit.base,"blocks.0.attn.to_gate_compress.weight","F32",[56,5376])
+    let vsa = h3lead.Step { sparse: .Some(.Vsa { sparsity: 0.9 }), ..cfg }
+    assert dit.window_count(layout,vsa,4,std.u64.MAX)? == 1
+    assert dit.window_count(layout,cfg,4,std.u64.MAX)? == 4
+    tensor(mut dit.base,"lora.blocks.0.attn.out_proj.down","F32",[131072,7168])
+    assert dit.window_count(layout,cfg,4,std.u64.MAX)? == 3
+    tensor(mut dit.base,"blocks.0.mlp.fc2.weight","F32",[5376,14336])
+    assert dit.window_count(layout,cfg,4,std.u64.MAX)? == 1
+}

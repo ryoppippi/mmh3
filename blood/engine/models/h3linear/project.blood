@@ -1,16 +1,22 @@
 namespace h3linear
 
-pub fn can_stack_rows(g: h3graph.Graph, name: str, rows: u64) -> bool fails { h3graph.Problem } {
-    if rows == 0 { return false }
+pub fn max_stack_rows(g: h3graph.Graph, name: str) -> u64 fails { h3graph.Problem } {
     let key = "${name}.weight"
-    if g.kind(key)? != "I8" { return false }
+    if g.kind(key)? != "I8" { return 0 }
     let s = g.shape(key)?
-    if s.len() != 2 || s[0] == 0 || s[1] == 0 || s[0] > 2147483647 / s[1] ||
-        std.num.max(s[0], s[1]) > 2147483647 / rows || !int8_fits(s[1]) { return false }
+    if s.len() != 2 || s[0] == 0 || s[1] == 0 || s[0] > 2147483647 / s[1] || !int8_fits(s[1]) { return 0 }
+    let widest = std.num.max(s[0], s[1])
     let down = "lora.${name}.down"
-    if !g.has(down) { return true }
-    let adapter = g.shape(down)?
-    adapter.len() == 2 && adapter[0] <= 2147483647 / rows
+    if g.has(down) {
+        let adapter = g.shape(down)?
+        if adapter.len() != 2 { return 0 }
+        widest = std.num.max(widest, adapter[0])
+    }
+    2147483647 / widest
+}
+
+pub fn can_stack_rows(g: h3graph.Graph, name: str, rows: u64) -> bool fails { h3graph.Problem } {
+    rows > 0 && rows <= max_stack_rows(g, name)?
 }
 
 fn matrix(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
