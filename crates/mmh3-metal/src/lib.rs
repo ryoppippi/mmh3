@@ -133,8 +133,18 @@ unsafe extern "C" {
     fn mmh3_metal_name(context: *mut c_void) -> *const c_char;
     fn mmh3_metal_submit(context: *mut c_void) -> i32;
     fn mmh3_metal_synchronize(context: *mut c_void) -> i32;
-    fn mmh3_metal_alloc(context: *mut c_void, bytes: usize, data: *const c_void) -> *mut c_void;
-    fn mmh3_metal_scratch(context: *mut c_void, bytes: usize, capacity: *mut usize) -> *mut c_void;
+    fn mmh3_metal_alloc(
+        context: *mut c_void,
+        bytes: usize,
+        data: *const c_void,
+        limit: u64,
+    ) -> *mut c_void;
+    fn mmh3_metal_scratch(
+        context: *mut c_void,
+        bytes: usize,
+        capacity: *mut usize,
+        limit: u64,
+    ) -> *mut c_void;
     fn mmh3_metal_storage(
         buffer: *mut c_void,
         bytes: usize,
@@ -146,6 +156,7 @@ unsafe extern "C" {
         bytes: usize,
         release: extern "C" fn(*const c_void),
         owner: *const c_void,
+        limit: u64,
     ) -> *mut c_void;
     fn mmh3_metal_free(context: *mut c_void, buffer: *mut c_void);
     fn mmh3_metal_stats(context: *mut c_void, output: *mut u64);
@@ -415,6 +426,7 @@ impl Device {
         // and another thread must count this allocation even while it is waiting for that lock.
         reserve(bytes)?;
         let mut capacity = bytes;
+        let limit = LIMIT.load(Ordering::Relaxed) as u64;
         let context = self.0.0.as_ptr();
         // SAFETY: the context owns the queue. The native call copies any initial data and
         // writes the optional capacity before returning. It retains neither address.
@@ -424,15 +436,16 @@ impl Device {
                     context,
                     bytes,
                     data.map_or(std::ptr::null(), |data| data.as_ptr().cast()),
+                    limit,
                 ),
                 Storage::Scratch => {
                     // A larger buffer could crowd out later allocations under a fixed budget.
-                    let actual = if LIMIT.load(Ordering::Relaxed) == 0 {
+                    let actual = if limit == 0 {
                         &raw mut capacity
                     } else {
                         std::ptr::null_mut()
                     };
-                    mmh3_metal_scratch(context, bytes, actual)
+                    mmh3_metal_scratch(context, bytes, actual, limit)
                 }
             }
         })
@@ -476,13 +489,14 @@ impl Device {
     /// let go of every buffer over it, which is after the last command that reads one completes.
     pub(crate) fn wrap(&self, region: &Arc<Region>, offset: usize, bytes: usize) -> Result<Buffer> {
         // Metal takes whole pages, so a buffer's length runs to the end of its last page.
-        let length = bytes.next_multiple_of(PAGE);
-        if bytes == 0 || !offset.is_multiple_of(PAGE) || offset + length > region.bytes {
+        if bytes == 0 || !offset.is_multiple_of(PAGE) || bytes > region.bytes.saturating_sub(offset)
+        {
             return Err(Error::new(format!(
                 "{bytes} bytes at {offset} are not whole pages of a {}-byte region",
                 region.bytes
             )));
         }
+        let length = bytes.next_multiple_of(PAGE);
         reserve(bytes)?;
 
         extern "C" fn release(owner: *const c_void) {
@@ -500,6 +514,7 @@ impl Device {
                 length,
                 release,
                 owner,
+                LIMIT.load(Ordering::Relaxed) as u64,
             )
         })
         .ok_or_else(|| {
@@ -697,6 +712,8 @@ mod tests {
             device.wrap(&region, PAGE, PAGE + 1).is_err(),
             "a buffer past the region"
         );
+        assert!(device.wrap(&region, PAGE, usize::MAX).is_err());
+        assert!(device.wrap(&region, usize::MAX - PAGE + 1, PAGE).is_err());
         assert!(!Region::unused(&region));
         assert!(Region::bytes_mut(&mut region).is_none());
         assert_eq!(buffer.to_bytes().unwrap(), vec![7; 100]);

@@ -26,25 +26,34 @@ public func gpuSync(_ ctx: UnsafeMutableRawPointer) -> Int32 { metalSynchronize(
 @_cdecl("mmh3_gpu_memory_info")
 public func gpuMemory(_ data: UnsafeMutablePointer<UInt64>) -> Int32 { metalMemoryInfo(data) }
 
+@_cdecl("mmh3_gpu_pool_limits")
+public func gpuPoolLimits(_ ctx: UnsafeMutableRawPointer, _ counts: UnsafeMutablePointer<UInt64>) {
+    metalPoolLimits(ctx, counts)
+}
+
 @_cdecl("mmh3_gpu_stats")
 public func gpuStats(_ ctx: UnsafeMutableRawPointer, _ counts: UnsafeMutablePointer<UInt64>) {
     metalStats(ctx, counts)
 }
 
 @_cdecl("mmh3_gpu_scratch")
-public func gpuScratch(_ ctx: UnsafeMutableRawPointer, _ count: Int, _ flexible: Bool) -> UnsafeMutableRawPointer? {
+public func gpuScratch(
+    _ ctx: UnsafeMutableRawPointer, _ count: Int, _ flexible: Bool, _ limit: UInt64
+) -> UnsafeMutableRawPointer? {
     guard flexible else {
-        return metalScratch(ctx, count, nil)
+        return metalScratch(ctx, count, nil, limit)
     }
     var capacity = count
-    return metalScratch(ctx, count, &capacity)
+    return metalScratch(ctx, count, &capacity, limit)
 }
 
 @_cdecl("mmh3_gpu_alloc")
-public func gpuAlloc(_ ctx: UnsafeMutableRawPointer, _ count: Int, _ data: UnsafeRawPointer?)
+public func gpuAlloc(
+    _ ctx: UnsafeMutableRawPointer, _ count: Int, _ data: UnsafeRawPointer?, _ limit: UInt64
+)
     -> UnsafeMutableRawPointer?
 {
-    metalAlloc(ctx, count, data)
+    metalAlloc(ctx, count, data, limit)
 }
 
 // A new shared buffer is exclusively writable until its first dispatch.

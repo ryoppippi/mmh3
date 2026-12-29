@@ -43,6 +43,11 @@ the model used least recently when the device needs more memory. `--vram-budget 
 less than the device would give, and `--idle-unload SECONDS` gives the memory back when nothing
 is asking.
 
+The budget limits live buffers. Before allocating a different size, Metal releases
+idle buffers and can wait for queued work to return more space. Driver allocations,
+page rounding and buffers held by other contexts can still raise the reported peak
+above the budget.
+
 When several Metal processes share one Mac, each sees its own working-set allowance.
 Together the text encoders and DiTs can force macOS to compress or swap memory.
 Start a Rust worker or server with `MMH3_STREAM_TEXT_ENCODER=1` to release each

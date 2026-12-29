@@ -157,7 +157,7 @@ fn start_read(d: Device, files: Files, id: u64, offset: u64, size: u64, key: str
     if id >= files.fds.len() || size > 9223372036854775807 || offset > 9223372036854775807 - size {
         fail h3graph.Problem { message: "invalid read for $key" }
     }
-    let buf = allocate({ => Gpu.alloc(d.ctx, size, .None) },reclaim)
+    let buf = allocate({ => Gpu.alloc(d.ctx, size, .None, d.pool_limit) },reclaim)
     if buf == 0 { fail h3graph.Problem { message: "cannot allocate $size bytes for $key" } }
     errdefer Gpu.release(d.ctx, buf)
     let base = allocate({ => Gpu.storage(buf, size) },reclaim)

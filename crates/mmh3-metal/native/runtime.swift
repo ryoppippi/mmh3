@@ -53,6 +53,7 @@ private final class Context {
     // The pool holds buffers up to a quarter of what the device recommends one process fill, up to
     // 8 GB. A DiT block allocates the same few outputs of hundreds of megabytes each, and a fresh
     // one costs its pages on first touch, so the pool gains most when it holds them across steps.
+    static let poolEntries = 256
     let poolLimit: Int
     let syncBudget: Int
     var submissions: UInt64 = 0
@@ -224,7 +225,7 @@ private final class Context {
         guard bytes <= poolLimit, buffer.label != weightsLabel, executionError == nil else {
             return
         }
-        if bytes > poolLimit - pooledBytes || pool.count >= 256 {
+        if bytes > poolLimit - pooledBytes || pool.count >= Self.poolEntries {
             // Keep large scratch buffers across neighbouring blocks. Do not evict anything
             // when the protected entries would keep the incoming buffer out anyway.
             var victims: [Int] = []
@@ -255,7 +256,7 @@ private final class Context {
 
     private func makeRoom(for bytes: Int, within share: Int) {
         // Queued reads may still pin other entries. A sync can make them useful again.
-        while device.currentAllocatedSize + bytes > share,
+        while device.currentAllocatedSize > share - bytes,
               let index = pool.firstIndex(where: { $0.readyAfter <= completed })
         {
             pooledBytes -= pool.remove(at: index).bytes
@@ -288,7 +289,20 @@ private final class Context {
         return pool.remove(at: index).buffer
     }
 
-    func allocate(_ bytes: Int, access: Access) throws -> MTLBuffer? {
+    // The host counts live buffers. Released ones can still occupy pages in the
+    // pool or in an unfinished command when a new shape or mapped weight arrives.
+    func reclaim(for bytes: Int, limit: UInt64, access: Access?) throws -> MTLBuffer? {
+        let share = Int(min(device.recommendedMaxWorkingSetSize, limit == 0 ? .max : limit))
+        makeRoom(for: bytes, within: share)
+        if device.currentAllocatedSize > share - bytes, pending != nil || !inFlight.isEmpty {
+            try synchronize()
+            if let access, let hit = take(bytes, access: access) { return hit }
+            makeRoom(for: bytes, within: share)
+        }
+        return nil
+    }
+
+    func allocate(_ bytes: Int, access: Access, limit: UInt64) throws -> MTLBuffer? {
         if let executionError { throw executionError }
         try reapCompleted()
         guard bytes > 0, bytes <= device.maxBufferLength else {
@@ -301,13 +315,7 @@ private final class Context {
             if let hit = take(bytes, access: access) { return hit }
         }
 
-        let share = Int(device.recommendedMaxWorkingSetSize)
-        makeRoom(for: bytes, within: share)
-        if device.currentAllocatedSize + bytes > share, pending != nil || !inFlight.isEmpty {
-            try synchronize()
-            if let hit = take(bytes, access: access) { return hit }
-            makeRoom(for: bytes, within: share)
-        }
+        if let hit = try reclaim(for: bytes, limit: limit, access: access) { return hit }
         var fresh = device.makeBuffer(length: bytes, options: .storageModeShared)
         if fresh == nil, pending != nil || !inFlight.isEmpty || !pool.isEmpty {
             try synchronize()
@@ -576,6 +584,13 @@ func metalMemoryInfo(_ output: UnsafeMutablePointer<UInt64>) -> Int32 {
     }
 }
 
+func metalPoolLimits(_ pointer: UnsafeMutableRawPointer, _ output: UnsafeMutablePointer<UInt64>) {
+    locked(pointer) { ctx in
+        output[0] = UInt64(ctx.poolLimit)
+        output[1] = UInt64(Context.poolEntries)
+    }
+}
+
 @_cdecl("mmh3_metal_stats")
 func metalStats(_ pointer: UnsafeMutableRawPointer, _ output: UnsafeMutablePointer<UInt64>) {
     locked(pointer) { ctx in
@@ -593,28 +608,34 @@ private enum Access {
 }
 
 @_cdecl("mmh3_metal_alloc")
-func metalAlloc(_ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: UnsafeRawPointer?)
+func metalAlloc(
+    _ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: UnsafeRawPointer?, _ limit: UInt64
+)
     -> UnsafeMutableRawPointer?
 {
-    allocate(pointer, bytes, data, access: .host, capacity: nil)
+    allocate(pointer, bytes, data, access: .host, capacity: nil, limit: limit)
 }
 
 @_cdecl("mmh3_metal_scratch")
-func metalScratch(_ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ capacity: UnsafeMutablePointer<Int>?)
+func metalScratch(
+    _ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ capacity: UnsafeMutablePointer<Int>?, _ limit: UInt64
+)
     -> UnsafeMutableRawPointer?
 {
-    allocate(pointer, bytes, nil, access: capacity == nil ? .scratch : .flexible, capacity: capacity)
+    allocate(
+        pointer, bytes, nil, access: capacity == nil ? .scratch : .flexible, capacity: capacity, limit: limit
+    )
 }
 
 private func allocate(
     _ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: UnsafeRawPointer?,
-    access: Access, capacity: UnsafeMutablePointer<Int>?
+    access: Access, capacity: UnsafeMutablePointer<Int>?, limit: UInt64
 ) -> UnsafeMutableRawPointer? {
     autoreleasepool {
         locked(pointer) { ctx in
             let result: MTLBuffer
             do {
-                guard let allocation = try ctx.allocate(bytes, access: access) else {
+                guard let allocation = try ctx.allocate(bytes, access: access, limit: limit) else {
                     _ = fail(
                         BridgeError.message("Metal buffer allocation failed (\(bytes) bytes)"),
                         outOfMemory: true
@@ -664,11 +685,18 @@ func metalStorage(_ pointer: UnsafeMutableRawPointer, _ length: Int, _ weight: B
 @_cdecl("mmh3_metal_wrap")
 func metalWrap(
     _ pointer: UnsafeMutableRawPointer, _ address: UnsafeMutableRawPointer, _ bytes: Int,
-    _ release: @escaping @convention(c) (UnsafeRawPointer?) -> Void, _ owner: UnsafeRawPointer?
+    _ release: @escaping @convention(c) (UnsafeRawPointer?) -> Void, _ owner: UnsafeRawPointer?,
+    _ limit: UInt64
 ) -> UnsafeMutableRawPointer? {
     autoreleasepool {
         locked(pointer) { ctx in
-            if let error = ctx.executionError {
+            do {
+                if let error = ctx.executionError { throw error }
+                if limit != 0 {
+                    try ctx.reapCompleted()
+                    _ = try ctx.reclaim(for: bytes, limit: limit, access: nil)
+                }
+            } catch {
                 release(owner)
                 _ = fail(error)
                 return nil

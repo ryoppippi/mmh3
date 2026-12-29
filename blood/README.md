@@ -47,8 +47,18 @@ the live graph, other allocations reported by the device and any explicit memory
 GPU operations on the same Metal queue can reuse a temporary after its last consumer
 has been encoded. Checkpoint reads, host inputs, exchange destinations and exported
 outputs retain exact lengths. With a device budget, temporaries also use exact lengths.
-Without one, a large temporary can reuse up to twice its logical size if the working
-set has space for the extra capacity after all retained and incoming weights.
+On a miss, the Metal runtime reclaims idle storage against the device budget even
+when a resident model has left a smaller allowance for the current graph.
+If the current graph cannot keep all its weights, it estimates how much space
+the Metal pool can use for idle buffers of matching lengths. It also leaves
+space for one overlapping transfer when there are multiple checkpoint reads.
+This can reduce the number of resident weights and increase disk traffic. The live graph
+still determines whether the operation fits. The budget is a target for this
+working set. Driver allocations, other contexts and live buffers can exceed it.
+
+With automatic sizing, a large temporary can reuse up to twice its logical size
+if the working set has space for the extra capacity after all retained and
+incoming weights.
 
 ## Worker placement
 
