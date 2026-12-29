@@ -97,6 +97,12 @@ takes FP16 products with FP32 softmax and accumulation. A LoRA adapter's two pro
 copies of its weights. On an older macOS the defaults are FP16 products through MPS and FP32
 attention.
 
+For video VAE decoding with packed INT8 layers and FP16 attention, several spatial
+tiles can share each transformer projection. Each tile attends only to itself. The
+decoder keeps the input and output projections separate to preserve MPS rounding.
+It reduces the group size to fit the available working memory. This does not affect
+DWD or the picture VAE.
+
 `--linear-precision` selects the product of the DiT's INT8-weight layers:
 
 | Value | Mode |
