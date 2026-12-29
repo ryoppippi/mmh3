@@ -395,7 +395,12 @@ impl Device {
     }
 
     pub fn new() -> Result<Self> {
-        let source = CString::new(include_str!("../kernels/ops.metal")).unwrap();
+        let source = CString::new(concat!(
+            include_str!("../kernels/ops.metal"),
+            "\n",
+            include_str!("../kernels/yuv420.metal")
+        ))
+        .unwrap();
         let tensor_source = CString::new(include_str!("../kernels/matmul.metal")).unwrap();
         // SAFETY: source is a valid string and is copied by the native runtime.
         let pointer =
