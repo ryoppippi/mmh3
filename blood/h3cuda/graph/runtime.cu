@@ -116,9 +116,7 @@ Context *mmh3_gpu_create_on(uint32_t gpu, const char *, const char *) {
     return ctx;
 }
 
-int mmh3_gpu_int8_fp8(void *context) {
-    return context && static_cast<Context *>(context)->int8_fp8;
-}
+int mmh3_gpu_int8_fp8(Context *ctx) { return ctx && ctx->int8_fp8; }
 
 void mmh3_gpu_destroy(Context *ctx) { delete ctx; }
 bool mmh3_gpu_supports_tensor_ops(Context *ctx) { return ctx && ctx->blas; }

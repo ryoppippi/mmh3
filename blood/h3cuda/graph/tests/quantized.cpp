@@ -101,4 +101,13 @@ int main() {
     sizes[1] = size_t(p[0]) * 256;
     sizes[2] = size_t(p[0]) * 384 + 4 * (3 * (p[0] / 64) + 1);
     assert(run(true, p[0] / 64) == cudaErrorInvalidValue && calls == 2);
+
+    p[0] = 64 * 65536;
+    p[1] = 32768;
+    const size_t values = size_t(p[0]) * p[1] * 128;
+    const size_t scales = size_t(p[0] / 64) * p[1];
+    sizes[0] = 6 * values;
+    sizes[1] = 2 * values;
+    sizes[2] = 3 * values + 4 * (3 * scales + p[1]);
+    assert(run(true, scales) == cudaErrorInvalidValue && calls == 2);
 }

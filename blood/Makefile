@@ -105,7 +105,7 @@ $(error RDMA must be unavailable or verbs)
 endif
 
 GENCODE := -gencode=arch=$(patsubst sm_%,compute_%,$(CUDA_ARCH)),code=$(CUDA_ARCH)
-NVFLAGS := -std=c++17 -O2 $(GENCODE) -Xcompiler=-fPIC
+NVFLAGS := -std=c++17 -O2 -arch=$(CUDA_ARCH) -Xcompiler=-fPIC
 OBJ := $(OUT)/$(CUDA_ARCH)
 OBJECTS := $(addprefix $(OBJ)/,runtime.o ops.o attention.o gemm.o video.o bench_memory.o mma_peak.o)
 OBJECTS += $(OBJ)/bf16.o $(OBJ)/native_attention.o $(OBJ)/native_qk_norm.o $(OBJ)/quantized.o

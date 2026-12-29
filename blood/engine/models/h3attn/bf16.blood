@@ -13,12 +13,12 @@ pub fn dense_cuda(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q: h3gr
         qkv.cols != 3*heads*128 || rows > 4294967295/qkv.cols || qkv.bytes != 4*qkv.len() ||
         q.rows > 128 || q.cols > 128 || k.rows > 128 || k.cols > 128 || q.len() != 128 || k.len() != 128 ||
         q.bytes != 512 || k.bytes != 512 || !epsilon.is_finite() || epsilon <= 0.0 {
-        fail h3graph.Problem { message: "invalid dense BF16 attention layout" }
+        fail h3graph.Problem { message: "invalid dense CUDA attention layout" }
     }
     let pairs: u64 = 0
     if angles is .Some(a) {
         if a.rows != rows || a.cols == 0 || a.cols > 64 || a.bytes != 4*a.len() {
-            fail h3graph.Problem { message: "invalid BF16 rotary embeddings" }
+            fail h3graph.Problem { message: "invalid CUDA rotary embeddings" }
         }
         pairs = a.cols
     }
