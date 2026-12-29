@@ -143,10 +143,12 @@ priv layer Inference(slot: u32, count: u32, card: h3gpu.Device, models: str, off
         }
         let cuda = h3gpu.Gpu.backend() == 2
         let memory = card.memory() ?? fail invalid_work("cannot query GPU memory")
+        let automatic = std.sync.Shared.with_mutex(state,{ mut held => held.auto_transport })
+        let transports = h3wire.TRANSPORT_TCP | if automatic { h3wire.TRANSPORT_RDMA } else { 0u32 }
         h3wire.Welcome {
             backend: if cuda { h3wire.BACKEND_CUDA } else { h3wire.BACKEND_METAL },
             device: card.name() ?? fail invalid_work("cannot query GPU name"),
-            memory_bytes: memory[0],capabilities,transports: h3wire.TRANSPORT_TCP,
+            memory_bytes: memory[0],capabilities,transports,
             speed,checkpoints,rdma: [],protocol: h3wire.PROTOCOL,devices: count,card: card.index,process
         }
     }

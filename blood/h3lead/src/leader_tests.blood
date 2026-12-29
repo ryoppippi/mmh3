@@ -101,15 +101,15 @@ priv fn run_fixture(o: h3cli.Options)
 }
 
 test "a leader needs only the DiT to request prompt, steps, whole video and audio" {
-    provide { std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), SocketRoute, h3numeric.HostMath, h3server.Status.Silent } { check_leader(false)? }
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), SocketRoute, h3numeric.HostMath, h3server.Status.Silent } { check_leader(false)? }
 }
 
 test "a leader skips unavailable addresses, tries the next video worker and prefers spare audio capacity" {
-    provide { std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), SocketRoute, h3numeric.HostMath, h3server.Status.Silent } { check_leader(true)? }
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), SocketRoute, h3numeric.HostMath, h3server.Status.Silent } { check_leader(true)? }
 }
 
 priv fn check_leader(with_spares: bool)
-    needs { std.tasks.Tasks, h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Env }
+    needs { h3rdma.Native, std.tasks.Tasks, std.sys.Poll, h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Env }
     fails { std.sys.IoError, std.Malformed, h3cli.Error } {
     let temp = std.r#test.TempDir.new()?
     defer std.r#test.TempDir.close_quiet(move temp)
@@ -224,7 +224,7 @@ test "the last live diffusion worker can decode audio without reconnecting to th
                 data is .Some(.Some(samples)) && samples.len() == 12800
             }
             for decline in [true,false] {
-                provide { TestWorker(0,12,decline) } {
+                provide { h3rdma.Native, TestWorker(0,12,decline) } {
                     let served: Option<()> = try h3net.serve_one(listener,"",2097152)
                     assert served.is_some()
                 }
@@ -235,7 +235,7 @@ test "the last live diffusion worker can decode audio without reconnecting to th
 }
 
 test "an exhausted video decoder and a rejected handshake are errors in either application" {
-    provide { std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), TestWorker(0,15,true) } {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), TestWorker(0,15,true) } {
         let listener = h3net.listen(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close(move listener)?
         let address = "127.0.0.1:${std.sys.Net.local_port(listener)?}"

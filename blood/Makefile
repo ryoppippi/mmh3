@@ -85,7 +85,7 @@ $(RUNTIME): $(METAL)/native/runtime.swift $(GPU)/storage.swift | $(GPU)/lib
 else
 RDMA_DIR := $(abspath $(OUT))/rdma-$(RDMA)
 export LIBRARY_PATH := $(RDMA_DIR):$(CUDA_HOME)/lib64$(if $(LIBRARY_PATH),:$(LIBRARY_PATH))
-app tools test probe: $(RDMA_DIR)/libh3rdma.a
+app tools test probe lead lead-test: $(RDMA_DIR)/libh3rdma.a
 
 # The test runner can launch a binary without the build environment. Link
 # the bridge into the executable and leave only the system verbs dependency.

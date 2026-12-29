@@ -14,3 +14,5 @@ sed '/linux: Link/d;s/macos: Link/common: Link/' h3rdma/package.blood > "$work/h
 } > "$work/h3rdma/bridge.c"
 cp h3rdma/tests/mesh.blood.in "$work/h3/src/mesh_fixture.blood"
 (cd "$work" && "$blood" --db "$work/db" test h3 -k 'RDMA mesh' --timeout 45)
+cp h3rdma/tests/canvas.blood.in "$work/h3net/src/canvas_fixture.blood"
+(cd "$work" && "$blood" --db "$work/db" test h3net -k 'RDMA canvas' --timeout 45)

@@ -358,8 +358,10 @@ priv fn put_canvas(mut b: std.bytes.Bytes, value: Canvas) fails { std.Malformed 
 }
 
 priv fn read_canvas(mut r: std.bytes.Reader) -> Canvas fails { std.Malformed } {
+    let chunk = read64(mut r)?
+    if chunk > 0xffffffff { fail std.Malformed { at: r.pos() - 8 } }
     Canvas {
-        chunk: (read64(mut r)? & 0xffffffff).to_u32(),
+        chunk: chunk.to_u32(),
         bytes: read64(mut r)?,
         remote_address: read64(mut r)?,
         remote_keys: read_keys(mut r)?,

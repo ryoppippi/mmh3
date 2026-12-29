@@ -30,8 +30,26 @@ pair exchanges two TCP barriers per phase, one before consuming the
 received bytes and another before reusing that memory.
 
 `worker --transport socket` disables the offers. The leader can run on a
-machine without RDMA. Leader-to-worker requests and replies, including
-video output, use TCP in both modes.
+machine without RDMA. If a leader offers addresses in its greeting, an
+automatic worker can establish a separate link for this connection.
+The reply advertises only a completed connection with matching path counts.
+
+The leader writes a bandwidth probe into the worker's registered memory
+and reads decoded video chunks from it. Both operations use the byte count
+in the descriptor. The worker keeps this memory until the leader sends an
+empty Release message. Sending the descriptor and receiving the complete
+release header share a 60-second deadline, twice the transfer timeout.
+An empty chunk always travels inline. The worker reuses the registration for smaller requests and
+replaces it before larger ones. A registration failure sends the chunk
+inline or reports the failed probe. Other replies, including whole video
+frames and audio, still use TCP.
+
+The Blood command `worker --probe HOST:PORT` offers ports in auto mode. It
+reports either a one-way RDMA write after one warm-up or a TCP round trip.
+A probe includes the socket request and response. The two rates measure
+different work. The library also supports chunk reads through
+[`BulkWorker`](../h3net/README.md). The generation command requests whole
+frames and does not negotiate a chunk link.
 
 ## Hardware-free tests
 
@@ -52,7 +70,9 @@ The make target also builds an isolated copy with simulated registered
 buffers. Two or three concurrent ranks exchange uneven token and head
 ranges over real loopback sockets and the memory fixture. This covers
 symmetric, asymmetric and mixed offers, bad regions, connection failures,
-partial registration and failed writes. Two machines with RDMA hardware
+partial registration and failed writes. A separate leader exercises probes,
+resizing, inline fallback, early disconnects and the release handshake.
+Two machines with RDMA hardware
 are still needed to verify actual DMA and measure throughput.
 
 ## Building the shared library separately

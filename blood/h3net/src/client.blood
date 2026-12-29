@@ -20,7 +20,13 @@ pub struct Reply<T> {
 }
 
 pub fn connect(address: std.sys.SocketAddr, hello: h3wire.Hello, limit: u64) -> Worker needs { std.sys.Net, Requests } fails { std.sys.IoError, std.Malformed, Remote } {
-    check(limit > 0 && limit <= BODY_LIMIT && hello.protocol == h3wire.PROTOCOL && hello.rdma.len() == 0)?
+    check(hello.rdma.is_empty())?
+    greet(address,hello,limit)?
+}
+
+fn greet(address: std.sys.SocketAddr, hello: h3wire.Hello, limit: u64) -> Worker
+    needs { std.sys.Net, Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(limit > 0 && limit <= BODY_LIMIT && hello.protocol == h3wire.PROTOCOL)?
     let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 10, nsec: 0 }))?
     errdefer std.sys.Net.close(move fd) ?? ()
     std.sys.Net.set_nonblocking(fd,true)?
@@ -29,6 +35,8 @@ pub fn connect(address: std.sys.SocketAddr, hello: h3wire.Hello, limit: u64) -> 
     let reply = h3wire.decode_welcome(body)?
     check(reply.position == body.len() && reply.value.protocol == h3wire.PROTOCOL)?
     check((reply.value.transports & h3wire.TRANSPORT_TCP) != 0 && hello.device < reply.value.devices)?
+    check(reply.value.rdma.is_empty() || (!hello.rdma.is_empty() &&
+        (reply.value.transports & h3wire.TRANSPORT_RDMA) != 0 && reply.value.rdma.len() == hello.rdma.len()))?
     Worker { fd, address, welcome: reply.value, request: 1, limit, phase: .Idle, step_bytes: 0 }
 }
 
@@ -94,13 +102,25 @@ pub fn decode_audio(mut w: Worker, request: h3wire.DecodeAudio, latent: [u8]) ->
 }
 
 pub fn decode_video(mut w: Worker, request: h3wire.DecodeVideo, latent: [u8]) -> Reply<h3wire.Canvas> needs { Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    let reply = request_chunk(mut w,request,latent)?
+    check(reply.value.remote_keys.is_empty())?
+    move reply
+}
+
+fn request_chunk(mut w: Worker, request: h3wire.DecodeVideo, latent: [u8]) -> Reply<h3wire.Canvas>
+    needs { Requests } fails { std.sys.IoError, std.Malformed, Remote } {
     check(!request.hand_over && latent.len() == floats(h3wire.elements(request.shape)?)?)?
     let limit = w.limit
     let body = call(mut w, .DecodeVideo, h3wire.encode_decode_video(request)?, latent, .Canvas, limit)?
+    w.phase = .Broken
     let decoded = h3wire.decode_canvas(body)?
     check(decoded.value.chunk == request.chunk && decoded.value.handed == 0)?
-    check(decoded.value.remote_address == 0 && decoded.value.remote_keys.len() == 0)?
-    check(body.len() - decoded.position == decoded.value.bytes)?
+    if decoded.value.remote_keys.is_empty() {
+        check(decoded.value.remote_address == 0 && body.len() - decoded.position == decoded.value.bytes)?
+        w.phase = .Idle
+    } else {
+        check(decoded.position == body.len() && decoded.value.bytes > 0 && decoded.value.bytes <= limit)?
+    }
     Reply { value: decoded.value, body, position: decoded.position }
 }
 

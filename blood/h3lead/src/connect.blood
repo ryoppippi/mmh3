@@ -17,21 +17,26 @@ pub fn endpoint(value: str) -> std.sys.SocketAddr needs { std.sys.Dns } fails { 
     std.sys.SocketAddr.from_ip(found,port)
 }
 
-pub fn connect_worker(value: str, token: str, consistent: bool, slot: u32) -> h3net.Worker
-    needs { std.sys.Dns, h3net.Requests, std.sys.Net } fails { std.sys.IoError, std.Malformed, h3net.Remote, h3graph.Problem } {
-    let hello = h3wire.Hello { leader: "mmh3-blood", token: token.clone(), rdma: [], protocol: h3wire.PROTOCOL, consistent, device: slot }
-    h3net.connect(endpoint(value)?, hello, h3net.BODY_LIMIT)?
+priv fn greeting(token: str, consistent: bool, slot: u32) -> h3wire.Hello {
+    h3wire.Hello { leader: "mmh3-blood", token: token.clone(), rdma: [], protocol: h3wire.PROTOCOL, consistent, device: slot }
 }
 
-pub fn probe_worker(value: str, token: str)
-    needs { std.sys.Dns, h3net.Requests, std.sys.Net, std.sys.Clock, std.sys.Stdio }
+pub fn connect_worker(value: str, token: str, consistent: bool, slot: u32) -> h3net.Worker
+    needs { std.sys.Dns, h3net.Requests, std.sys.Net } fails { std.sys.IoError, std.Malformed, h3net.Remote, h3graph.Problem } {
+    h3net.connect(endpoint(value)?,greeting(token,consistent,slot),h3net.BODY_LIMIT)?
+}
+
+pub fn probe_worker(value: str, token: str, automatic: bool)
+    needs { h3rdma.Native, std.sys.Dns, h3net.Requests, std.sys.Net, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, h3net.Remote, h3graph.Problem } {
-    let w = connect_worker(value,token,false,0)?
-    defer h3net.disconnect(move w)?
-    let ping = h3net.ping(mut w)?
-    let speed = h3net.bandwidth(mut w,4194304)?
-    std.sys.Stdio.write_out("$value ${w.welcome.device} capabilities ${w.welcome.capabilities}, ping $ping ns, $speed GB/s\n")?
-    for f in w.welcome.checkpoints { std.sys.Stdio.write_out("${f.role} ${f.digest}\n")? }
+    let client = h3net.BulkWorker.connect(endpoint(value)?,greeting(token,false,0),h3net.BODY_LIMIT,automatic)?
+    defer h3net.BulkWorker.close(move client) ?? ()
+    let ping = h3net.ping(mut client.worker)?
+    let transport = if client.registered() { "RDMA write" } else { "TCP round trip" }
+    if client.registered() { let _ = client.bandwidth(4194304)? }
+    let speed = client.bandwidth(4194304)?
+    std.sys.Stdio.write_out("$value ${client.worker.welcome.device} capabilities ${client.worker.welcome.capabilities}, ping $ping ns, $speed GB/s ($transport)\n")?
+    for f in client.worker.welcome.checkpoints { std.sys.Stdio.write_out("${f.role} ${f.digest}\n")? }
 }
 
 test "worker addresses preserve explicit ports and local defaults" {

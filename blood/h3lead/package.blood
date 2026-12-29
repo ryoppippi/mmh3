@@ -7,7 +7,8 @@ Package {
         Dep { name: "h3file" }
         Dep { name: "h3graph" }
         Dep { name: "h3layout" }
-        Dep { name: "h3net" }
+        Dep { name: "h3net", allow_ffi: true }
+        Dep { name: "h3rdma", allow_ffi: true }
         Dep { name: "h3shard" }
         Dep { name: "h3wire" }
         Dep { name: "h3numeric", allow_ffi: true }
