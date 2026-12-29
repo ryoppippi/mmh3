@@ -25,7 +25,7 @@ test "interleaved MRoPE returns to time at frequency sixty" {
     assert a[61] == 3.0 / theta.pow(61.0 / 64.0)
 }
 
-test "capture precedes picture feature injection" {
+priv fn text_fixture() -> h3graph.Graph {
     let g = h3graph.Graph.new()
     g.tensors.insert("embed_tokens.weight", h3graph.Tensor { shape: [2, 128], dtype: "BF16", bytes: 512, offset: 0 })
     for name in ["input_layernorm", "post_attention_layernorm", "self_attn.q_norm", "self_attn.k_norm"] {
@@ -34,6 +34,11 @@ test "capture precedes picture feature injection" {
     for name in ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"] {
         g.tensors.insert("layers.0.${name}.weight", h3graph.Tensor { shape: [128, 128], dtype: "F32", bytes: 65536, offset: 0 })
     }
+    move g
+}
+
+test "capture precedes picture feature injection" {
+    let g = text_fixture()
     let merged = g.input("merged", 1, 128)?
     let feature = g.input("feature", 1, 128)?
     let picture = Picture { start: 1, merged, deepstack: [feature] }
@@ -76,4 +81,66 @@ test "FP32 vision attention forms a separate score matrix for each patch head" {
         }
     }
     assert products == 4 && scores == 2
+}
+
+priv fn prefix_fixture(layers: u64) -> h3graph.Graph {
+    let g = h3graph.Graph.new()
+    g.tensors.insert("embed_tokens.weight", h3graph.Tensor { shape: [2,256], dtype: "BF16", bytes: 1024, offset: 0 })
+    for layer in 0..layers {
+        for part in ["input_layernorm","post_attention_layernorm","self_attn.q_norm","self_attn.k_norm"] {
+            let n: u64 = if part.starts_with("self_attn.") { 128 } else { 256 }
+            g.tensors.insert("layers.${layer}.${part}.weight", h3graph.Tensor { shape: [n], dtype: "F32", bytes: n*4, offset: 0 })
+        }
+        for part in ["self_attn.q_proj","self_attn.k_proj","self_attn.v_proj","self_attn.o_proj","mlp.gate_proj","mlp.up_proj","mlp.down_proj"] {
+            let name = "layers.${layer}.${part}"
+            g.tensors.insert("${name}.weight", h3graph.Tensor { shape: [256,256], dtype: "I8", bytes: 65536, offset: 0 })
+            g.tensors.insert("${name}.weight_scale", h3graph.Tensor { shape: [256], dtype: "F32", bytes: 1024, offset: 0 })
+        }
+    }
+    move g
+}
+
+test "a floating point projection anywhere in the text stack excludes a prefix" {
+    let g = prefix_fixture(2)
+    assert prefix_bytes(g, 3, 4)? is .Some(_)
+    for dtype in ["BF16", "F16", "F32"] {
+        g.tensors.insert("layers.1.mlp.down_proj.weight", h3graph.Tensor { shape: [256,256], dtype: dtype.clone(), bytes: 131072, offset: 0 })
+        assert prefix_bytes(g, 3, 4)? is .None
+    }
+}
+
+test "prefix budget includes FP32 states but returns only packed bytes" {
+    let g = prefix_fixture(1)
+    assert (prefix_bytes(g, 131072, 131073)? ?? 0) == 134217728
+    assert prefix_bytes(g, 131073, 131073)? is .None
+    assert prefix_bytes(g, std.u64.MAX, std.u64.MAX)? is .None
+    assert prefix_bytes(g, 4, 3)? is .None
+    assert prefix_bytes(g, 3, 8388608)? is .None
+    assert prefix_bytes(g, 0, 1)? is .None
+}
+
+test "picture prefix saves full context and resumes at the supplied absolute position" {
+    let g = prefix_fixture(1)
+    let merged = g.input("merged", 1, 256)?
+    let feature = g.input("feature", 1, 256)?
+    let pic = Picture { start: 1, merged, deepstack: [feature] }
+    let p = Position { time: 17, height: 18, width: 19 }
+    let (context, store) = save_prefix(mut g, [0, 1, 0, 1], [p, p, p, p], [move pic], 3)?
+    assert context.rows == 4 && store.bytes == 4608 && store.len() == 1152 && g.last[store.index()] == g.ops.len()
+    let plan = g.schedule([context, store])?
+    assert !plan.scratch[store.index()]
+    let suffix = prefix_fixture(1)
+    let (out, input) = resume_prefix(mut suffix, [1], [p], 3)?
+    assert out.rows == 1 && out.cols == 256 && input.bytes == store.bytes && input.len() == store.len()
+    let bound = false
+    let absolute = false
+    for op in suffix.ops {
+        if op is .Bind { buf, source } {
+            if source is .Input(key) { bound = key == "picture_prefix" && buf == input }
+            if source is .Floats(values) {
+                if buf.cols == 64 { absolute = values[0] == 17.0 }
+            }
+        }
+    }
+    assert bound && absolute
 }

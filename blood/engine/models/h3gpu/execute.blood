@@ -79,7 +79,9 @@ priv fn launch(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan
     for i in 0..g.ops.len() {
         match g.ops[i] {
             .Bind { buf, source } => {
-                if source is .Checkpoint { file, offset, key } {
+                if borrowed[buf.index()] {
+                    if !(source is .Input(_)) { fail h3graph.Problem { message: "expected a borrowed input" } }
+                } else if source is .Checkpoint { file, offset, key } {
                     let previous = cache.reads
                     let (h, kept) = cache.weight(d, files, file, offset, buf.bytes, key, mut ahead, i, reclaim)?
                     if overlap && buf.bytes > READ_CHUNK && cache.reads != previous {
@@ -133,11 +135,15 @@ fn execute(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan: h3
     d.sync()?
     let result = Vec.with_capacity<Vec<f32>>(outputs.len())
     for b in outputs {
-        let data = Vec.filled<f32>(b.len(), 0.0)
-        if Gpu.read(handles[b.index()], mut data, b.bytes) != 0 { fail h3graph.Problem { message: "device read failed" } }
-        result.push(move data)
+        result.push(read_floats(handles,b)?)
     }
     result
+}
+
+fn read_floats(handles: [u64], b: h3graph.Buffer) -> Vec<f32> needs { Gpu } fails { h3graph.Problem } {
+    let data = Vec.filled<f32>(b.len(), 0.0)
+    if Gpu.read(handles[b.index()], mut data, b.bytes) != 0 { fail h3graph.Problem { message: "device read failed" } }
+    data
 }
 
 pub linear struct Output { priv raw: u64, priv ctx: u64, bytes: u64 }
@@ -147,6 +153,109 @@ pub fn Output.handle(output: Output) -> u64 { output.raw }
 pub fn Output.close(move output: Output) needs { Gpu } {
     let Output { raw,ctx,.. } = move output
     Gpu.release(ctx,raw)
+}
+
+priv fn check_storage(g: h3graph.Graph, out: h3graph.Buffer, storage: h3graph.Buffer, reuse: bool) fails { h3graph.Problem } {
+    let result = false
+    let found = false
+    for op in g.ops {
+        if op is .Bind { buf, source } {
+            if buf == out { result = true }
+            if buf == storage { found = if reuse { source is .Input(_) } else { source is .Empty } }
+        }
+    }
+    if !found || !result || out.index() == storage.index() {
+        fail h3graph.Problem { message: "invalid retained graph binding" }
+    }
+}
+
+priv fn retention_room(plan: h3graph.Schedule, memory: [u64; 2], borrowed: u64, budget: u64) -> Option<u64> {
+    let live = h3graph.working_set(memory[0],memory[1],borrowed,budget)
+    if plan.peak > live { return .None }
+    .Some(live-plan.peak)
+}
+
+/// Read one result and keep the other on the device. A subsequent graph borrows
+/// that allocation as an input, with the same owner even if a dispatch fails.
+/// The caller can use a smaller graph if either the estimate or an allocation fails.
+pub fn Device.try_retaining(d: Device, files: Files, g: h3graph.Graph, out: h3graph.Buffer,
+    storage: h3graph.Buffer, mut kept: Option<Output>) -> Option<Vec<f32>>
+    needs { Gpu, Reader } fails { h3graph.Problem } {
+    check_storage(g,out,storage,kept.is_some())?
+    let plan = g.schedule([out,storage])?
+    let slot = storage.index()
+    let handles = Vec.filled<u64>(g.last.len(),0)
+    let borrowed = Vec.filled<bool>(g.last.len(),false)
+    defer clear(d,handles,borrowed)
+    if kept is .Some(saved) {
+        if saved.raw == 0 || saved.ctx != d.ctx || saved.bytes != storage.bytes {
+            fail h3graph.Problem { message: "retained input belongs to a different device or shape" }
+        }
+        handles[slot] = saved.raw
+        borrowed[slot] = true
+    }
+    let memory = d.memory() ?? return .None
+    let held = if borrowed[slot] { storage.bytes } else { 0 }
+    let .Some(limit) = retention_room(plan,memory,held,d.budget) else { return .None }
+    let cache = Cache { buffers: Map.new(), limit }
+    let exhausted = false
+    let result = provide { Collective.Local } {
+        try launch(d,files,mut cache,g,plan,Map.new(),mut handles,mut borrowed,{ => exhausted = true; false })
+    }
+    d.sync()?
+    if !retention_completed(move result,exhausted)? { return .None }
+    let data = read_floats(handles,out)?
+    if !borrowed[slot] {
+        let saved = Output { raw: handles[slot], ctx: d.ctx, bytes: storage.bytes }
+        handles[slot] = 0
+        if move std.mem.replace(mut kept,.Some(move saved)) is .Some(old) { Output.close(move old) }
+    }
+    .Some(move data)
+}
+
+// Only a failed allocation calls the reclaim hook. A read or dispatch
+// failure must reach the caller even if the smaller graph would fit.
+priv fn retention_completed(move result: Result<(),h3graph.Problem>, exhausted: bool) -> bool fails { h3graph.Problem } {
+    if result.is_err() && exhausted { return false }
+    result?
+    true
+}
+
+test "a device allocation miss can fall back but a dispatch error cannot" {
+    let exhausted = false
+    let handle = allocate({ => 0u64 },{ => exhausted = true; false })
+    assert handle == 0 && exhausted
+    let failure = h3graph.Problem { message: "failed" }
+    assert !retention_completed(.Err(failure.clone()),exhausted)?
+    assert (try retention_completed(.Err(move failure),false)).is_err()
+    assert retention_completed(.Ok(()),false)?
+}
+
+test "only a borrowed allocation already counts towards the live graph" {
+    let g = h3graph.Graph.new()
+    let a = g.empty(1,16)?
+    let result = g.add(a,a)?
+    let plan = g.schedule([result,a])?
+    assert plan.peak == 128
+    assert retention_room(plan,[256,140],0,0).is_none()
+    assert retention_room(plan,[256,140],64,0) == .Some(52)
+    assert retention_room(plan,[256,140],64,127).is_none()
+    assert retention_room(plan,[256,140],64,128) == .Some(0)
+    assert retention_room(plan,[256,193],64,0).is_none()
+    assert retention_room(plan,[0,0],0,0).is_none()
+}
+
+test "a saved output may return only in a separate graph input" {
+    let g = h3graph.Graph.new()
+    let a = g.empty(1,8)?
+    let b = g.empty(1,8)?
+    let c = g.input("prefix",1,8)?
+    check_storage(g,a,b,false)?
+    check_storage(g,a,c,true)?
+    assert (try check_storage(g,a,b,true)).is_err()
+    assert (try check_storage(g,a,c,false)).is_err()
+    assert (try check_storage(g,a,a,false)).is_err()
+    assert (try check_storage(g,a,c.reshape(2,4)?,true)).is_err()
 }
 
 pub fn Device.output(d: Device, files: Files, g: h3graph.Graph, out: h3graph.Buffer) -> Output

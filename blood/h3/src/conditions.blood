@@ -100,7 +100,9 @@ fn conditioning(d: h3gpu.Device, mut o: h3cli.Options, root: str) -> (h3layout.G
     let media = read_media(mut o)?
     let shape = h3lead.dimensions(o)?
     let conditions = h3lead.Conditions {}
-    let context = multimodal(d,o,root,media,mut conditions)?
+    let prefix: Option<PicturePrefix> = .None
+    defer close_prefix(move prefix)
+    let context = multimodal(d,o,root,media,mut conditions,.None,mut prefix)?
     encode_conditions(mut conditions,d,o,media)?
     (shape,move context,move conditions)
 }

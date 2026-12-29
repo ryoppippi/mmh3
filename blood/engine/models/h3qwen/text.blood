@@ -68,7 +68,7 @@ fn rotate(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, rope: h3graph.Buff
     g.rope(y.reshape(x.rows, x.cols)?, heads, rope)?
 }
 
-fn block(mut g: h3graph.Graph, x: h3graph.Buffer, rope: h3graph.Buffer, layer: u64, half: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+fn block(mut g: h3graph.Graph, x: h3graph.Buffer, rope: h3graph.Buffer, layer: u64, half: bool, prefix: Option<h3attn.Prefix>) -> h3graph.Buffer fails { h3graph.Problem } {
     let p = "layers.$layer"
     let a = "${p}.self_attn"
     let y = norm(mut g, x, "${p}.input_layernorm")?
@@ -77,7 +77,10 @@ fn block(mut g: h3graph.Graph, x: h3graph.Buffer, rope: h3graph.Buffer, layer: u
     let v = h3linear.linear(mut g, y, "${a}.v_proj")?
     q = rotate(mut g, q, "${a}.q_norm", rope)?
     k = rotate(mut g, k, "${a}.k_norm", rope)?
-    let attended = h3attn.attention(mut g, q, k, v, q.cols / 128, k.cols / 128, true, half)?
+    let attended = match prefix {
+        .Some(pass) => h3attn.prefix_attention(mut g, q, k, v, pass, layer)?
+        .None => h3attn.attention(mut g, q, k, v, q.cols / 128, k.cols / 128, true, half)?
+    }
     let projected = h3linear.linear(mut g, attended, "${a}.o_proj")?
     let hidden = g.add(x, projected)?
     let z = norm(mut g, hidden, "${p}.post_attention_layernorm")?
@@ -117,7 +120,10 @@ fn splice(mut g: h3graph.Graph, x: h3graph.Buffer, pictures: [Picture], layer: O
 }
 
 pub fn encode_prompt(mut g: h3graph.Graph, ids: [u32], positions: [Position], pictures: [Picture], capture: [u64], half: bool) -> Encoding fails { h3graph.Problem } {
-    if ids.len() != positions.len() { fail h3graph.Problem { message: "prompt position count mismatch" } }
+    encode_pass(mut g, ids, positions, pictures, capture, half, .None)?
+}
+
+priv fn layer_count(g: h3graph.Graph) -> u64 fails { h3graph.Problem } {
     let count: u64 = 0
     while g.has("layers.${count}.input_layernorm.weight") { count += 1 }
     if count == 0 { fail h3graph.Problem { message: "missing text layers" } }
@@ -128,12 +134,18 @@ pub fn encode_prompt(mut g: h3graph.Graph, ids: [u32], positions: [Position], pi
             if index >= count { fail h3graph.Problem { message: "missing text layer $count" } }
         }
     }
+    count
+}
+
+priv fn encode_pass(mut g: h3graph.Graph, ids: [u32], positions: [Position], pictures: [Picture], capture: [u64], half: bool, prefix: Option<h3attn.Prefix>) -> Encoding fails { h3graph.Problem } {
+    if ids.len() != positions.len() { fail h3graph.Problem { message: "prompt position count mismatch" } }
+    let count = layer_count(g)?
     let hidden = embed(mut g, ids)?
     hidden = splice(mut g, hidden, pictures, .None)?
     let rope = g.floats(ids.len(), 64, angles(positions))?
     let layers: Map<u64, h3graph.Buffer> = Map.new()
     for i in 0..count {
-        hidden = block(mut g, hidden, rope, i, half)?
+        hidden = block(mut g, hidden, rope, i, half, prefix)?
         for index in capture { if i == index { layers.insert(i, hidden) } }
         hidden = splice(mut g, hidden, pictures, .Some(i))?
     }
