@@ -95,9 +95,10 @@ after an address to assign any subset of `prompt,steps,video,audio`.
 
 The standalone leader can skip an unreachable machine when another one offers
 the same stage. A rejected handshake, an invalid reply or losing an advertised
-slot after the first connection stops the run. The GPU application requires all
-configured machines to answer. A connection and each direction of the handshake
-have separate ten-second limits. Subsequent messages have a 30-minute limit per
+slot after the first connection stops the run. The GPU application treats an
+unreachable machine as an error when it tries to contact it. Selection can stop
+as soon as a worker accepts a stage. A connection and each direction of the
+handshake have separate ten-second limits. Subsequent messages have a 30-minute limit per
 read or write, including the body. These limits cover the leader's sockets to
 workers. They do not cover DNS lookup or traffic between ranks.
 
