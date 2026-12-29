@@ -1,6 +1,6 @@
 # h3net
 
-Blood 0.0.25 TCP transport for mmh3 protocol 5. Include h3wire and h3net in the workspace and depend on both from the application. The socket effect in this release is `std.sys.Net`.
+Blood 0.0.25 transport for mmh3 protocol 5. Include h3wire, h3rdma and h3net in the workspace. A worker provides h3rdma.Native at its entry point. Allow FFI on the h3net and h3rdma dependencies and link the [platform bridge](../h3rdma/README.md). The socket effect in this release is `std.sys.Net`.
 
 ## Leader
 
@@ -19,6 +19,16 @@ let gb_per_second = h3net.bandwidth(mut worker, 4194304)?
 
 Choose a checkpoint from `worker.welcome.checkpoints` by role and digest. Check `worker.welcome.capabilities` before scheduling work. `prepare(mut worker, checkpoint)?` sends a one-way DiT preload hint. `encode_text(mut worker, request)?` takes an EncodeText descriptor. `decode_audio`, `decode_video` and `decode_whole` also take a final latent byte slice. Use DecodeVideo for both video calls with hand_over false. For a reply `r`, read `r.value` and borrow `r.body[r.position..]`. Tensors use little-endian f32, canvases carry opaque bytes and whole video uses planar YUV420.
 
+For registered chunk reads and bandwidth probes provide `h3rdma.Native` as well.
+Connect with `let client = h3net.BulkWorker.connect(address, move hello, 268435456, true)?`
+and close with `defer h3net.BulkWorker.close(move client) ?? ()`. The last
+argument enables discovery. Use `false` to keep the connection on TCP.
+Check `client.registered()` after the handshake. Call `client.bandwidth(size)?`
+or `client.decode_video(request, latent)?` and read the reply at its
+reported position, including when an individual chunk arrives inline.
+Close the connection on any transfer error. See the
+[trusted network requirements](../h3rdma/README.md) before enabling discovery.
+
 ## Worker
 
 Provide a connection-local layer implementing [Model](src/server.blood). The package supplies no default model. The private test layer and a complete executable client example live in [loopback.blood](src/loopback.blood).
@@ -26,12 +36,12 @@ Provide a connection-local layer implementing [Model](src/server.blood). The pac
 ```blood
 let listener = h3net.listen(address)?
 defer std.sys.Net.close(move listener)?
-provide { MyModel } {
+provide { h3rdma.Native, MyModel } {
     h3net.serve_one(listener, token, 268435456)?
 }
 ```
 
-For a single resident model, provide `std.tasks.PoolTasks` and call `serve_many(listener, token, limit)?`. Six socket handlers share one dispatcher. Every model callback runs on the calling thread. Each handler waits for its own reply before reading another request. Budget for up to six simultaneous bodies and owned copies of model inputs. Extra clients wait for a free handler. The caller retains the listener. Cancelling the scope or an accept failure stops the server. Individual protocol and socket errors close only the affected connection.
+For a single resident model, provide `std.tasks.PoolTasks` and call `serve_many(listener, token, limit)?`. Six socket handlers share one dispatcher. Every model callback runs on the calling thread. Each handler waits for its own reply before reading another request. Budget for up to six simultaneous bodies and owned copies of model inputs. The accept loop closes excess connections. The caller retains the listener. Cancelling the scope or an accept failure stops the server. Individual protocol and socket errors close only the affected connection.
 
 To expire cached state between requests, call `serve_resident(listener, token, limit, idle_ns)?` with a `Residency` layer. Supply a monotonic nanosecond clock in `now()`. The dispatcher calls `unload()` once on its own thread after the configured quiet period. A zero interval disables expiry. Successful inference calls and shard operations reset the interval. Handshakes, checkpoint hints, failed calls, pings and bandwidth probes leave it unchanged. While a shard session is open, expiry is suspended until the owning connection closes the session or disconnects.
 
@@ -39,7 +49,7 @@ Use a model whose selection remains valid across clients. Calls from different c
 
 For independent models, accept in the application and call `serve(fd, token, limit)?` in each handler with its own model layer. The handler owns and closes the accepted descriptor. Handle per-connection failures at that boundary. `serve_one` accepts and closes one connection itself.
 
-- `select` runs after token and protocol checks. Bind the requested slot, apply consistent mode and return its real Welcome with TCP only and empty RDMA addresses. Reject unavailable slots. Return only safe public messages in Remote errors.
+- `select` runs after token and protocol checks. Bind the requested slot, apply consistent mode and return its Welcome with TCP and empty addresses. Include TRANSPORT_RDMA to allow the handler to pair with the leader. The socket handler owns the link and registration for its connection and advertises the bit only after pairing. Reject unavailable slots. Return only safe public messages in Remote errors.
 - `prepare` handles best-effort preloading. The inference callbacks must check authorised checkpoint identities and model-specific dimensions, tile settings, device capacity and output budgets before allocating. Return descriptor and bytes in Output, or just bytes for a canvas.
 - `open` receives context floats, modality bytes and condition floats in wire order. Return `h3wire.SessionReady` with the peer listener port and every region this rank receives into, or port zero and no regions for a single rank. Each region names this rank as its owner, address zero and no keys. The server refuses any other offer. Clean up partial acquisitions on failure. After successful open, `close` runs on normal close, disconnect or failure. `join` receives the leader's table. `step` takes video then audio latents and returns velocity rows with video then audio floats.
 

@@ -29,6 +29,14 @@ test "header layout, kind codes and allocation limit" {
     assert (try decode_header(bytes, 256)).is_err()
 }
 
+test "a wide chunk number cannot alias another canvas" {
+    let c = Canvas { chunk: 0xffffffff, bytes: 4, remote_address: 0, remote_keys: [], handed: 0 }
+    let wire = encode_canvas(c)?
+    assert decode_canvas(wire)?.value.chunk == c.chunk
+    wire[4] = 1
+    assert (try decode_canvas(wire)).is_err()
+}
+
 test "reject impossible lengths, invalid UTF-8 and excess paths" {
     let huge: Vec<u8> = [255, 255, 255, 255]
     assert (try decode_checkpoint(huge)).is_err()

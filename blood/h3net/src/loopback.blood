@@ -30,7 +30,7 @@ priv layer Fixture(closes: std.sync.Channel<bool>, card: u32, cards: u32): Model
         if device != card || !consistent { fail Remote { message: "invalid selection" } }
         h3wire.Welcome {
             backend: h3wire.BACKEND_METAL, device: "fixture", memory_bytes: 0,
-            capabilities: 15, transports: h3wire.TRANSPORT_TCP, speed: .None,
+            capabilities: 15, transports: h3wire.TRANSPORT_TCP | h3wire.TRANSPORT_RDMA, speed: .None,
             checkpoints: [fixture_checkpoint()], rdma: [], protocol: h3wire.PROTOCOL,
             devices: cards, card, process: 0,
         }
@@ -45,6 +45,7 @@ priv layer Fixture(closes: std.sync.Channel<bool>, card: u32, cards: u32): Model
         Output { value: h3wire.Samples { shape: [1] }, payload: [0, 0, 0, 64] }
     }
     fn decode_video(request: h3wire.DecodeVideo, latent: [u8]) -> Vec<u8> {
+        if request.chunk == 8 { return [1,2,3,4,5,6,7] }
         assert request.chunk == 7 && latent[3] == 63
         [7, 8, 9]
     }
@@ -145,7 +146,7 @@ test "TCP leader and worker" {
             let client = fork { let ok: Option<()> = try exercise(address); ok.is_some() }
             let closes = std.sync.Channel.new<bool>(1)
             defer std.sync.Channel.release(move closes)
-            provide { Fixture(closes,0,1) } {
+            provide { h3rdma.Native, Fixture(closes,0,1) } {
                 let served: Option<()> = try serve_one(listener, "test", 16777216)
                 assert served.is_some()
             }
@@ -266,7 +267,7 @@ test "a mismatched write leaves the destination and payload untouched" {
 test "TCP refuses wrong token, wrong protocol and unauthenticated ping" {
     let closes = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move closes)
-    provide { std.sys.Host, Fixture(closes,0,1) } {
+    provide { h3rdma.Native, std.sys.Host, Fixture(closes,0,1) } {
         let listener = listen(local(0))?
         defer std.sys.Net.close(move listener)?
         for i in 0..3 {
@@ -469,7 +470,7 @@ test "TCP multiplexes idle clients and closes only the owning session" {
                 let ok: Option<()> = try multiplex(address, cancel, closes)
                 ok.is_some()
             }
-            provide { Fixture(closes,0,1) } {
+            provide { h3rdma.Native, Fixture(closes,0,1) } {
                 let served: Option<()> = try serve_many(listener, "test", 16777216)
                 assert served.is_none()
             }
@@ -782,7 +783,7 @@ priv fn slots_in_use(address: std.sys.SocketAddr, cancel: std.tasks.CancelToken)
 }
 
 test "a full worker declines more clients and cancels both active slots" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Timed(HANDSHAKE_NS,OPERATION_NS) } {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, Timed(HANDSHAKE_NS,OPERATION_NS) } {
         let listener = listen(local(0))?
         defer std.sys.Net.close_quiet(move listener)
         let address = local(std.sys.Net.local_port(listener)?)
@@ -815,7 +816,7 @@ test "a full worker declines more clients and cancels both active slots" {
 }
 
 test "rejecting a dispatch limit wakes every slot" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Timed(HANDSHAKE_NS,OPERATION_NS) } {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, Timed(HANDSHAKE_NS,OPERATION_NS) } {
         let listener = listen(local(0))?
         defer std.sys.Net.close_quiet(move listener)
         let d = Dispatchers.new(2)

@@ -135,7 +135,7 @@ fn check_owner(owner: u64, slot: u64) fails { Remote } {
 }
 
 fn handle(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel<Call>, free: std.sync.Channel<u64>)
-    needs { std.sys.Net } fails { std.sys.IoError } {
+    needs { h3rdma.Native, std.sys.Net } fails { std.sys.IoError } {
     while true {
         let fd = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move fd)
@@ -147,7 +147,7 @@ fn handle(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel<C
 
 pub const CONNECTIONS: u64 = 6
 
-fn handlers(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel<Call>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+fn handlers(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel<Call>) needs { h3rdma.Native, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     defer std.sync.Channel.close(queue)
     let free = std.sync.Channel.new<u64>(CONNECTIONS)
     defer std.sync.Channel.release(move free)
@@ -165,7 +165,7 @@ fn handlers(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel
 
 // This group has one accept loop per connection slot.
 fn accept_group(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel<Call>, free: std.sync.Channel<u64>)
-    needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    needs { h3rdma.Native, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     race {
         handle(listener,token,limit,queue,free)?,
         handle(listener,token,limit,queue,free)?,
@@ -227,13 +227,13 @@ fn stop_calls(queue: std.sync.Channel<Call>) {
     while queue.try_recv() is .Ok(call) { abandon(move call) }
 }
 
-pub fn serve_many(listener: std.os.Fd, token: str, limit: u64) needs { std.sys.Net, std.tasks.Tasks, Model } fails { std.sys.IoError, std.Malformed } {
+pub fn serve_many(listener: std.os.Fd, token: str, limit: u64) needs { h3rdma.Native, std.sys.Net, std.tasks.Tasks, Model } fails { std.sys.IoError, std.Malformed } {
     provide { Transient } { serve_resident(listener,token,limit,0)? }
 }
 
 /// Unloads on the dispatch thread once per idle period. Zero disables expiry.
 pub fn serve_resident(listener: std.os.Fd, token: str, limit: u64, idle_ns: u64)
-    needs { std.sys.Net, std.tasks.Tasks, Model, Residency } fails { std.sys.IoError, std.Malformed } {
+    needs { h3rdma.Native, std.sys.Net, std.tasks.Tasks, Model, Residency } fails { std.sys.IoError, std.Malformed } {
     check(limit > 0 && limit <= BODY_LIMIT)?
     let queue = std.sync.Channel.new<Call>(CONNECTIONS)
     defer std.sync.Channel.close_drain(move queue) { move call => abandon(move call) }
@@ -292,7 +292,7 @@ fn route_calls(d: Dispatchers, incoming: std.sync.Channel<Call>) {
 }
 
 pub fn Dispatchers.listen(d: Dispatchers, listener: std.os.Fd, token: str, limit: u64)
-    needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    needs { h3rdma.Native, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     defer { for i in 0..d.queues.len_linear() { std.sync.Channel.close(d.queues[i]) } }
     check(limit > 0 && limit <= BODY_LIMIT)?
     let incoming = std.sync.Channel.new<Call>(CONNECTIONS)

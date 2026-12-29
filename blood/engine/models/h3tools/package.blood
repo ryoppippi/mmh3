@@ -4,7 +4,7 @@ Package {
     ffi: Ffi { symbols: ["exit"] }
     deps: [
         Dep { name: "h3lead" }
-        Dep { name: "h3net" }
+        Dep { name: "h3net", allow_ffi: true }
         Dep { name: "h3", allow_ffi: true }
         Dep { name: "h3gpu", allow_ffi: true }
         Dep { name: "h3file" }

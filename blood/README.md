@@ -147,11 +147,13 @@ own buffers. For the same total allowance in Rust, use `--devices 0,0 --vram-bud
 Rust divides the process budget when planning shared diffusion steps.
 
 On Linux, `make -C blood app RDMA=verbs` builds a worker that can use RoCE
-between diffusion ranks. This requires the libibverbs development files.
+between diffusion ranks and for video chunks requested by a leader with a
+compatible port. This requires the libibverbs development files.
 The default build and macOS use sockets. With the verbs build, the default
 `worker --transport auto` tries registered memory when both peers offer a link.
-Use `--transport socket` to skip device discovery. The leader connection and
-rank barriers always use TCP. See [rank transport](h3rdma/README.md) for
+The same setting on `worker --probe HOST:PORT` selects the bandwidth test.
+Use `--transport socket` to skip device discovery. Control messages and
+rank barriers always use TCP. See [worker transport](h3rdma/README.md) for
 network assumptions and tests.
 
 A worker with INT8 tensor operations and a diffusion checkpoint directory reports product

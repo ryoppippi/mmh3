@@ -29,7 +29,7 @@ fn worker_cli(root: str, args: [str])
     let transport = m.get("--transport") ?? "auto"
     if transport != "auto" && transport != "socket" { fail h3graph.Problem { message: "expected auto or socket transport" } }
     std.sys.Process.ignore_sigpipe()
-    if m.lookup("--probe") is .Some(peer) { h3lead.probe_worker(peer,token)?; return }
+    if m.lookup("--probe") is .Some(peer) { h3lead.probe_worker(peer,token,transport == "auto")?; return }
     let ids = worker_cards(m.lookup("--devices"),h3gpu.Gpu.count())?
     let models = m.get("--models") ?? (std.sys.Env.var("MMH3_MODELS") ?? "")
     if models.is_empty() { fail h3graph.Problem { message: "expected --models or MMH3_MODELS" } }
