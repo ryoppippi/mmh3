@@ -16,13 +16,14 @@ linear struct ActiveStep {
 }
 
 linear struct StepState {
+    auto_transport: bool = false
     media: MediaCache
     session: Option<ActiveStep> = .None
     model: Option<ResidentModel> = .None
     prompt: PromptCache<WorkerPrompt> = PromptCache<WorkerPrompt> {}
 }
 
-fn dispose_session(move session: Option<ActiveStep>) needs { std.sys.Net } {
+fn dispose_session(move session: Option<ActiveStep>) needs { h3rdma.Native, std.sys.Net } {
     if move session is .Some(s) {
         let ActiveStep { mesh, .. } = move s
         close_mesh(move mesh)
@@ -43,7 +44,7 @@ fn Denoiser.clear_request(mut dit: Denoiser) {
     dit.grid = h3sampler.Schedule { video: [], audio: [] }
 }
 
-fn StepState.finish(mut state: StepState) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk } {
+fn StepState.finish(mut state: StepState) needs { h3rdma.Native, std.sys.Net, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk } {
     let .Some(s) = state.session.take() else { return }
     defer dispose_session(.Some(move s))
     let .Some(m) = state.model.take() else { return }
@@ -57,14 +58,14 @@ fn StepState.finish(mut state: StepState) needs { std.sys.Net, std.sys.Fs, std.s
     close_model(mut state.media.weights,std.mem.replace(mut state.model,.Some(move m)))
 }
 
-fn StepState.close(move state: StepState) needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Net } {
+fn StepState.close(move state: StepState) needs { h3rdma.Native, h3gpu.Gpu, h3gpu.Disk, std.sys.Net } {
     let StepState { session, model, media, .. } = move state
     dispose_session(move session)
     close_model(mut media.weights,move model)
     MediaCache.close(move media)
 }
 
-fn release_sessions(move state: std.sync.Shared<std.sync.Mutex<StepState>>) needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Net } {
+fn release_sessions(move state: std.sync.Shared<std.sync.Mutex<StepState>>) needs { h3rdma.Native, h3gpu.Gpu, h3gpu.Disk, std.sys.Net } {
     std.sync.Shared.release_mutex_with(move state, { move s => StepState.close(move s) })
 }
 
@@ -129,8 +130,8 @@ fn worker_model(mut slot: Option<ResidentModel>, mut weights: h3gpu.Weights, o: 
     load_model(mut weights,o,move wanted)?
 }
 
-fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str, address: std.sys.SocketAddr, request: h3wire.OpenSession, data: [u8]) -> h3wire.SessionReady
-    needs { std.sys.Net, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3net.Remote } {
+fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str, address: std.sys.SocketAddr, process: u64, request: h3wire.OpenSession, data: [u8]) -> Vec<h3wire.PeerLink>
+    needs { h3rdma.Native, std.sys.Net, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3net.Remote } {
     if state.session.is_some() { fail invalid_work("worker already has an active session") }
     let stale = match state.model {
         .Some(m) => file_change(m.identity.files) != .Unchanged
@@ -165,22 +166,28 @@ fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str,
     }
     let mesh = open_mesh(shard,m.dit.model.width,token,address)?
     errdefer close_mesh(move mesh)
-    let offer = mesh_offer(mesh)?
+    let links = offer_links(mut mesh,state.auto_transport,process,request.processes)
     m.dit.conditions = move conditions
     let active = ActiveStep { mesh: move mesh, span: shard.own(), whole: shard.is_whole(), hits, reads, shape, layout: move layout,
         sparse: request.sparse, video_shift: request.shift_video, audio_shift: request.shift_audio, steps: request.steps }
     close_model(mut state.media.weights,std.mem.replace(mut state.model,.Some(move m)))
     dispose_session(std.mem.replace(mut state.session,.Some(move active)))
-    offer
+    links
 }
 
-fn join_session(mut held: StepState, table: h3wire.SessionTable) needs { std.sys.Net, std.sys.Dns, h3gpu.Gpu, h3gpu.Disk } fails { h3net.Remote } {
+fn connect_session(mut held: StepState, peers: [h3wire.PeerLink]) -> h3wire.SessionReady needs { h3rdma.Native, std.sys.Net } fails { h3net.Remote } {
+    let .Some(active) = held.session.take() else { fail invalid_work("no active session") }
+    defer dispose_session(std.mem.replace(mut held.session,.Some(move active)))
+    connect_mesh(mut active.mesh,peers)?
+}
+
+fn join_session(mut held: StepState, table: h3wire.SessionTable) needs { h3rdma.Native, std.sys.Net, std.sys.Dns, h3gpu.Gpu, h3gpu.Disk } fails { h3net.Remote } {
     let .Some(active) = held.session.take() else { fail invalid_work("no active session") }
     defer dispose_session(std.mem.replace(mut held.session,.Some(move active)))
     join_mesh(mut active.mesh,table)?
 }
 
-priv layer Peers(mesh: Mesh): h3gpu.Collective needs { std.sys.Net } {
+priv layer Peers(mesh: Mesh): h3gpu.Collective needs { h3rdma.Native, std.sys.Net } {
     fn gather(values: [u8], scales: [u8]) -> (Vec<u8>,Vec<u8>) fails { h3graph.Problem } {
         try { gather_rows(mesh,values,scales)? } catch {
             h3net.Remote { message } => fail h3graph.Problem { message }
@@ -194,7 +201,7 @@ priv layer Peers(mesh: Mesh): h3gpu.Collective needs { std.sys.Net } {
 }
 
 fn do_step(s: ActiveStep, mut m: ResidentModel, mut weights: h3gpu.Weights, d: h3gpu.Device, step: h3wire.StepShard, data: [u8]) -> h3net.Output<h3wire.VelocityPart>
-    needs { std.sys.Net, h3gpu.Gpu, h3gpu.Reader } fails { h3net.Remote } {
+    needs { h3rdma.Native, std.sys.Net, h3gpu.Gpu, h3gpu.Reader } fails { h3net.Remote } {
     if !step.sigma.is_finite() || step.sigma < 0.0 || step.sigma > 1.0 || step.step >= s.steps { fail invalid_work("out of range sampler step") }
     let split = 24*s.shape.latent_frames*(s.shape.height/16)*(s.shape.width/16)*4
     if data.len() != split + s.shape.audio_frames*64*4 { fail invalid_work("wrong number of latent bytes") }
@@ -221,7 +228,7 @@ fn do_step(s: ActiveStep, mut m: ResidentModel, mut weights: h3gpu.Weights, d: h
 }
 
 fn current_step(mut held: StepState, card: h3gpu.Device, request: h3wire.StepShard, latents: [u8])
-    -> h3net.Output<h3wire.VelocityPart> needs { std.sys.Net, std.sys.Fs, h3gpu.Gpu, h3gpu.Reader, h3gpu.Disk } fails { h3net.Remote } {
+    -> h3net.Output<h3wire.VelocityPart> needs { h3rdma.Native, std.sys.Net, std.sys.Fs, h3gpu.Gpu, h3gpu.Reader, h3gpu.Disk } fails { h3net.Remote } {
     let .Some(active) = held.session.take() else { fail invalid_work("no active session") }
     defer dispose_session(std.mem.replace(mut held.session,.Some(move active)))
     let .Some(m) = held.model.take() else { fail invalid_work("no active model") }

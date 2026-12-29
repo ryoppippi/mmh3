@@ -52,8 +52,12 @@ priv layer Fixture(closes: std.sync.Channel<bool>, card: u32, cards: u32): Model
         assert request.chunk == 7 && latent[3] == 63
         Output { value: h3wire.Frames { frames: 1, height: 2, width: 2 }, payload: [1, 2, 3, 4, 5, 6] }
     }
-    fn open(request: h3wire.OpenSession, context: [u8]) -> h3wire.SessionReady {
+    fn open(request: h3wire.OpenSession, context: [u8]) -> Vec<h3wire.PeerLink> {
         assert request.rank == 0 && context[4] == 1
+        []
+    }
+    fn connect(peers: [h3wire.PeerLink]) -> h3wire.SessionReady {
+        assert peers.is_empty()
         fixture_offer()
     }
     fn join(table: h3wire.SessionTable) fails { Remote } {
@@ -190,6 +194,28 @@ test "a planned write appends past one read chunk and stops before the next fram
     }
 }
 
+test "packed writes preserve wire offsets across registered rows" {
+    provide { std.sys.Host } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        let sender = std.sys.Net.connect(local(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close(move sender)?
+        let receiver = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move receiver)?
+        let wanted = h3wire.ShardWrite { to: 2, kind: 6, peer: 0, offset: 13, bytes: 2, last: 0 }
+        send_write(sender,wanted,[8,9],100)?
+        std.sys.Net.shutdown_write(sender)?
+        let out = std.bytes.Bytes.new()
+        out.push_bytes([5,6,7])
+        for skipped in [0u64,9,11,14,std.u64.MAX] {
+            let wrong: Option<()> = try receive_write_after(receiver,wanted,skipped,mut out)
+            assert wrong.is_none()
+        }
+        receive_write_after(receiver,wanted,10,mut out)?
+        assert out.into_vec() == [5,6,7,8,9]
+    }
+}
+
 test "a mismatched write leaves the destination and payload untouched" {
     provide { std.sys.Host } {
         let listener = listen(local(0))?
@@ -280,8 +306,8 @@ test "TCP rejects mismatched replies, oversized headers and short bodies" {
 }
 
 test "a TCP rank offers its own regions without remote memory" {
-    check_offer(fixture_offer(), 0)?
-    assert (try check_offer(fixture_offer(), 1)).is_err()
+    check_offer(fixture_offer(), 0, 0)?
+    assert (try check_offer(fixture_offer(), 1, 0)).is_err()
     for i in 0..3 {
         let offer = fixture_offer()
         match i {
@@ -289,8 +315,30 @@ test "a TCP rank offers its own regions without remote memory" {
             1 => { offer.regions[1].address = 4096 }
             _ => { offer.regions[1].keys.push(7) }
         }
-        assert (try check_offer(offer, 0)).is_err()
+        assert (try check_offer(offer, 0, 0)).is_err()
     }
+}
+
+test "only reciprocal paths may advertise registered regions" {
+    let peer = h3wire.PeerLink { peer: 1, addresses: [[0;26],[1;26]] }
+    let counts = path_counts([peer.clone()],0,3)?
+    assert counts == [0,2,0]
+    assert paired_paths(counts,[0,2,1])? == 2
+    assert paired_paths(counts,[0,0,1])? == 0
+    assert (try paired_paths(counts,[0,1,0])).is_err()
+    assert (try path_counts([peer.clone(),peer.clone()],0,3)).is_err()
+    assert (try path_counts([peer.clone()],1,3)).is_err()
+    assert (try path_counts([peer.clone()],0,1)).is_err()
+    let offer = fixture_offer()
+    for i in 0..offer.regions.len() {
+        offer.regions[i].address = 4096*(i+1)
+        offer.regions[i].keys = [40,41]
+    }
+    check_offer(offer,0,2)?
+    assert (try check_offer(offer,0,0)).is_err()
+    assert (try check_offer(offer,0,1)).is_err()
+    offer.regions[0].address = std.u64.MAX
+    assert (try check_offer(offer,0,2)).is_err()
 }
 
 test "tensor lengths cannot wrap" {

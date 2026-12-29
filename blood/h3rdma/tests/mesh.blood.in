@@ -1,0 +1,165 @@
+namespace h3
+
+// Each fixture link has the same pair of path addresses. Mirror the offers
+// for enabled peers, keeping the control sockets real.
+priv fn test_links(rank: u32, ranks: u64, enabled: [bool; 3], mut mesh: Mesh)
+    -> h3wire.SessionReady needs { h3rdma.Native } fails { h3net.Remote } {
+    let offers = offer_links(mut mesh,enabled[rank.to_u64()],0,[])
+    let received = Vec.new<h3wire.PeerLink>()
+    if enabled[rank.to_u64()] {
+        assert offers.len() == ranks-1
+        for offer in offers {
+            if enabled[offer.peer.to_u64()] { received.push(offer.clone()) }
+        }
+    } else {
+        assert offers.is_empty()
+    }
+    let ready = connect_mesh(mut mesh,received)?
+    let paired = !received.is_empty()
+    assert mesh.ports.is_some() == paired
+    for r in ready.regions {
+        assert (r.address != 0) == paired
+        if paired { assert r.keys == [40,41] } else { assert r.keys.is_empty() }
+    }
+    ready
+}
+
+priv fn test_rank(rank: u32, ranks: u64, enabled: [bool; 3], offers: std.sync.Channel<(u32,h3wire.SessionReady)>,
+    tables: std.sync.Channel<h3wire.SessionTable>) -> bool
+    needs { h3rdma.Native, std.sys.Net, std.sys.Dns } fails { std.Malformed, h3net.Remote } {
+    let mesh = open_mesh(mesh_shard(rank,ranks)?,8,"secret",std.sys.SocketAddr.localhost(0))?
+    defer close_mesh(move mesh)
+    let ready = test_links(rank,ranks,enabled,mut mesh)?
+    assert offers.try_send((rank,move ready)).is_ok()
+    let table = tables.recv() ?? return false
+    join_mesh(mut mesh,table)?
+    mesh_rounds(mesh)
+}
+
+priv fn test_peer(rank: u32, ranks: u64, enabled: [bool; 3], offers: std.sync.Channel<(u32,h3wire.SessionReady)>,
+    tables: std.sync.Channel<h3wire.SessionTable>) -> bool needs { h3rdma.Native, std.sys.Net, std.sys.Dns } {
+    let result: Option<bool> = try test_rank(rank,ranks,enabled,offers,tables)
+    result == .Some(true)
+}
+
+priv fn test_ranks(ranks: u64, enabled: [bool; 3]) -> bool needs { h3rdma.Native, std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    let offers = std.sync.Channel.new<(u32,h3wire.SessionReady)>(ranks)
+    defer std.sync.Channel.release(move offers)
+    let tables = std.sync.Channel.new<h3wire.SessionTable>(ranks)
+    defer std.sync.Channel.release(move tables)
+    scope {
+        let a = fork { test_peer(0,ranks,enabled,offers,tables) }
+        let b = fork { test_peer(1,ranks,enabled,offers,tables) }
+        let c = fork { ranks < 3 || test_peer(2,ranks,enabled,offers,tables) }
+        let ports = Vec.filled<u32>(ranks,0)
+        let regions = Vec.new<h3wire.RemoteRegion>()
+        for _ in 0..ranks {
+            let (rank,offer) = offers.recv() ?? break
+            ports[rank.to_u64()] = offer.listen_port
+            for r in offer.regions { regions.push(r.clone()) }
+        }
+        let table = mesh_table(ports)
+        table.regions = move regions
+        for _ in 0..ranks { assert tables.try_send(table.clone()).is_ok() }
+        let first = std.tasks.Task.join_ok(move a)
+        let second = std.tasks.Task.join_ok(move b)
+        let third = std.tasks.Task.join_ok(move c)
+        first && second && third
+    }
+}
+
+test "RDMA mesh exchanges rows and heads with two or three ranks" {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks } {
+        assert test_ranks(2,[true,true,false])
+        assert test_ranks(3,[true,true,true])
+        assert test_ranks(3,[true,true,false])
+        assert test_ranks(3,[true,false,true])
+        assert test_ranks(3,[false,true,true])
+        assert test_ranks(2,[true,false,false])
+    }
+}
+
+test "RDMA mesh keeps sockets for local or disabled links" {
+    provide { h3rdma.Native, std.sys.Host } {
+        for enabled in [false,true] {
+            let mesh = open_mesh(mesh_shard(0,2)?,8,"",std.sys.SocketAddr.localhost(0))?
+            defer close_mesh(move mesh)
+            assert offer_links(mut mesh,enabled,13,if enabled { [13,13] } else { [13,14] }).is_empty()
+            assert !mesh.ports.is_some()
+            let ready = connect_mesh(mut mesh,[])?
+            for r in ready.regions { assert r.address == 0 && r.keys.is_empty() }
+        }
+    }
+}
+
+test "RDMA mesh rejects invalid registrations before dialing" {
+    provide { h3rdma.Native, std.sys.Host } {
+        for i in 0..5 {
+            let mesh = open_mesh(mesh_shard(0,2)?,8,"",std.sys.SocketAddr.localhost(0))?
+            defer close_mesh(move mesh)
+            let ready = test_links(0,2,[true,true,false],mut mesh)?
+            let table = mesh_table([mesh.port,1])
+            for r in ready.regions {
+                let item = r.clone()
+                item.owner = 1
+                if item.kind == 5 { item.peer = 0 }
+                if i == 4 && item.kind == 7 { continue }
+                table.regions.push(move item)
+            }
+            match i {
+                0 => table.regions[0].bytes = 1,
+                1 => table.regions[0].keys = [40],
+                2 => table.regions[0].address = std.u64.MAX,
+                3 => table.regions.push(table.regions[0].clone()),
+                _ => (),
+            }
+            assert (try join_mesh(mut mesh,table)).is_err()
+            assert mesh.listener.is_some()
+        }
+    }
+}
+
+test "RDMA mesh releases links after a partial registration" {
+    provide { h3rdma.Native, std.sys.Host } {
+        // The fixture fails the second registration path for seven bytes.
+        let mesh = open_mesh(mesh_shard(0,3)?,1,"",std.sys.SocketAddr.localhost(0))?
+        defer close_mesh(move mesh)
+        let offers = offer_links(mut mesh,true,0,[])
+        assert offers.len() == 2
+        assert (try connect_mesh(mut mesh,offers)).is_err()
+    }
+}
+
+test "RDMA mesh propagates a write failure after pairing" {
+    provide { h3rdma.Native, std.sys.Host } {
+        let mesh = open_mesh(mesh_shard(0,2)?,8,"",std.sys.SocketAddr.localhost(0))?
+        defer close_mesh(move mesh)
+        let ready = test_links(0,2,[true,true,false],mut mesh)?
+        let .Some(ports) = mesh.ports else { assert false; return }
+        let remote = ready.regions
+        for i in 0..remote.len() {
+            remote[i].owner = 1
+            if remote[i].kind == 5 { remote[i].peer = 0 }
+            remote[i].keys = [0,0]
+        }
+        let paired: Result<(),h3net.Remote> = std.sync.Shared.with_mutex(ports,{ mut p =>
+            try p.lookup_regions(mesh.exchange,0,mesh.linked,remote)
+        })
+        paired?
+        let failed = try {
+            send_registered(ports,mesh.exchange,mesh.linked,.Projection,Vec.zeroed_u8(16),Vec.zeroed_u8(8))?
+            false
+        } catch { h3net.Remote { message } => message == "RDMA write to rank 1 failed" }
+        assert failed
+    }
+}
+
+test "RDMA mesh rejects a failed connection" {
+    provide { h3rdma.Native, std.sys.Host } {
+        let mesh = open_mesh(mesh_shard(0,2)?,8,"",std.sys.SocketAddr.localhost(0))?
+        defer close_mesh(move mesh)
+        let offers = offer_links(mut mesh,true,0,[])
+        offers[0].addresses[1][0] = 0
+        assert (try connect_mesh(mut mesh,offers)).is_err()
+    }
+}

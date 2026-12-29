@@ -41,7 +41,7 @@ priv fn worker_fixture(d: h3gpu.Device, path: str, ending: Ending, o: h3cli.Opti
 }
 
 priv fn worker_lifetime(d: h3gpu.Device, path: str, ending: Ending)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
+    needs { h3rdma.Native, std.sys.Fs, std.sys.Stdio, std.sys.Net, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
     fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3net.Remote } {
     let o = h3cli.Options { command: "generate", out: "", dit: path.clone() }
     let (state,g,out,identity) = worker_fixture(d,path,ending,o)?
@@ -243,7 +243,7 @@ priv fn probe_tight_video(mut d: h3gpu.Device, path: str)
 }
 
 pub fn probe_worker_lifetime(mut d: h3gpu.Device, path: str)
-    needs { h3numeric.HostMath, std.sys.Fs, std.sys.Stdio, std.sys.Net, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
+    needs { h3rdma.Native, h3numeric.HostMath, std.sys.Fs, std.sys.Stdio, std.sys.Net, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
     fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3net.Remote } {
     decoder_lifetime(d,path)?
     probe_tight_video(mut d,path)?

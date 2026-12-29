@@ -7,6 +7,7 @@ enum Operation {
     Audio { request: h3wire.DecodeAudio, latent: Vec<u8> }
     Video { request: h3wire.DecodeVideo, latent: Vec<u8>, whole: bool }
     Open { request: h3wire.OpenSession, context: Vec<u8> }
+    Connect(Vec<h3wire.PeerLink>)
     Join(h3wire.SessionTable)
     Step { request: h3wire.StepShard, latents: Vec<u8> }
     Close
@@ -19,6 +20,7 @@ enum Answer {
     Audio(Output<h3wire.Samples>)
     Canvas(Vec<u8>)
     Frames(Output<h3wire.Frames>)
+    Links(Vec<h3wire.PeerLink>)
     Ready(h3wire.SessionReady)
     Velocity(Output<h3wire.VelocityPart>)
     Error(Remote)
@@ -73,8 +75,12 @@ layer Proxy(queue: std.sync.Channel<Call>, slot: u64): Model {
         let .Frames(f) = invoke(queue, slot, .Video { request: request.clone(), latent: latent.to_vec(), whole: true })? else { fail stopped() }
         move f
     }
-    fn open(request: h3wire.OpenSession, context: [u8]) -> h3wire.SessionReady fails { Remote } {
-        let .Ready(offer) = invoke(queue, slot, .Open { request: request.clone(), context: context.to_vec() })? else { fail stopped() }
+    fn open(request: h3wire.OpenSession, context: [u8]) -> Vec<h3wire.PeerLink> fails { Remote } {
+        let .Links(links) = invoke(queue, slot, .Open { request: request.clone(), context: context.to_vec() })? else { fail stopped() }
+        move links
+    }
+    fn connect(peers: [h3wire.PeerLink]) -> h3wire.SessionReady fails { Remote } {
+        let .Ready(offer) = invoke(queue, slot, .Connect(peers.to_vec()))? else { fail stopped() }
         move offer
     }
     fn join(table: h3wire.SessionTable) fails { Remote } {
@@ -98,9 +104,13 @@ fn execute(slot: u64, op: Operation, mut owner: u64) -> Answer needs { Model } f
         },
         .Open { request, context } => {
             if owner != 0 { fail Remote { message: "shard session already active" } }
-            let offer = Model.open(request, context)?
+            let links = Model.open(request, context)?
             owner = slot
-            .Ready(move offer)
+            .Links(move links)
+        },
+        .Connect(peers) => {
+            check_owner(owner, slot)?
+            .Ready(Model.connect(peers)?)
         },
         .Join(table) => {
             check_owner(owner, slot)?
