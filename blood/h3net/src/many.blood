@@ -145,15 +145,24 @@ fn handlers(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel
     }
 }
 
-fn serve_calls(queue: std.sync.Channel<Call>, cancel: std.tasks.CancelToken, idle_ns: u64,
-    now: () -> u64 from { now }, unload: () -> () from { unload }) needs { Model, std.tasks.Tasks } {
+pub service Residency {
+    fn now() -> u64
+    fn unload()
+}
+
+priv layer Transient: Residency {
+    fn now() -> u64 { 0 }
+    fn unload() {}
+}
+
+fn serve_calls(queue: std.sync.Channel<Call>, cancel: std.tasks.CancelToken, idle_ns: u64) needs { Model, Residency, std.tasks.Tasks } {
     let owner = 0u64
     let last: Option<u64> = .None
     while !cancel.is_cancelled() {
         let call = if owner == 0 && last.is_some() {
-            let elapsed = now() - (last ?? 0)
+            let elapsed = Residency.now() - (last ?? 0)
             if elapsed >= idle_ns {
-                unload()
+                Residency.unload()
                 last = .None
                 continue
             }
@@ -173,7 +182,7 @@ fn serve_calls(queue: std.sync.Channel<Call>, cancel: std.tasks.CancelToken, idl
         defer std.sync.Sink.release(move reply)
         let result = try { execute(slot, op, mut owner)? } catch { Remote { message } => Answer.Error(Remote { message }) }
         if idle_ns > 0 && !(op is .Prepare(_)) && !(result is .Welcome(_)) && !(result is .Error(_)) {
-            last = .Some(now())
+            last = .Some(Residency.now())
         }
         let _ = reply.send(move result)
     }
@@ -184,25 +193,19 @@ fn serve_calls(queue: std.sync.Channel<Call>, cancel: std.tasks.CancelToken, idl
 }
 
 pub fn serve_many(listener: std.os.Fd, token: str, limit: u64) needs { std.sys.Net, std.tasks.Tasks, Model } fails { std.sys.IoError, std.Malformed } {
-    serve_queued(listener, token, limit, 0, { => 0u64 }, { => () })?
+    provide { Transient } { serve_resident(listener,token,limit,0)? }
 }
 
 /// Unloads on the dispatch thread once per idle period. Zero disables expiry.
-pub fn serve_resident(listener: std.os.Fd, token: str, limit: u64, idle_ns: u64, unload: () -> () from { unload })
-    needs { std.sys.Net, std.tasks.Tasks, Model, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
-    serve_queued(listener, token, limit, idle_ns, { => std.sys.Clock.now() }, unload)?
-}
-
-fn serve_queued(listener: std.os.Fd, token: str, limit: u64, idle_ns: u64,
-    now: () -> u64 from { now }, unload: () -> () from { unload })
-    needs { std.sys.Net, std.tasks.Tasks, Model } fails { std.sys.IoError, std.Malformed } {
+pub fn serve_resident(listener: std.os.Fd, token: str, limit: u64, idle_ns: u64)
+    needs { std.sys.Net, std.tasks.Tasks, Model, Residency } fails { std.sys.IoError, std.Malformed } {
     check(limit > 0 && limit <= BODY_LIMIT)?
     let queue = std.sync.Channel.new<Call>(6)
     defer std.sync.Channel.close_drain(move queue) { move call => abandon(move call) }
     scope {
         let sockets = fork { handlers(listener, token, limit, queue)? }
         let cancel = std.tasks.scope_token()
-        serve_calls(queue, cancel, idle_ns, now, unload)
+        serve_calls(queue, cancel, idle_ns)
         std.tasks.Task.join(move sockets)?
     }
 }

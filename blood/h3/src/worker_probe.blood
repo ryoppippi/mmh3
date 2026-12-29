@@ -1,0 +1,91 @@
+namespace h3
+
+// Fs.write swaps in a new file, so writing over one takes a descriptor.
+fn overwrite(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path,.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,bytes)?
+}
+
+@derive(Copy)
+priv enum Ending { Complete, Unused, Failed, Replaced, Overwritten, Different, Stale }
+
+priv fn worker_fixture(d: h3gpu.Device, path: str, ending: Ending, o: h3cli.Options)
+    -> (StepState,h3graph.Graph,h3graph.Buffer,ModelIdentity)
+    needs { std.sys.Fs, std.sys.Net, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
+    fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3net.Remote } {
+    std.sys.Fs.write(path,[0,0,128,63])?
+    let identity = model_identity(o)?
+    let weights = h3gpu.Weights.new(d,h3gpu.Files.new())
+    errdefer h3gpu.Weights.close(move weights)
+    let file = weights.files.add(path)?
+    let g = h3graph.Graph.new()
+    let out = g.bind(1,1,4,.Checkpoint { file,offset: 0,key: "weight" })?
+    assert weights.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    let dit = sample_denoiser()?
+    let shape = h3layout.GenerationShape.new(64,32,22)?
+    let layout = dit.conditions.layout(shape,dit.tokens)?
+    let shard = mesh_shard(0,1)?
+    let offer = Offer { checkpoint: h3wire.Checkpoint { role: "text",digest: 1 }, path: path.clone(),
+        version: identity.files[0].version, unit: h3wire.CAPABILITY_ENCODE_TEXT }
+    let prompt = WorkerPrompt { source: move offer, ids: [1],
+        output: h3net.Output { value: h3wire.TextStates { tokens: 1,hidden: 5120 }, payload: [] } }
+    let mesh = open_mesh(shard,8,"",std.sys.SocketAddr.localhost(0))?
+    let active = ActiveStep { mesh: move mesh, span: shard.own(), whole: true, hits: 0, reads: 0, shape,
+        layout: move layout, sparse: sample_request(shape,3,[]).sparse, video_shift: 1.0,
+        audio_shift: 1.0, steps: 2, reusable: !(ending is .Unused) }
+    let m = ResidentModel { identity: identity.clone(), weights: move weights, dit: move dit }
+    let state = StepState { session: .Some(move active), model: .Some(move m), prompt: .Some(move prompt) }
+    (move state,move g,out,move identity)
+}
+
+priv fn worker_lifetime(d: h3gpu.Device, path: str, ending: Ending)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
+    fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3net.Remote } {
+    let o = h3cli.Options { command: "generate", out: "", dit: path.clone() }
+    let (state,g,out,identity) = worker_fixture(d,path,ending,o)?
+    defer StepState.close(move state)
+    state.unload()
+    assert state.model.is_some() && state.prompt.is_some()
+    match ending {
+        .Failed => assert (try current_step(mut state,d,h3wire.StepShard { step: 2,sigma: 0.2 },[])).is_err()
+        .Replaced => std.sys.Fs.write(path,[1,2])?
+        .Overwritten => overwrite(path,[1,2])?
+        _ => {}
+    }
+    state.finish()
+    assert state.session.is_none() && state.prompt.is_some()
+    if ending is .Complete {
+        let cached = worker_model(mut state.model,d,o,identity.clone())?
+        defer close_model(std.mem.replace(mut state.model,.Some(move cached)))
+        assert cached.dit.tokens == 0 && cached.dit.conditions.rows.is_empty()
+        assert cached.weights.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+        assert cached.weights.stats().1 == 1 && cached.weights.stats().2 == 4
+    } else if ending is .Different || ending is .Stale {
+        assert state.model.is_some()
+        let other = identity.clone()
+        if ending is .Stale { overwrite(path,[1,2])? } else { other.strength += 1 }
+        // The four-byte fixture cannot be parsed as a new diffusion checkpoint.
+        let refused = try {
+            let loaded = worker_model(mut state.model,d,o,move other)?
+            close_model(.Some(move loaded))
+            false
+        } catch {
+            h3graph.Problem { .. } => true
+            std.sys.IoError { .. } => true
+            std.Malformed { .. } => true
+        }
+        assert refused && state.model.is_none()
+    } else { assert state.model.is_none() }
+    if ending is .Complete { assert state.model.is_some() }
+    state.unload()
+    assert state.model.is_none() && state.prompt.is_none()
+}
+
+pub fn probe_worker_lifetime(d: h3gpu.Device, path: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
+    fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3net.Remote } {
+    for ending in [Ending.Complete, .Unused, .Failed, .Replaced, .Overwritten, .Different, .Stale] {
+        worker_lifetime(d,path,ending)?
+    }
+}

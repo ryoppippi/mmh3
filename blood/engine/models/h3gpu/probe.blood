@@ -52,6 +52,54 @@ priv fn check_pool(d: h3gpu.Device) needs { std.sys.Fs, std.sys.Env, h3gpu.Disk,
     assert data[0] == 1.0 && data[bytes/4-1] == 2.0
 }
 
+priv fn check_adjacent_graphs(mut d: h3gpu.Device)
+    needs { std.sys.Fs, std.sys.Env, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("mmh3-admission")?
+    defer tmp.close_quiet()
+    let left = tmp.join("left")?
+    let right = tmp.join("right")?
+    std.sys.Fs.write(left,[0,0,128,63,0,0,64,64])?
+    std.sys.Fs.write(right,[0,0,0,64])?
+    let kept = h3gpu.Weights.new(d,h3gpu.Files.new())
+    defer h3gpu.Weights.close(move kept)
+    let other = h3gpu.Files.new()
+    defer h3gpu.Files.close(move other)
+    let file = kept.files.add(left)?
+    assert other.add(right)? == file
+    let g = h3graph.Graph.new()
+    let out = g.bind(1,1,4,.Checkpoint { file,offset: 0,key: "weight" })?
+    let previous = d.budget
+    defer { d.budget = previous }
+    d.budget = 8
+    assert kept.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    assert kept.stats().0 == 4
+    assert kept.alongside(d,other,g,Map.new(),[out])?[0][0] == 2.0
+    assert kept.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    assert kept.stats().1 == 1 && kept.stats().2 == 4
+    d.budget = 3
+    assert (try kept.alongside(d,other,g,Map.new(),[out])).is_err()
+    assert kept.stats().0 == 4
+    d.budget = 4
+    assert kept.alongside(d,other,g,Map.new(),[out])?[0][0] == 2.0
+    assert kept.stats().0 == 0
+    assert kept.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    assert kept.stats().2 == 8
+
+    let setup = h3graph.Graph.new()
+    let input = setup.bind(1,1,4,.Checkpoint { file,offset: 4,key: "projection" })?
+    d.budget = 8
+    assert kept.prepare(d,setup,Map.new(),[input])?[0][0] == 3.0
+    for _i in 0..2 {
+        assert kept.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    }
+    assert kept.stats().2 == 16 && kept.stats().1 == 2
+    d.budget = 12
+    assert kept.prepare(d,setup,Map.new(),[input])?[0][0] == 3.0
+    assert kept.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    assert kept.prepare(d,setup,Map.new(),[input])?[0][0] == 3.0
+    assert kept.stats().0 == 8 && kept.stats().1 == 4 && kept.stats().2 == 20
+}
+
 pub fn main() fails { h3graph.Problem, std.sys.IoError } {
     provide { std.sys.Host, std.tasks.PoolTasks, h3gpu.Serial, h3gpu.Gpu, h3gpu.Disk } {
         let args = std.os.args()
@@ -72,6 +120,7 @@ pub fn main() fails { h3graph.Problem, std.sys.IoError } {
         let values = d.execute(files, g, inputs, [z, y])?
         assert values[0] == [52.0, -19.0, -19.0, -14.0]
         assert values[1] == [26.0, 7.0, -26.0, -7.0]
+        check_adjacent_graphs(mut d)?
         if h3gpu.Gpu.backend() == 1 {
             let file = files.add(args[0])?
             let before = d.stats()

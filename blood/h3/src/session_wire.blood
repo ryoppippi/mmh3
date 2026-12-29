@@ -254,6 +254,63 @@ priv fn sample_request(shape: h3layout.GenerationShape, tokens: u32, named: Vec<
     }
 }
 
+fn sample_denoiser() -> Denoiser fails { h3graph.Problem, std.Malformed } {
+    let (_,prompt,conditions) = sample_session()?
+    let model = Model { heads: 1, head_dim: 1, width: 1, layers: 1, refiners: 0, rank: 1, grid: 1,
+        video_cols: 96, audio_cols: 32, text_cols: 5120, table: [], freq: [], sigmas: [] }
+    Denoiser { base: h3graph.Graph.new(), model, grid: h3sampler.Schedule { video: [1.0,0.0], audio: [1.0,0.0] },
+        text: prompt, tokens: 3, conditions, keep: true, gated: true }
+}
+
+test "a worker releases every input and schedule between sessions" {
+    let dit = sample_denoiser()?
+    dit.clear_request()
+    assert dit.tokens == 0 && dit.text.is_empty()
+    assert dit.grid.video.is_empty() && dit.grid.audio.is_empty()
+    assert dit.conditions.keyframes.is_empty() && dit.conditions.references.is_empty()
+    assert dit.conditions.rows.is_empty() && dit.conditions.modalities.is_empty()
+    assert dit.keep && dit.gated && dit.model.text_cols == 5120
+}
+
+test "a worker binds the sampled files and adapter roles to each session" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/diffusion_models")?
+        std.sys.Fs.make_dir_all("$root/patches")?
+        let dit = tmp.join("diffusion_models/model.safetensors")?
+        let extra = tmp.join("patches/extra.safetensors")?
+        h3file.write_f32(dit,[h3file.F32Tensor { name: "base",shape: [1],values: [1.0] }],[])?
+        h3file.write_f32(extra,[h3file.F32Tensor { name: "patch",shape: [1],values: [2.0] }],[])?
+        let shape = h3layout.GenerationShape.new(64,32,22)?
+        let request = sample_request(shape,3,[])
+        request.checkpoint = h3wire.Checkpoint { role: "dit.h3",digest: identify(dit)?.0 }
+        request.sparse.method = h3wire.DENSE
+        let (_,plain) = session_options(root,request,shape)?
+        let adapter = h3wire.Adapter { digest: identify(extra)?.0,strength: 1.0,mode: h3wire.ADAPTER }
+        request.adapters = [adapter]
+        let (o,patch) = session_options(root,request,shape)?
+        assert !same_model(plain,patch) && same_model(patch,model_identity(o)?)
+        request.adapters[0].strength = 0.5
+        let (tuned,lora) = session_options(root,request,shape)?
+        assert !same_model(patch,lora) && same_model(lora,model_identity(tuned)?)
+        request.adapters[0].strength = 0.25
+        let (_,weaker) = session_options(root,request,shape)?
+        assert !same_model(lora,weaker)
+        request.adapters = [adapter]
+        request.steps = 4
+        let (_,other) = session_options(root,request,h3layout.GenerationShape.new(96,64,39)?)?
+        assert same_model(patch,other)
+        // The wire digest does not sample the payload of this four-byte tensor.
+        h3file.write_f32(extra,[h3file.F32Tensor { name: "patch",shape: [1],values: [3.0] }],[])?
+        let (_,replaced) = session_options(root,request,shape)?
+        assert file_change(patch.files) != .Unchanged && !same_model(patch,replaced)
+        std.sys.Fs.remove(extra)?
+        assert (try session_options(root,request,shape)).is_err()
+    }
+}
+
 priv fn refused(request: h3wire.OpenSession, data: [u8]) -> bool {
     let result = try decode_session_inputs(request, data)
     result.is_err()

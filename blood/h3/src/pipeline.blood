@@ -75,14 +75,18 @@ pub fn run_one(d: h3gpu.Device, files: h3gpu.Files, g: h3graph.Graph, inputs: Ma
 fn encode_ids(d: h3gpu.Device, path: str, ids: [u32], half: bool) -> Vec<f32>
     needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
     fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
-    if ids.len() == 0 { fail h3graph.Problem { message: "empty prompt" } }
     let files = h3gpu.Files.new()
     defer h3gpu.Files.close(move files)
     let g = h3graph.Graph.new()
+    let out = encoder_graph(mut g, mut files, path, ids, half)?
+    run_one(d, files, g, Map.new(), out)?
+}
+
+fn encoder_graph(mut g: h3graph.Graph, mut files: h3gpu.Files, path: str, ids: [u32], half: bool) -> h3graph.Buffer
+    needs { std.sys.Fs, h3gpu.Disk } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    if ids.len() == 0 { fail h3graph.Problem { message: "empty prompt" } }
     index(mut g, checkpoint(path)?, files.add(path)?, "model.")?
-    let out = context(mut g, ids, half)?
-    let data = run_one(d, files, g, Map.new(), out)?
-    data
+    context(mut g, ids, half)?
 }
 
 fn embed_text(d: h3gpu.Device, o: h3cli.Options, root: str) -> Vec<f32> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3cli.Error } {
@@ -186,13 +190,16 @@ fn Denoiser.plan(mut dit: Denoiser, o: h3cli.Options, shape: h3layout.Generation
     dit.grid = move grid
 }
 
-fn Denoiser.read_prompt(mut dit: Denoiser, d: h3gpu.Device, files: h3gpu.Files, o: h3cli.Options, prompt: Vec<f32>)
+fn Denoiser.read_prompt(mut dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, prompt: Vec<f32>)
     needs { h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem } {
     let tokens = prompt.len() / dit.model.text_cols
     let g = dit.base.clone()
     let raw = g.floats(tokens, dit.model.text_cols, prompt.clone())?
     let refined = refine(mut g, dit.model, raw, Attention { half: o.half_attention(), int8: o.attention_precision == "int8-fp16", fused_qkv: d.fused_qkv })?
-    dit.text = run_one(d, files, g, Map.new(), refined)?
+    dit.text = if dit.keep {
+        let result = weights.prepare(d,g,Map.new(),[refined])?
+        result.pop() ?? fail h3graph.Problem { message: "missing prompt projection" }
+    } else { run_one(d, weights.files, g, Map.new(), refined)? }
     dit.tokens = tokens
 }
 
@@ -200,7 +207,7 @@ fn prepare_model(d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, 
     needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     let dit = load_denoiser(mut weights, o)?
     dit.plan(o, shape, prompt)?
-    dit.read_prompt(d, weights.files, o, prompt)?
+    dit.read_prompt(d, mut weights, o, prompt)?
     dit
 }
 

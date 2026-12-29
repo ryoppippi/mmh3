@@ -45,9 +45,11 @@ host-test: | $(OUT)
 	BLOOD="$(BLOOD)" bash h3cuda/test-host.sh
 	BLOOD="$(BLOOD)" bash h3rdma/test-host.sh
 
-probe: $(RUNTIME) | $(OUT)
+probe: $(RUNTIME) codecs | $(OUT)
 	$(BLOOD) build h3gpu.probe.main --release -o "$(OUT)/probe"
 	"$(OUT)/probe" $(METAL)/kernels/ops.metal $(METAL)/kernels/matmul.metal
+	$(BLOOD) build h3.probe.main --release -o "$(OUT)/worker-probe"
+	"$(OUT)/worker-probe"
 
 $(OUT) $(GPU)/lib:
 	mkdir -p "$@"

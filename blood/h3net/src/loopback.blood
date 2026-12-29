@@ -404,6 +404,11 @@ priv fn timed_requests() needs { Model, std.tasks.Tasks } fails { Remote } {
     advance(200)
 }
 
+priv layer ObserveExpiry(events: std.sync.Channel<u64>, start: u64): Residency needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn unload() { assert events.try_send((std.sys.Clock.now() - start) / 1000000000).is_ok() }
+}
+
 test "idle expiry ignores probes and waits for shard ownership to end" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         for timeout in [0u64, 60] {
@@ -411,7 +416,8 @@ test "idle expiry ignores probes and waits for shard ownership to end" {
             defer std.sync.Channel.close_drain(move calls) { move call => abandon(move call) }
             let closes = std.sync.Channel.new<bool>(2)
             defer std.sync.Channel.release(move closes)
-            let events = Vec.new<u64>()
+            let events = std.sync.Channel.new<u64>(2)
+            defer std.sync.Channel.release(move events)
             scope {
                 let cancel = std.tasks.scope_token()
                 let client = fork {
@@ -419,16 +425,17 @@ test "idle expiry ignores probes and waits for shard ownership to end" {
                     provide { Proxy(calls, 1) } { (try timed_requests()).is_ok() }
                 }
                 let start = std.sys.Clock.now()
-                provide { Fixture(closes) } {
-                    serve_calls(calls, cancel, timeout * 1000000000, { => std.sys.Clock.now() }, { =>
-                        events.push((std.sys.Clock.now() - start) / 1000000000)
-                    })
+                provide { Fixture(closes), ObserveExpiry(events,start) } {
+                    serve_calls(calls, cancel, timeout * 1000000000)
                 }
                 assert std.tasks.Task.join_ok(move client)
             }
             assert closes.try_recv().is_ok() && closes.try_recv().is_err()
-            if timeout == 0 { assert events.is_empty() }
-            else { assert events == [160u64, 395] }
+            if timeout != 0 {
+                assert events.try_recv() is .Ok(160)
+                assert events.try_recv() is .Ok(395)
+            }
+            assert events.try_recv().is_err()
         }
     }
 }

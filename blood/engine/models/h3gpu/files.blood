@@ -152,14 +152,15 @@ priv fn split_read(p: Range, count: u64, enqueue: (move Part) -> bool from { enq
 
 linear struct Pending { at: u64, buf: u64, bytes: u64, ticket: Transfer }
 
-fn start_read(d: Device, files: Files, id: u64, offset: u64, size: u64, key: str, at: u64) -> Pending needs { Gpu, Reader } fails { h3graph.Problem } {
+fn start_read(d: Device, files: Files, id: u64, offset: u64, size: u64, key: str, at: u64,
+    reclaim: () -> bool from { reclaim }) -> Pending needs { Gpu, Reader } fails { h3graph.Problem } {
     if id >= files.fds.len() || size > 9223372036854775807 || offset > 9223372036854775807 - size {
         fail h3graph.Problem { message: "invalid read for $key" }
     }
-    let buf = Gpu.alloc(d.ctx, size, .None)
+    let buf = allocate({ => Gpu.alloc(d.ctx, size, .None) },reclaim)
     if buf == 0 { fail h3graph.Problem { message: "cannot allocate $size bytes for $key" } }
     errdefer Gpu.release(d.ctx, buf)
-    let base = Gpu.storage(buf, size)
+    let base = allocate({ => Gpu.storage(buf, size) },reclaim)
     if base == 0 { fail h3graph.Problem { message: "no shared storage for $key" } }
     let ticket = Reader.submit(files.fds[id],base,offset,size)
     Pending { at, buf, bytes: size, ticket: move ticket }

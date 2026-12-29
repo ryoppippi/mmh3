@@ -58,9 +58,20 @@ role, checkpoint digest, local file version and ordered token IDs on each use. A
 seed alone can reuse the encoded prompt. The worker retains at most 4096 tokens and 80 MiB
 of encoded states. Longer prompts are served without caching.
 
-Use `worker --idle-unload SECONDS` to release the cached prompt after a quiet period.
-A value of zero (the default) disables expiry. The worker drops the entry if it detects
-a change to the encoder. Probes and checkpoint hints leave the timeout unchanged.
+A diffusion worker keeps one set of weights across sessions. Changing the prompt, seed,
+shard layout or resolution starts a fresh session with the same model. The worker closes
+peer connections and discards the prompt projection, reference inputs and sampling schedule
+at the end of each session. Changing the checkpoint, patch, LoRA or its strength loads a
+new model. A failed step discards the old weights when the session closes.
+
+A full model can occupy about 20 GiB per worker. Use `--vram-budget GIB` to limit the
+working set. The worker reserves room for live buffers before each graph. It keeps
+weights needed on every diffusion step ahead of weights used only to project the prompt.
+An independent encoder or decoder can release the cached weights if an allocation fails.
+Each worker reports bytes read, bytes retained and weights reused after a successful session.
+
+Use `worker --idle-unload SECONDS` to release both caches after a quiet period. Zero
+(the default) disables expiry. Probes and checkpoint hints leave the timeout unchanged.
 Expiry waits for an active shard session to finish.
 
 ## Tests
