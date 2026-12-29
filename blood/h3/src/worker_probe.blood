@@ -102,6 +102,42 @@ priv fn MediaCache.probe_source(mut media: MediaCache, path: str, role: h3server
     i
 }
 
+priv fn probe_yuv(d: h3gpu.Device, path: str)
+    needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
+    fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    for keep in [false,true] {
+        let media = MediaCache.new(d,keep)
+        defer MediaCache.close(move media)
+        let i = media.probe_source(path,.VideoVae,.None)?
+        for (w,h,f) in [(2u64,2u64,1u64),(34u64,18u64,3u64),(256u64,144u64,4u64)] {
+            let n = w*h*f
+            let rgb = Vec.filled<f32>(n*3,0.0)
+            let state = 1551u64
+            for k in 0..rgb.len() {
+                state = (state*1664525+1013904223)%4294967296
+                rgb[k] = (state >> 8).to_f32()/16777216.0
+            }
+            rgb[0] = 0.22483397
+            rgb[n] = 0.24240828
+            rgb[2*n] = 0.5099826
+            let expected = h3media.yuv420(rgb,w,h,f) ?? fail h3graph.Problem { message: "invalid RGB fixture" }
+            let g = h3graph.Graph.new()
+            let pixels = g.floats(3,n,move rgb)?
+            let actual = media.yuv(d,i,g,pixels,w,h,f)?
+            assert actual == expected && actual[0] == 72
+        }
+        for bits in [0x7fc00000u32,0x7f800000u32,0xff800000u32] {
+            let index = media.probe_source(path,.VideoVae,.None)?
+            let g = h3graph.Graph.new()
+            let rgb = Vec.filled<f32>(12,0.0)
+            rgb[11] = std.f32.from_bits(bits)
+            let pixels = g.floats(3,4,move rgb)?
+            assert (try media.yuv(d,index,g,pixels,2,2,1)).is_err()
+            assert media.sources.is_empty() && media.weights.held() == 0
+        }
+    }
+}
+
 priv fn decoder_lifetime(d: h3gpu.Device, path: str)
     needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     let media = MediaCache.new(d,true)
@@ -149,9 +185,11 @@ priv fn decoder_lifetime(d: h3gpu.Device, path: str)
     assert cold.sources.is_empty() && cold.weights.held() == 0
     assert (try worker_video(mut media,d,[offer.clone(),stale.clone()],invalid,Vec.filled<u8>(96,0),false)).is_err()
     assert media.weights.retained(previous) && media.sources.len() == 1
-    let _ = cold.probe_source(path,.VideoVae,.Some(offer.version))?
-    let value = h3wire.Frames { frames: 1, height: 2, width: 2 }
-    assert (try worker_frames(mut cold,offer,value,[0.0],true)).is_err()
+    probe_yuv(d,path)?
+    let bad = h3graph.Graph.new()
+    let index = cold.probe_source(path,.VideoVae,.Some(offer.version))?
+    let short = bad.floats(1,1,[0.0])?
+    assert (try cold.yuv(d,index,bad,short,2,2,1)).is_err()
     let cleaned = cold.sources.is_empty()
     std.sys.Fs.write(other,decoder_fixture(6.0))?
     let refused = try {
@@ -186,10 +224,29 @@ priv fn decoder_lifetime(d: h3gpu.Device, path: str)
     assert media.sources.is_empty() && media.loaded().is_empty() && media.weights.held() == 0
 }
 
-pub fn probe_worker_lifetime(d: h3gpu.Device, path: str)
+priv fn probe_tight_video(mut d: h3gpu.Device, path: str)
+    needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
+    fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    std.sys.Fs.write(path,decoder_fixture(2.0))?
+    let media = MediaCache.new(d,false)
+    defer MediaCache.close(move media)
+    let i = media.probe_source(path,.VideoVae,.None)?
+    let g = h3graph.Graph.new()
+    let rgb = Vec.filled<f32>(3*2*256*256,0.25)
+    let expected = h3media.yuv420(rgb,256,256,2) ?? fail h3graph.Problem { message: "invalid RGB fixture" }
+    let pixels = g.floats(3,2*256*256,move rgb)?
+    d.limit(1.5/1024.0)?
+    assert pixels.bytes == d.budget
+    let actual = media.yuv(d,i,g,pixels,256,256,2)?
+    d.limit(0.0)?
+    assert actual == expected
+}
+
+pub fn probe_worker_lifetime(mut d: h3gpu.Device, path: str)
     needs { h3numeric.HostMath, std.sys.Fs, std.sys.Stdio, std.sys.Net, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
     fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3net.Remote } {
     decoder_lifetime(d,path)?
+    probe_tight_video(mut d,path)?
     for ending in [Ending.Complete, .Unused, .Failed, .Replaced, .Overwritten, .Different, .Stale] {
         worker_lifetime(d,path,ending)?
     }

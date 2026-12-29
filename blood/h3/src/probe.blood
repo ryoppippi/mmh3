@@ -6,6 +6,6 @@ pub fn main() fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3net.Rem
         defer tmp.close_quiet()
         let d = h3.device("..")?
         defer h3gpu.Device.close(move d)
-        h3.probe_worker_lifetime(d,tmp.join("checkpoint")?)?
+        h3.probe_worker_lifetime(mut d,tmp.join("checkpoint")?)?
     }
 }

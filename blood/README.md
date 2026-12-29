@@ -34,6 +34,12 @@ while the graph runs. It skips resident weights and uses only space left after b
 for the graph and retained weights. Small reads share the same concurrency limit.
 A single reader keeps the original synchronous path.
 
+For FFmpeg and whole video replies, Metal packs the decoded pixels into limited-range
+BT.709 YUV420. A separate status word lets the host reject non-finite pixels before
+sending any frames. On CUDA, or when a second buffer does not fit or cannot be allocated,
+the host converts the same decoded RGB frames. VideoToolbox still receives a Metal buffer.
+Unblended worker chunks stay in FP32.
+
 The Metal video decoder can run the packed INT8 projections of up to six spatial
 tiles together. Each tile keeps its own attention heads and separate input and
 output products. The host checks the peak live bytes of the full graph, including

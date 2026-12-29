@@ -248,6 +248,15 @@ fn write_media_using(d: h3gpu.Device, mut media: MediaCache, o: h3cli.Options, s
         h3codec.device_video(dest, frames, audio, shape.width, shape.height, shape.frames)?
         return
     }
+    if o.command != "image" && !native {
+        let g = h3graph.Graph.new()
+        let (i,out) = media.video_graph(d,mut g,path,shape,samples,half)?
+        let bytes = media.yuv(d,i,g,out,shape.width,shape.height,shape.frames)?
+        std.sys.Stdio.eprintln("decoded ${shape.frames} frames in ${(std.perf.now_ns()-start)/1000000} ms")
+        let audio = soundtrack(d,mut media,o,shape.audio_frames,samples.audio)?
+        h3media.video_yuv(dest,bytes,audio,shape.width,shape.height,shape.frames,o.ffmpeg)?
+        return
+    }
     let pixels = media.decode_video(d, path, shape, samples, half)?
     std.sys.Stdio.eprintln("decoded ${shape.frames} frames in ${(std.perf.now_ns()-start)/1000000} ms")
     if o.command == "image" {
@@ -260,10 +269,6 @@ fn write_media_using(d: h3gpu.Device, mut media: MediaCache, o: h3cli.Options, s
         }
     } else {
         let audio = soundtrack(d, mut media, o, shape.audio_frames, samples.audio)?
-        if native {
-            h3codec.video(dest, pixels, audio, shape.width, shape.height, shape.frames)?
-        } else {
-            h3media.video(dest, pixels, audio, shape.width, shape.height, shape.frames, o.ffmpeg)?
-        }
+        h3codec.video(dest, pixels, audio, shape.width, shape.height, shape.frames)?
     }
 }
