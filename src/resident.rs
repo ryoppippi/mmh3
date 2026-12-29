@@ -13,6 +13,11 @@
 use mmh3_core::dit::timestep::Modality;
 use mmh3_core::safetensors::SafeTensors;
 use mmh3_core::tensor::Tensor;
+use mmh3_core::vision::VisionPrompt;
+#[cfg(feature = "cuda")]
+use mmh3_cuda::vision::VisionEmbeddings;
+#[cfg(feature = "metal")]
+use mmh3_metal::{text_encoder::PicturePrefix, vision::VisionEmbeddings};
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::Path;
@@ -196,33 +201,97 @@ fn single_use_encoder(
     Ok(encoder)
 }
 
-pub(crate) fn encode_prompt<T>(
+#[derive(Clone, Copy)]
+pub(crate) enum PromptInput<'a> {
+    Text(&'a [u32]),
+    Vision(&'a VisionPrompt),
+}
+
+impl PromptInput<'_> {
+    fn encode(
+        self,
+        encoder: &TextEncoder,
+        embeddings: &[VisionEmbeddings],
+    ) -> Result<Prompt, Box<dyn Error>> {
+        Ok(match self {
+            Self::Text(ids) => (encoder.encode(ids, &[])?.context, Vec::new()),
+            Self::Vision(prompt) => (
+                encoder.encode_prompt(prompt, embeddings, &[])?.context,
+                prompt.modalities.clone(),
+            ),
+        })
+    }
+}
+
+pub(crate) fn encode_prompt(
     file: &SafeTensors,
     key: Option<ContextKey>,
     #[allow(unused_variables)] options: &HashMap<&str, &str>,
-    prepare: impl Fn() -> Result<T, Box<dyn Error>>,
-    encode: impl Fn(&TextEncoder, &T) -> Result<Prompt, Box<dyn Error>>,
+    input: PromptInput<'_>,
+    prepare: impl Fn() -> Result<Vec<VisionEmbeddings>, Box<dyn Error>>,
 ) -> Result<Prompt, Box<dyn Error>> {
-    if let Some(key) = key {
-        // Keep the embeddings across attempts but release the vision weights
-        // before asking the table for a possibly evicted text encoder.
-        let mut prepared = None;
-        return Table::new(current_device()).with_room(|models| {
-            models.encode_cached(&key, |models| {
-                let inputs = match &prepared {
-                    Some(inputs) => inputs,
-                    None => prepared.insert(prepare()?),
-                };
-                models.with_text_encoder(file.path(), &key, |encoder| encode(encoder, inputs))
-            })
+    let Some(key) = key else {
+        return with_room(|| {
+            let inputs = prepare()?;
+            #[cfg(feature = "cuda")]
+            let encoder = TextEncoder::load_fitting(file)?;
+            #[cfg(feature = "metal")]
+            let encoder = single_use_encoder(file, crate::metal::attention_precision(options)?)?;
+            input.encode(&encoder, &inputs)
         });
-    }
-    let inputs = prepare()?;
-    #[cfg(feature = "cuda")]
-    let encoder = TextEncoder::load_fitting(file)?;
+    };
+
+    // Release the vision tower before loading a text encoder. Keep the
+    // embeddings if another model has to give up its place on the device.
+    let mut prepared = None;
     #[cfg(feature = "metal")]
-    let encoder = single_use_encoder(file, crate::metal::attention_precision(options)?)?;
-    encode(&encoder, &inputs)
+    let mut try_prefix = true;
+    Table::new(current_device()).with_room(|models| {
+        models.encode_cached(&key, |models| {
+            #[cfg(feature = "metal")]
+            if let PromptInput::Vision(prompt) = input
+                && !key.references.is_empty()
+                && std::mem::take(&mut try_prefix)
+            {
+                let kept = models.prefix.take().filter(|(pictures, prefix)| {
+                    *pictures == key.references
+                        && prefix.matches(key.encoder, key.attention, prompt)
+                });
+                let attempt = if let Some((_, prefix)) = kept {
+                    models.with_text_encoder(file.path(), &key, |encoder| {
+                        let states = encoder.continue_prompt(prompt, &prefix)?;
+                        if states.is_some() {
+                            println!("reused {} picture prompt tokens", prefix.rows());
+                        }
+                        Ok((states, Some(prefix)))
+                    })
+                } else {
+                    let inputs = prepared.insert(prepare()?);
+                    models.with_text_encoder(file.path(), &key, |encoder| {
+                        let (states, prefix) = encoder.encode_picture_prefix(prompt, inputs)?;
+                        Ok((Some(states), prefix))
+                    })
+                };
+                match attempt {
+                    Ok((states, prefix)) => {
+                        models.prefix = prefix.map(|prefix| (key.references.clone(), prefix));
+                        if let Some(states) = states {
+                            return Ok((states, prompt.modalities.clone()));
+                        }
+                    }
+                    // If retaining the prefix cost us the working space, drop
+                    // it and run the usual pass before evicting another model.
+                    Err(error) if out_of_memory(&*error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let inputs = match &prepared {
+                Some(inputs) => inputs,
+                None => prepared.insert(prepare()?),
+            };
+            models.with_text_encoder(file.path(), &key, |encoder| input.encode(encoder, inputs))
+        })
+    })
 }
 
 /// The VAE produces a distribution. Only the caller knows which noise stream to sample it with.
@@ -296,6 +365,8 @@ impl<K, T> Slot<K, T> {
 /// Which model to let go of.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    #[cfg(feature = "metal")]
+    PicturePrefix,
     TextEncoder,
     VideoDecoder,
     PictureDecoder,
@@ -312,6 +383,8 @@ impl Kind {
     /// What a line about letting go of one calls it.
     fn name(self) -> &'static str {
         match self {
+            #[cfg(feature = "metal")]
+            Kind::PicturePrefix => "the picture prefix",
             Kind::TextEncoder => "the text encoder",
             Kind::VideoDecoder => "the video VAE",
             Kind::PictureDecoder => "the picture VAE",
@@ -327,6 +400,8 @@ impl Kind {
     /// What a program reading an answer calls it.
     fn key(self) -> &'static str {
         match self {
+            #[cfg(feature = "metal")]
+            Kind::PicturePrefix => "picture_prefix",
             Kind::TextEncoder => "text_encoder",
             Kind::VideoDecoder => "video_vae",
             Kind::PictureDecoder => "image_vae",
@@ -365,6 +440,8 @@ pub struct Models {
     contexts: Vec<(ContextKey, Prompt)>,
     prompt_limit: usize,
     pictures: Option<Pictures>,
+    #[cfg(feature = "metal")]
+    prefix: Option<(Vec<ContextPicture>, PicturePrefix)>,
     /// Counts the uses, so that the least recent one is the smallest.
     tick: u64,
     /// When a model was last asked for, for letting go of them all after a quiet while.
@@ -390,6 +467,8 @@ impl Models {
             contexts: Vec::new(),
             prompt_limit: 1,
             pictures: None,
+            #[cfg(feature = "metal")]
+            prefix: None,
             tick: 0,
             touched: None,
             lent: 0,
@@ -420,12 +499,12 @@ impl Models {
         Ok(prompt)
     }
 
-    fn with_text_encoder(
+    fn with_text_encoder<T>(
         &mut self,
         path: &Path,
         key: &ContextKey,
-        encode: impl FnOnce(&TextEncoder) -> Result<Prompt, Box<dyn Error>>,
-    ) -> Result<Prompt, Box<dyn Error>> {
+        encode: impl FnOnce(&TextEncoder) -> Result<T, Box<dyn Error>>,
+    ) -> Result<T, Box<dyn Error>> {
         // Metal budgets each process separately. Several workers on one Mac may each
         // have room for the encoder and the DiT but exhaust shared memory together.
         #[cfg(feature = "metal")]
@@ -714,6 +793,10 @@ impl Models {
 
     /// Lets go of every model, and says how many there were.
     pub fn release_all(&mut self) -> usize {
+        #[cfg(feature = "metal")]
+        {
+            self.prefix = None;
+        }
         let mut released = 0;
         while self.release_oldest().is_some() {
             released += 1;
@@ -816,6 +899,10 @@ impl Models {
     /// only reads on the way what the other model left no room for. A DiT in `kept` still gives up
     /// its blocks unless `kept` holds those too.
     fn release_oldest_except(&mut self, kept: &[Kind]) -> Option<Kind> {
+        #[cfg(feature = "metal")]
+        if !kept.contains(&Kind::PicturePrefix) && self.prefix.take().is_some() {
+            return Some(Kind::PicturePrefix);
+        }
         let mut models = [
             (self.text_encoder.releasable(), Kind::TextEncoder),
             (self.video_decoder.releasable(), Kind::VideoDecoder),
@@ -842,6 +929,8 @@ impl Models {
             (!kept.contains(&kind)).then_some(kind)
         })?;
         match kind {
+            #[cfg(feature = "metal")]
+            Kind::PicturePrefix => unreachable!(),
             Kind::DitBlocks => {}
             Kind::TextEncoder => self.text_encoder.kept = None,
             Kind::VideoDecoder => self.video_decoder.kept = None,
@@ -1290,6 +1379,9 @@ pub fn release_when_idle(idle: Duration) {
         eprintln!("warning: nothing will watch for idle memory: {error}");
     }
 }
+
+#[cfg(all(test, feature = "metal"))]
+mod prefix_tests;
 
 #[cfg(test)]
 mod tests {

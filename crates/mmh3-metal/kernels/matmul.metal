@@ -405,13 +405,14 @@ void flash_attention(device half *q, device half *k, device half *v, device floa
         _Pragma("clang loop unroll(full)") for (short part = 0; part < D / FRAGMENT; ++part)
             saved[part] = load_fragment<true>(queries + part * FRAGMENT, q_stride, mine, at);
     }
-    const int limit = causal ? min(count, (block + 1) * ATTENTION_QUERIES) : count;
+    const int prefix = count - rows;
+    const int limit = causal ? min(count, prefix + (block + 1) * ATTENTION_QUERIES) : count;
     AttentionState<D> state;
     for (int base = 0; base < limit; base += ATTENTION_KEYS) {
         device const half *keys = k + (base * kv_heads + kv_head) * D;
         device const half *values = v + (base * kv_heads + kv_head) * D;
         const int length = min(ATTENTION_KEYS, count - base);
-        auto seen = [&](int row, int key) { return !causal || base + key <= first + row; };
+        auto seen = [&](int row, int key) { return !causal || base + key <= prefix + first + row; };
         auto attend = [&](thread const auto &scores) {
             if (length == ATTENTION_KEYS && mine >= FRAGMENT)
                 state.template attend<false>(scores, mine, values, kv_stride, length, scale_log2,

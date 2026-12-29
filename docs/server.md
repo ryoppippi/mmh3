@@ -112,9 +112,17 @@ shared budget of 4096 tokens (80 MiB of FP32 states). A longer prompt can still 
 the cache alone. Prompt entries are shared across requests on that device, so only
 increase the limit where keeping earlier inputs in memory is appropriate.
 
+On Metal, changing just the instruction can reuse the language states and attention
+inputs through the last picture. This skips the vision tower and the language layers
+for those tokens. It requires matching fitted pictures in order, picture positions,
+token IDs, encoder and attention precision. The server keeps one such prefix with
+a 256 MiB limit for its states and attention buffers, separate from the complete
+prompt cache. It uses this path only with INT8 language projections and FP16
+attention on the matrix units. It drops the prefix before evicting a model.
+
 The device also keeps the last set of picture distributions by VAE and fitted pixels.
 Changing the prompt can reuse these distributions. Each seed still samples its own noise
-and runs every generation step. `--idle-unload` clears both caches.
+and runs every generation step. `--idle-unload` clears these caches.
 
 On a DGX Spark, two 1024×1024 images against a server just started took 16.2 s and then 9.5 s.
 Two 4096×4096 images with the [faster settings](image.md#faster) took 34.0 s and then 26.1 s:
