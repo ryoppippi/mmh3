@@ -1364,7 +1364,9 @@ impl Canvas {
     pub fn decode(bytes: &[u8]) -> io::Result<(Self, usize)> {
         let mut decoder = Decoder::new(bytes);
         let canvas = Canvas {
-            chunk: decoder.u64()? as u32,
+            chunk: u32::try_from(decoder.u64()?).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "canvas chunk exceeds u32")
+            })?,
             bytes: decoder.u64()?,
             remote_address: decoder.u64()?,
             remote_keys: decode_keys(&mut decoder)?,
@@ -1474,6 +1476,21 @@ mod tests {
         assert!(decode_keys(&mut Decoder::new(&encoded[8..])).is_err());
         assert!(PeerLink::decode_all(&[0, 0, 0, 0, 1]).is_err());
         assert!(RemoteRegion::decode_all(&[0, 0, 0, 0, 1]).is_err());
+    }
+
+    #[test]
+    fn a_wide_chunk_number_cannot_alias_another_canvas() {
+        let mut wire = Canvas {
+            chunk: u32::MAX,
+            bytes: 4,
+            remote_address: 0,
+            remote_keys: Vec::new(),
+            handed: 0,
+        }
+        .encode();
+        assert_eq!(Canvas::decode(&wire).unwrap().0.chunk, u32::MAX);
+        wire[4] = 1;
+        assert!(Canvas::decode(&wire).is_err());
     }
 
     #[test]
