@@ -172,7 +172,7 @@ pub(crate) struct Stream {
     loaded: Vec<bool>,
     /// The memory a call computes in that the kept units were chosen beside, once they were.
     settled: Option<usize>,
-    local_ranks: usize,
+    rank: Option<RankShare>,
     loader: Option<Loader>,
     /// The regions units read on the way take turns in, which nothing holds.
     spare: Vec<Arc<Region>>,
@@ -184,13 +184,19 @@ pub(crate) struct Stream {
     keeps: bool,
 }
 
-// Sibling ranks may have planned the same free bytes before loading a single block.
-// Bound the whole plan, including work and read regions, even on a warm start.
-fn rank_room(free: usize, held: usize, budget: usize, slots: usize, fixed: usize) -> (usize, bool) {
-    let available = free.saturating_add(held);
-    if slots <= 1 {
-        return (available, false);
-    }
+#[derive(Clone, Copy)]
+pub(crate) struct RankShare {
+    pub slots: usize,
+    pub fixed: usize,
+}
+
+fn rank_room(free: usize, held: usize, budget: usize, rank: Option<RankShare>) -> (usize, bool) {
+    let Some(RankShare { slots, fixed }) = rank else {
+        return (free.saturating_add(held), false);
+    };
+    // Every sibling can see the same free bytes. Only this rank can reuse its own
+    // blocks, and even a warm rank must leave the others their share of the device.
+    let available = (free / slots).saturating_add(held);
     let share = (budget / slots).saturating_sub(fixed);
     (available.min(share), available >= share)
 }
@@ -214,7 +220,7 @@ impl Stream {
             projections: None,
             give_up,
             settled: None,
-            local_ranks: 1,
+            rank: None,
             loader: None,
             spare: Vec::new(),
             used: VecDeque::new(),
@@ -466,10 +472,10 @@ impl Stream {
         &mut self,
         weights: &Weights,
         work: usize,
-        local_ranks: usize,
+        rank: Option<RankShare>,
         release: &mut dyn FnMut() -> bool,
     ) -> Result<()> {
-        self.local_ranks = local_ranks;
+        self.rank = rank;
         self.plan(weights, work, release)?;
         if self.kept.iter().all(|&keep| keep) {
             let count = self.give_up.len();
@@ -504,14 +510,9 @@ impl Stream {
                 .map(|tensor| tensor.bytes())
                 .sum();
             let total = self.total();
-            let fixed = if self.local_ranks > 1 {
-                weights.fixed_bytes()
-            } else {
-                0
-            };
             loop {
                 let (free, budget) = memory_budget()?;
-                let (room, bounded) = rank_room(free, held, budget, self.local_ranks, fixed);
+                let (room, bounded) = rank_room(free, held, budget, self.rank);
                 let available = room.saturating_sub(work).saturating_sub(HEADROOM);
                 if available >= total || bounded || !release() {
                     break available;
@@ -756,17 +757,25 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn sibling_plans_fit_together_in_either_load_order() {
+    fn sibling_plans_respect_free_memory_and_the_process_limit() {
         let budget = 10_001;
-        let first = rank_room(budget - 200, 0, budget, 2, 200);
+        let rank = |fixed| Some(RankShare { slots: 2, fixed });
+        let first = rank_room(budget - 200, 0, budget, rank(200));
+        let second = rank_room(budget - 200 - 400, 0, budget, rank(400));
         assert_eq!(first, (4_800, true));
-        let second = rank_room(budget - 200 - 400, 0, budget, 2, 400);
-        assert_eq!(second, rank_room(budget - 5_000 - 400, 0, budget, 2, 400));
         assert_eq!(first.0 + 200 + second.0 + 400, budget - 1);
-        assert_eq!(rank_room(100, 4_700, budget, 2, 200), first);
-        assert_eq!(rank_room(100, 4_600, budget, 2, 200), (4_700, false));
-        assert_eq!(rank_room(100, 0, budget, 2, 6_000), (0, true));
-        assert_eq!(rank_room(6_500, 2_500, budget, 1, 200), (9_000, false));
+        assert_eq!(rank_room(100, 4_750, budget, rank(200)), first);
+        assert_eq!(rank_room(100, 4_600, budget, rank(200)), (4_650, false));
+        assert_eq!(rank_room(100, 0, budget, rank(6_000)), (0, true));
+        assert_eq!(rank_room(6_500, 2_500, budget, None), (9_000, false));
+
+        // Both cold ranks may plan before the cached text encoder has been evicted.
+        let free = 54 - 24 - 2;
+        let cold = rank_room(free, 0, 54, rank(1));
+        assert_eq!(cold, (14, false));
+        assert_eq!(2 * cold.0, free);
+        assert_eq!(rank_room(52, 0, 54, rank(1)), (26, true));
+        assert_eq!(rank_room(26, 0, 54, rank(1)), (13, false));
     }
 
     #[test]
@@ -817,7 +826,7 @@ mod tests {
         assert_eq!(stream.total(), last * split + unsplit);
         assert!(weights.array(&format!("{last}.projection")).is_ok());
         stream
-            .prepare_worker(&weights, 1, 1, &mut || false)
+            .prepare_worker(&weights, 1, None, &mut || false)
             .unwrap();
         assert!(stream.loaded.iter().all(|&loaded| loaded));
         select(&mut stream, 0).unwrap();
@@ -863,7 +872,7 @@ mod tests {
             }
         }
         stream
-            .prepare_worker(&weights, 1, 1, &mut || false)
+            .prepare_worker(&weights, 1, None, &mut || false)
             .unwrap();
         assert!(stream.loaded.iter().all(|&loaded| loaded));
     }
