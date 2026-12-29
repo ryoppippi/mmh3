@@ -540,7 +540,7 @@ pub fn decode_open_session(data: [u8]) -> Decoded<OpenSession> fails { std.Malfo
     Decoded { value, position: r.pos() }
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct ShardWrite {
     to: u32,
     kind: u32,

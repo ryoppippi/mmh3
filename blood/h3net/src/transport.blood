@@ -11,15 +11,22 @@ fn check(ok: bool) fails { std.Malformed } {
     if !ok { fail std.Malformed { at: 0 } }
 }
 
-fn read_bytes(fd: std.os.Fd, size: u64, allow_eof: bool) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
-    let data = std.bytes.Bytes.new()
-    while data.len() < size {
-        let count = std.sys.Net.recv_upto(fd, mut data, std.num.min(4194304, size - data.len()))?
+fn read_into(fd: std.os.Fd, mut data: std.bytes.Bytes, size: u64, allow_eof: bool) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let start = data.len()
+    check(size <= std.u64.MAX - start)?
+    let end = start + size
+    while data.len() < end {
+        let count = std.sys.Net.recv_upto(fd, mut data, std.num.min(4194304, end - data.len()))?
         if count == 0 {
-            if allow_eof && data.len() == 0 { break }
+            if allow_eof && data.len() == start { break }
             fail std.Malformed { at: data.len() }
         }
     }
+}
+
+fn read_bytes(fd: std.os.Fd, size: u64, allow_eof: bool) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let data = std.bytes.Bytes.new()
+    read_into(fd, mut data, size, allow_eof)?
     data.into_vec()
 }
 
@@ -31,7 +38,7 @@ fn send(fd: std.os.Fd, kind: h3wire.Kind, request: u64, descriptor: [u8], payloa
     if payload.len() > 0 { std.sys.Net.send(fd, payload)? }
 }
 
-fn expect(fd: std.os.Fd, kind: h3wire.Kind, request: u64, limit: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+fn expect_length(fd: std.os.Fd, kind: h3wire.Kind, request: u64, limit: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
     let header = h3wire.decode_header(read_bytes(fd, h3wire.HEADER_BYTES, false)?, BODY_LIMIT)?
     check(header.request == request)?
     if header.kind == .Error {
@@ -40,7 +47,11 @@ fn expect(fd: std.os.Fd, kind: h3wire.Kind, request: u64, limit: u64) -> Vec<u8>
         fail Remote { message }
     }
     check(header.kind == kind && header.length <= limit)?
-    read_bytes(fd, header.length, false)?
+    header.length
+}
+
+fn expect(fd: std.os.Fd, kind: h3wire.Kind, request: u64, limit: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    read_bytes(fd, expect_length(fd, kind, request, limit)?, false)?
 }
 
 fn product(a: u64, b: u64) -> u64 fails { std.Malformed } {

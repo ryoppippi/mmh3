@@ -6,6 +6,7 @@ pub const PROTOCOL: u32 = 5
 pub const HEADER_BYTES: u64 = 32
 pub const FRAMES_BYTES: u64 = 12
 pub const STEP_SHARD_BYTES: u64 = 8
+pub const SHARD_WRITE_BYTES: u64 = 29
 pub const VELOCITY_PART_BYTES: u64 = 24
 pub const TEXT_STATES_BYTES: u64 = 16
 pub const RDMA_ADDRESS_BYTES: u64 = 26
