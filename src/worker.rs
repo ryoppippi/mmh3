@@ -4850,9 +4850,9 @@ mod tests {
         for partial in [&[][..], &release[..release.len() - 1]] {
             let mut leader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (stream, _) = listener.accept().unwrap();
-            let guard = Some(Duration::from_secs(3));
-            stream.set_read_timeout(guard).unwrap();
-            leader.set_read_timeout(guard).unwrap();
+            let guard = Duration::from_secs(3);
+            stream.set_read_timeout(Some(guard)).unwrap();
+            leader.set_read_timeout(Some(guard)).unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut writer = BufWriter::new(stream);
             leader.write_all(partial).unwrap();
@@ -4866,8 +4866,8 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-            assert!(start.elapsed() < guard.unwrap());
-            assert_eq!(reader.get_ref().read_timeout().unwrap(), guard);
+            assert!(start.elapsed() < guard);
+            assert_eq!(reader.get_ref().read_timeout().unwrap(), Some(guard));
             assert_eq!(writer.get_ref().write_timeout().unwrap(), None);
             let (response, data) = worker::receive(&mut leader, 1).unwrap();
             assert_eq!((response.kind, data), (Kind::Canvas, vec![1]));
