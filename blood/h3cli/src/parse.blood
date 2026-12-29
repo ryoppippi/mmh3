@@ -119,6 +119,7 @@ priv fn video_settings(mut o: Options, keyframe: bool, refs: bool) fails { Error
     o.frames = frames + extra
     o.shift_video = real(o.raw, "shift-video", 12.0)?
     o.shift_audio = real(o.raw, "shift-audio", 3.0)?
+    if o.shift_video <= 0.0 || o.shift_audio <= 0.0 { fail bad("diffusion shifts must be positive") }
     o.schedule = choice(o.raw, "schedule", "uniform", ["uniform", "taomate", "pih3"])?
     o.sampler = choice(o.raw, "sampler", "euler", ["euler", "renoise"])?
     if o.schedule == "taomate" {
@@ -189,6 +190,7 @@ pub fn parse(command: str, args: [str]) -> Options fails { Error } {
     if o.vram_budget < 0.0 { fail bad("negative --vram-budget") }
     o.sparse_tau = real(m, "sparse-tau", 1.3)?
     o.sparse_start = real(m, "sparse-start", if o.attention == "sol" { 0.2 } else { 0.0 })?
+    if o.sparse_start < 0.0 || o.sparse_start > 1.0 { fail bad("--sparse-start must be between 0 and 1") }
     o.vsa_sparsity = fraction(m, "vsa-sparsity")?
     o.veda_sparsity = fraction(m, "veda-sparsity")?
     o.veda_reference_sparsity = fraction(m, "veda-reference-sparsity")?

@@ -93,6 +93,14 @@ on both ends when the worker requires a token. The leader speaks protocol 5 over
 to Rust and Blood workers. Repeat `--worker` to add machines. Use `--worker-units`
 after an address to assign any subset of `prompt,steps,video,audio`.
 
+The standalone leader can skip an unreachable machine when another one offers
+the same stage. A rejected handshake, an invalid reply or losing an advertised
+slot after the first connection stops the run. The GPU application requires all
+configured machines to answer. A connection and each direction of the handshake
+have separate ten-second limits. Subsequent messages have a 30-minute limit per
+read or write, including the body. These limits cover the leader's sockets to
+workers. They do not cover DNS lookup or traffic between ranks.
+
 The leader reads the DiT and any patch or LoRA to plan the steps and identify the
 weights. Keep those files available to the leader and the workers running the steps.
 The leader tokenises the prompt using the repository under `MMH3_ROOT` (the current

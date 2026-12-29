@@ -58,7 +58,7 @@ fn plan_session(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32]
 }
 
 fn begin_ranks(mut peers: [h3net.Worker], request: h3wire.OpenSession, payload: [u8])
-    needs { std.sys.Net, h3net.Route } fails { std.sys.IoError, std.Malformed, h3net.Remote } {
+    needs { h3net.Requests, h3net.Route } fails { std.sys.IoError, std.Malformed, h3net.Remote } {
     for i in 0..peers.len() {
         let hello = request.clone()
         hello.rank = i.to_u32()
@@ -70,7 +70,7 @@ fn begin_ranks(mut peers: [h3net.Worker], request: h3wire.OpenSession, payload: 
 
 fn combined_step(mut peers: [h3net.Worker], request: h3wire.OpenSession, layout: h3layout.PackedLayout,
                  tr: Trajectory, i: u32, sigma: f32) -> h3shard.Velocity
-    needs { std.sys.Net } fails { h3net.Remote, std.sys.IoError, std.Malformed } {
+    needs { h3net.Requests } fails { h3net.Remote, std.sys.IoError, std.Malformed } {
     let bytes = wire_floats(tr.samples.video)
     bytes.append_copy(wire_floats(tr.samples.audio))
     for j in 0..peers.len() {
@@ -91,12 +91,12 @@ fn combined_step(mut peers: [h3net.Worker], request: h3wire.OpenSession, layout:
 
 pub fn shared_sample(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32], conditions: Conditions,
     resize: (h3layout.GenerationShape,move Vec<f32>) -> Result<Vec<f32>,h3graph.Problem> from { resize })
-    -> Option<Samples> needs { h3net.Route, h3numeric.HostMath, h3server.Status, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio }
+    -> Option<Samples> needs { h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     if o.workers.is_empty() || o.command == "image" || o.attention == "veda" { return .None }
     let peers = Vec.new_linear<h3net.Worker>()
     defer finish_workers(move peers)
-    step_workers(o,mut peers)?
+    step_workers(.Configured,o,mut peers)?
     if peers.is_empty() { return .None }
     let plan = session_plan(o)?
     .Some(sample_on(mut peers,o,plan,shape,prompt,conditions,resize)?)
@@ -105,7 +105,7 @@ pub fn shared_sample(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: 
 fn sample_on(mut peers: [h3net.Worker], o: h3cli.Options, plan: SessionPlan, shape: h3layout.GenerationShape,
     prompt: [f32], conditions: Conditions,
     resize: (h3layout.GenerationShape,move Vec<f32>) -> Result<Vec<f32>,h3graph.Problem> from { resize })
-    -> Samples needs { h3net.Route, h3numeric.HostMath, h3server.Status, std.sys.Net, std.sys.Stdio }
+    -> Samples needs { h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     if peers.is_empty() { fail h3graph.Problem { message: "no diffusion worker" } }
     if prompt.len() == 0 || prompt.len() % CONTEXT_WIDTH != 0 {

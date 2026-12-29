@@ -38,59 +38,60 @@ fn resolve_remote(move o: h3cli.Options) -> h3cli.Options needs { std.sys.Env, s
 }
 
 fn remote_context(o: h3cli.Options, root: str) -> Vec<f32>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio }
+    needs { h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem, h3cli.Error } {
-    if !o.context.is_empty() { return load_context(o.context)? }
+    if !o.context.is_empty() { return load_context(o.context,CONTEXT_WIDTH)? }
     let ids = prompt_ids(o,root)?
-    remote_prompt(o,ids)? ?? fail h3graph.Problem { message: "no worker offers the prompt encoder" }
+    remote_prompt(.Alternatives,o,ids)? ?? fail h3graph.Problem { message: "no worker offers the prompt encoder" }
 }
 
 fn sample_remote(o: h3cli.Options, plan: SessionPlan, shape: h3layout.GenerationShape, prompt: [f32]) -> Samples
-    needs { h3net.Route, h3numeric.HostMath, h3server.Status, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio }
+    needs { h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     let peers = Vec.new_linear<h3net.Worker>()
     defer finish_workers(move peers)
-    step_workers(o,mut peers)?
+    step_workers(.Alternatives,o,mut peers)?
     sample_on(mut peers,o,plan,shape,prompt,Conditions {},{ current,move latent =>
         try resize_draft(current,move latent)
     })?
 }
 
 fn remote_generate(o: h3cli.Options, root: str)
-    needs { h3net.Route, h3numeric.HostMath, h3server.Status, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Process }
+    needs { h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Process }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem, h3cli.Error, h3media.Error } {
     let shape = dimensions(o)?
     h3media.check_ffmpeg(o.out,o.ffmpeg,shape.frames)?
     let plan = session_plan(o)?
     let prompt = remote_context(o,root)?
     let samples = sample_remote(o,plan,shape,prompt)?
-    let reply = remote_video(o,shape,samples.video)? ?? fail h3graph.Problem { message: "no worker offers the INT8 video decoder" }
-    let audio = remote_audio(o,shape.audio_frames,samples.audio)? ?? fail h3graph.Problem { message: "no worker offers the audio decoder" }
+    let reply = remote_video(.Alternatives,o,shape,samples.video)? ?? fail h3graph.Problem { message: "no worker offers the INT8 video decoder" }
+    let audio = remote_audio(.Alternatives,o,shape.audio_frames,samples.audio)? ?? fail h3graph.Problem { message: "no worker offers the audio decoder" }
     h3media.video_yuv(o.out,reply.body[reply.position..],audio,shape.width,shape.height,shape.frames,o.ffmpeg)?
 }
 
 fn run_leader(args: [str]) -> Option<str>
-    needs { h3net.Route, h3numeric.HostMath, h3server.Status, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    needs { h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
     if args.is_empty() || args[0] == "--help" {
         std.sys.Stdio.eprintln("Usage: mmh3-lead-blood generate --worker HOST[:PORT] (--prompt TEXT | --context FILE) --out PATH (--models DIR | --dit FILE) [options] --ffmpeg [arguments]")
         return .None
     }
     let message = try {
         let o = resolve_remote(h3cli.parse(args[0],args[1..])?)?
-        remote_generate(o,std.sys.Env.var("MMH3_ROOT") ?? ".")?
+        remote_generate(o,h3cli.repository_root())?
         return .None
     } catch {
         h3graph.Problem { message } => message
         h3media.Error { message } => message
         h3cli.Error { message } => message
         std.Malformed { at } => "malformed input at offset $at"
-        std.sys.IoError { path, .. } => "I/O error on $path"
+        std.sys.IoError { .. } => "I/O error"
     }
     .Some(message)
 }
 
 pub fn main() {
-    provide { std.sys.Host, std.os.Libc, SocketRoute, h3numeric.HostMath, h3server.Status.Silent } {
+    provide { std.sys.Host, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), std.os.Libc, SocketRoute, h3numeric.HostMath, h3server.Status.Silent } {
+        std.sys.Process.ignore_sigpipe()
         let .Some(problem) = run_leader(std.os.args()) else { return }
         std.sys.Stdio.eprintln("mmh3-lead-blood: $problem")
         std.os.exit(1)

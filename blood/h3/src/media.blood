@@ -82,7 +82,7 @@ fn read_media(mut o: h3cli.Options) -> Media needs { h3codec.Media, std.sys.Proc
 }
 
 fn multimodal(d: h3gpu.Device, o: h3cli.Options, root: str, media: Media, mut conditions: h3lead.Conditions) -> Vec<f32>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
+    needs { h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem, h3cli.Error } {
     if media.order.is_empty() { return embed_text(d,o,root)? }
     let start = std.perf.now_ns()

@@ -35,12 +35,12 @@ fn encoder_graph(mut g: h3graph.Graph, mut files: h3gpu.Files, path: str, ids: [
     context(mut g, ids, half)?
 }
 
-fn embed_text(d: h3gpu.Device, o: h3cli.Options, root: str) -> Vec<f32> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3cli.Error } {
-    if !o.context.is_empty() { return h3lead.load_values(o.context, "context")? }
+fn embed_text(d: h3gpu.Device, o: h3cli.Options, root: str) -> Vec<f32> needs { h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3cli.Error } {
+    if !o.context.is_empty() { return h3lead.saved_prompt(o.context,o.dit)? }
     let start = std.perf.now_ns()
     let ids = h3lead.prompt_ids(o,root)?
     let n = if o.command == "image" { std.num.min(ids.len(), 4096) } else { ids.len() }
-    let data = match h3lead.remote_prompt(o,ids[0..n])? {
+    let data = match h3lead.remote_prompt(.Configured,o,ids[0..n])? {
         .Some(states) => move states
         .None => encode_ids(d, o.text_encoder, ids[0..n], o.half_attention())?
     }
@@ -260,7 +260,7 @@ fn Denoiser.sample(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, o
 
 
 pub fn sample_latents(d: h3gpu.Device, mut o: h3cli.Options, root: str) -> (h3layout.GenerationShape, h3lead.Samples)
-    needs { std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, std.sys.Fs, std.sys.Process, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
+    needs { h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, std.sys.Fs, std.sys.Process, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem, h3media.Error, h3cli.Error } {
     let (shape, prompt, conditions) = conditioning(d, mut o, root)?
     let weights = h3gpu.Weights.new(d, h3gpu.Files.new())

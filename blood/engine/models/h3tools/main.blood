@@ -13,9 +13,9 @@ fn device(root: str) needs { std.sys.Fs, std.sys.Stdio, h3gpu.Gpu } fails { std.
     line("memory    ${format_bytes(free)} free of the ${format_bytes(data[0])} one process may hold")?
 }
 
-fn dispatch(command: str, args: [str]) needs { std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
+fn dispatch(command: str, args: [str]) needs { h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
     fails { h3media.Error, h3cli.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
-    let root = std.sys.Env.var("MMH3_ROOT") ?? "."
+    let root = h3cli.repository_root()
     match command {
         "inspect" => inspect(args)?
         "latent" => latent(root, args)?
@@ -29,7 +29,7 @@ fn dispatch(command: str, args: [str]) needs { std.sys.Net, std.sys.Dns, h3codec
 }
 
 
-fn run_command(args: [str]) -> Option<str> needs { std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk } {
+fn run_command(args: [str]) -> Option<str> needs { h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk } {
     let problem = try {
         dispatch(args[0], args[1..])?
         return .None
@@ -44,7 +44,7 @@ fn run_command(args: [str]) -> Option<str> needs { std.sys.Net, std.sys.Dns, h3c
 }
 
 pub fn main() {
-    provide { h3codec.Media, std.sys.Host, std.tasks.PoolTasks, std.os.Libc, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
+    provide { h3codec.Media, std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), std.os.Libc, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
         let args = std.os.args()
         if args.is_empty() || args[0] == "--help" {
             std.sys.Stdio.eprintln(USAGE)

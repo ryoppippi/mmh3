@@ -18,13 +18,13 @@ pub fn endpoint(value: str) -> std.sys.SocketAddr needs { std.sys.Dns } fails { 
 }
 
 pub fn connect_worker(value: str, token: str, consistent: bool, slot: u32) -> h3net.Worker
-    needs { std.sys.Dns, std.sys.Net } fails { std.sys.IoError, std.Malformed, h3net.Remote, h3graph.Problem } {
+    needs { std.sys.Dns, h3net.Requests, std.sys.Net } fails { std.sys.IoError, std.Malformed, h3net.Remote, h3graph.Problem } {
     let hello = h3wire.Hello { leader: "mmh3-blood", token: token.clone(), rdma: [], protocol: h3wire.PROTOCOL, consistent, device: slot }
     h3net.connect(endpoint(value)?, hello, h3net.BODY_LIMIT)?
 }
 
 pub fn probe_worker(value: str, token: str)
-    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Dns, h3net.Requests, std.sys.Net, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, h3net.Remote, h3graph.Problem } {
     let w = connect_worker(value,token,false,0)?
     defer h3net.disconnect(move w)?

@@ -7,7 +7,7 @@ priv layer WorkerResidency(state: std.sync.Shared<std.sync.Mutex<StepState>>): h
 }
 
 fn worker_cli(root: str, args: [str])
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
     fails { h3cli.Error, h3graph.Problem, h3net.Remote, std.sys.IoError, std.Malformed } {
     let m = Map.new<str,str>()
     let i: u64 = 0

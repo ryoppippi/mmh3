@@ -84,28 +84,28 @@ priv layer TestWorker(digest: u64, capabilities: u32, decline: bool): h3net.Mode
 }
 
 priv fn run_fixture(o: h3cli.Options)
-    needs { h3net.Route, h3numeric.HostMath, h3server.Status, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio }
+    needs { h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     let shape = dimensions(o)?
     let plan = session_plan(o)?
-    let .Some(context) = remote_prompt(o,[7])? else { fail h3graph.Problem { message: "missing fixture encoder" } }
+    let .Some(context) = remote_prompt(.Alternatives,o,[7])? else { fail h3graph.Problem { message: "missing fixture encoder" } }
     let samples = sample_remote(o,plan,shape,context)?
-    let .Some(frames) = remote_video(o,shape,samples.video)? else { fail h3graph.Problem { message: "missing fixture video" } }
+    let .Some(frames) = remote_video(.Alternatives,o,shape,samples.video)? else { fail h3graph.Problem { message: "missing fixture video" } }
     assert frames.body[frames.position..].len() == 7680 && frames.body[frames.position] == 128
-    let .Some(audio) = remote_audio(o,shape.audio_frames,samples.audio)? else { fail h3graph.Problem { message: "missing fixture audio" } }
+    let .Some(audio) = remote_audio(.Alternatives,o,shape.audio_frames,samples.audio)? else { fail h3graph.Problem { message: "missing fixture audio" } }
     assert audio.len() == 12800 && audio[12799] == 0.0
 }
 
 test "a leader needs only the DiT to request prompt, steps, whole video and audio" {
-    provide { std.sys.Host, std.tasks.PoolTasks, SocketRoute, h3numeric.HostMath, h3server.Status.Silent } { check_leader(false)? }
+    provide { std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), SocketRoute, h3numeric.HostMath, h3server.Status.Silent } { check_leader(false)? }
 }
 
 test "a leader skips unavailable addresses, tries the next video worker and prefers spare audio capacity" {
-    provide { std.sys.Host, std.tasks.PoolTasks, SocketRoute, h3numeric.HostMath, h3server.Status.Silent } { check_leader(true)? }
+    provide { std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), SocketRoute, h3numeric.HostMath, h3server.Status.Silent } { check_leader(true)? }
 }
 
 priv fn check_leader(with_spares: bool)
-    needs { std.tasks.Tasks, h3net.Route, h3numeric.HostMath, h3server.Status, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Env }
+    needs { std.tasks.Tasks, h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Env }
     fails { std.sys.IoError, std.Malformed, h3cli.Error } {
     let temp = std.r#test.TempDir.new()?
     defer std.r#test.TempDir.close_quiet(move temp)
@@ -149,5 +149,121 @@ test "a leader refuses missing or local stages before it reads a checkpoint" {
         args.push("--ffmpeg")
         let o = h3cli.parse("generate",args)?
         assert (try require_workers(o)).is_err()
+    }
+}
+
+test "an accepted connection with no welcome expires" {
+    provide { std.sys.Host, std.tasks.PoolTasks, h3net.Timed(50000000,h3net.OPERATION_NS) } {
+        let listener = h3net.listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close(move listener)?
+        let parent = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let hello = h3wire.Hello { leader: "test", token: "", rdma: [], protocol: h3wire.PROTOCOL, consistent: false, device: 0 }
+        scope {
+            let task = fork {
+                try {
+                    let peer = h3net.connect(parent,hello,1048576)?
+                    h3net.disconnect(move peer)?
+                    false
+                } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => true
+                    _ => { std.sys.Stdio.eprintln("expected the worker greeting to time out"); false }
+                }
+            }
+            let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+            let expired = std.tasks.Task.join_ok(move task)
+            let .Some(quiet) = move accepted else { assert false; return }
+            std.sys.Net.close(move quiet)?
+            assert expired
+        }
+    }
+}
+
+priv fn test_options(address: str) -> h3cli.Options {
+    h3cli.Options {
+        command: "generate", out: "test.nut", consistent: true, video_vae: h3cli.VIDEO_VAE_INT8_FILE,
+        workers: [h3cli.Machine { local: false, address: address.clone() }]
+    }
+}
+
+test "only the remote-only leader can skip an unavailable first slot" {
+    provide { std.sys.Host, std.tasks.PoolTasks, h3net.Timed(50000000,h3net.OPERATION_NS) } {
+        let listener = h3net.listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close(move listener)?
+        let address = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        for policy in [Placement.Configured,Placement.Alternatives] {
+            for slot in [0u32,1u32] {
+                let absent = try {
+                    let offer = offered(policy,address,"",true,slot)?
+                    match move offer {
+                        .Some(w) => { h3net.disconnect(move w) ?? (); false }
+                        .None => true
+                    }
+                } catch {
+                    h3graph.Problem { .. } => false
+                }
+                assert absent == (policy == .Alternatives && slot == 0)
+            }
+        }
+    }
+}
+
+test "the last live diffusion worker can decode audio without reconnecting to the first" {
+    provide { std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS) } {
+        let listener = h3net.listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close(move listener)?
+        let address = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let o = test_options(address)
+        o.workers.push(h3cli.Machine { local: false,address: address.clone() })
+        scope {
+            let task = fork {
+                let data: Option<Option<Vec<f32>>> = try remote_audio(.Alternatives,o,8,Vec.filled<f32>(512,0.0))
+                data is .Some(.Some(samples)) && samples.len() == 12800
+            }
+            for decline in [true,false] {
+                provide { TestWorker(0,12,decline) } {
+                    let served: Option<()> = try h3net.serve_one(listener,"",2097152)
+                    assert served.is_some()
+                }
+            }
+            assert std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+test "an exhausted video decoder and a rejected handshake are errors in either application" {
+    provide { std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), TestWorker(0,15,true) } {
+        let listener = h3net.listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close(move listener)?
+        let address = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let o = test_options(address)
+        let shape = h3layout.GenerationShape.new(32,32,5)?
+        for policy in [Placement.Configured,Placement.Alternatives] {
+            for reject in [false,true] {
+                scope {
+                    let task = fork {
+                        try {
+                            let _ = remote_video(policy,o,shape,Vec.filled<f32>(192,0.0))?
+                            false
+                        } catch {
+                            h3graph.Problem { message } => {
+                                if reject { message == "worker $address rejected the handshake for slot 0" }
+                                else { message == "worker $address declined video decoding" }
+                            }
+                        }
+                    }
+                    let token = if reject { "different" } else { "" }
+                    let served: Option<()> = try h3net.serve_one(listener,token,2097152)
+                    if !reject { assert served.is_some() }
+                    assert std.tasks.Task.join_ok(move task)
+                }
+            }
+        }
+    }
+}
+
+test "video generation rejects image-only save flags during parsing" {
+    for flag in ["--save-context","--save-latent"] {
+        let args = ["--worker","127.0.0.1","--out","out.mp4","--prompt","test",flag.clone(),"states","--ffmpeg"]
+        assert (try h3cli.parse("generate",args)).is_err()
     }
 }

@@ -21,6 +21,11 @@ pub fn attention_method(o: Options, vsa_gates: bool) -> str {
     if vsa_gates { "vsa" } else { "dense" }
 }
 
+pub fn repository_root() -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("MMH3_ROOT") ?? "."
+    if root.is_empty() { "." } else { root }
+}
+
 pub fn models_directory(o: Options) -> Option<str> needs { std.sys.Env } {
     if o.raw.contains("models") { return .Some(o.models.clone()) }
     std.sys.Env.var("MMH3_MODELS")

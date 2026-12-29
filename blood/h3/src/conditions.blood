@@ -95,7 +95,7 @@ fn encode_conditions(mut c: h3lead.Conditions, d: h3gpu.Device, o: h3cli.Options
 }
 
 fn conditioning(d: h3gpu.Device, mut o: h3cli.Options, root: str) -> (h3layout.GenerationShape,Vec<f32>,h3lead.Conditions)
-    needs { std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, std.sys.Fs, std.sys.Process, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
+    needs { h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, std.sys.Fs, std.sys.Process, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem, h3media.Error, h3cli.Error } {
     let media = read_media(mut o)?
     let shape = h3lead.dimensions(o)?
