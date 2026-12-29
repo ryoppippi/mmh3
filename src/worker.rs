@@ -1093,9 +1093,8 @@ fn staging_region(slot: &mut Option<Region>, bytes: usize) -> Result<&mut Region
 fn registered_probe(body: &[u8]) -> Option<usize> {
     // Socket probes contain arbitrary bytes, including zero-filled blocks as big as a descriptor.
     let (request, used) = Canvas::decode(body).ok()?;
-    // The descriptor stores a 64-bit chunk, but Canvas::decode only keeps the low word.
     if used != body.len()
-        || !body.starts_with(&0u64.to_le_bytes())
+        || request.chunk != 0
         || request.remote_address != 0
         || !request.remote_keys.is_empty()
         || request.handed != 0
@@ -1951,7 +1950,11 @@ fn session(
                         #[cfg(feature = "cuda")]
                         if let Some(region) = rdma
                             .as_ref()
-                            .and_then(|_| staging_region(&mut staging, payload.len()).ok())
+                            .and_then(|_| {
+                                staging_region(&mut staging, payload.len())
+                                    .inspect_err(|error| eprintln!("chunk {chunk}: using TCP after registration failed: {error}"))
+                                    .ok()
+                            })
                         {
                             region.as_mut_slice()[..payload.len()].copy_from_slice(&payload);
                             let canvas = Canvas {
@@ -1977,10 +1980,6 @@ fn session(
                             remote_keys: Vec::new(),
                             handed: 0,
                         };
-                        println!(
-                            "decoded chunk {chunk} in {:.1} s, {megabytes} MiB back",
-                            started.elapsed().as_secs_f64()
-                        );
                         let descriptor = canvas.encode();
                         if payload.len() as u64 > BODY_LIMIT - descriptor.len() as u64 {
                             reply(
@@ -1991,6 +1990,10 @@ fn session(
                             )?;
                             continue;
                         }
+                        println!(
+                            "decoded chunk {chunk} in {:.1} s, {megabytes} MiB back",
+                            started.elapsed().as_secs_f64()
+                        );
                         reply(&mut writer, Kind::Canvas, &descriptor, &payload)?;
                     }
                     Err(error) => {
