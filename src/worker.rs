@@ -1804,8 +1804,9 @@ fn session(
                     // What else this card holds goes first when a step runs short of memory, since
                     // the DiT is lent and a step that has reached its peers cannot run again.
                     let served = serve_shard(
-                        &mut reader,
-                        &mut writer,
+                        (&mut reader, &mut writer),
+                        #[cfg(feature = "metal")]
+                        slots.len(),
                         &dit,
                         &open,
                         &body[payload..],
@@ -3990,8 +3991,8 @@ fn session_shard(
 /// session. It holds the DiT and the registered regions for the whole run.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn serve_shard(
-    reader: &mut BufReader<TcpStream>,
-    writer: &mut BufWriter<TcpStream>,
+    (reader, writer): (&mut BufReader<TcpStream>, &mut BufWriter<TcpStream>),
+    #[cfg(feature = "metal")] slots: usize,
     dit: &Dit,
     open: &OpenSession,
     payload: &[u8],
@@ -4063,7 +4064,7 @@ fn serve_shard(
     // Once the worker sends SessionReady the leader depends on it for every step.
     #[cfg(feature = "metal")]
     let prepared = {
-        dit.prepare_rank(tokens, shard.own_heads(), room)?;
+        dit.prepare_shared_rank(tokens, shard.own_heads(), slots, room)?;
         dit.prepare_text(&inputs.context)?
     };
     // A rank's only socket when a session opens is the one the leader opened. The leader is not a

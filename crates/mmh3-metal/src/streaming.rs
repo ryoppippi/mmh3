@@ -15,7 +15,7 @@
 //! device says it has left whether a whole checkpoint fits, and keeps back units only within it.
 
 use crate::model::{Loaded, Weight, Weights};
-use crate::{Error, PAGE, Region, Result, free_bytes};
+use crate::{Error, PAGE, Region, Result, free_bytes, memory_budget};
 use mmh3_core::safetensors::{SafeTensors, TensorInfo};
 use mmh3_core::streaming::{Arrangement, Files, Piece, Unit, UnitReader, UnitTensor};
 use std::collections::{HashMap, VecDeque};
@@ -172,6 +172,7 @@ pub(crate) struct Stream {
     loaded: Vec<bool>,
     /// The memory a call computes in that the kept units were chosen beside, once they were.
     settled: Option<usize>,
+    local_ranks: usize,
     loader: Option<Loader>,
     /// The regions units read on the way take turns in, which nothing holds.
     spare: Vec<Arc<Region>>,
@@ -181,6 +182,17 @@ pub(crate) struct Stream {
     regions: usize,
     /// Whether units may be kept back at all.
     keeps: bool,
+}
+
+// Sibling ranks may have planned the same free bytes before loading a single block.
+// Bound the whole plan, including work and read regions, even on a warm start.
+fn rank_room(free: usize, held: usize, budget: usize, slots: usize, fixed: usize) -> (usize, bool) {
+    let available = free.saturating_add(held);
+    if slots <= 1 {
+        return (available, false);
+    }
+    let share = (budget / slots).saturating_sub(fixed);
+    (available.min(share), available >= share)
 }
 
 impl Stream {
@@ -202,6 +214,7 @@ impl Stream {
             projections: None,
             give_up,
             settled: None,
+            local_ranks: 1,
             loader: None,
             spare: Vec::new(),
             used: VecDeque::new(),
@@ -453,8 +466,10 @@ impl Stream {
         &mut self,
         weights: &Weights,
         work: usize,
+        local_ranks: usize,
         release: &mut dyn FnMut() -> bool,
     ) -> Result<()> {
+        self.local_ranks = local_ranks;
         self.plan(weights, work, release)?;
         if self.kept.iter().all(|&keep| keep) {
             let count = self.give_up.len();
@@ -489,12 +504,16 @@ impl Stream {
                 .map(|tensor| tensor.bytes())
                 .sum();
             let total = self.total();
+            let fixed = if self.local_ranks > 1 {
+                weights.fixed_bytes()
+            } else {
+                0
+            };
             loop {
-                let available = free_bytes()?
-                    .saturating_add(held)
-                    .saturating_sub(work)
-                    .saturating_sub(HEADROOM);
-                if available >= total || !release() {
+                let (free, budget) = memory_budget()?;
+                let (room, bounded) = rank_room(free, held, budget, self.local_ranks, fixed);
+                let available = room.saturating_sub(work).saturating_sub(HEADROOM);
+                if available >= total || bounded || !release() {
                     break available;
                 }
             }
@@ -737,6 +756,20 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn sibling_plans_fit_together_in_either_load_order() {
+        let budget = 10_001;
+        let first = rank_room(budget - 200, 0, budget, 2, 200);
+        assert_eq!(first, (4_800, true));
+        let second = rank_room(budget - 200 - 400, 0, budget, 2, 400);
+        assert_eq!(second, rank_room(budget - 5_000 - 400, 0, budget, 2, 400));
+        assert_eq!(first.0 + 200 + second.0 + 400, budget - 1);
+        assert_eq!(rank_room(100, 4_700, budget, 2, 200), first);
+        assert_eq!(rank_room(100, 4_600, budget, 2, 200), (4_700, false));
+        assert_eq!(rank_room(100, 0, budget, 2, 6_000), (0, true));
+        assert_eq!(rank_room(6_500, 2_500, budget, 1, 200), (9_000, false));
+    }
+
+    #[test]
     fn changing_heads_only_discards_the_projection_and_streams_both_parts_together() {
         let file = SafeTensors::open(Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -783,7 +816,9 @@ mod tests {
         let split = stream.units[0].bytes() + stream.units[count].bytes();
         assert_eq!(stream.total(), last * split + unsplit);
         assert!(weights.array(&format!("{last}.projection")).is_ok());
-        stream.prepare_worker(&weights, 1, &mut || false).unwrap();
+        stream
+            .prepare_worker(&weights, 1, 1, &mut || false)
+            .unwrap();
         assert!(stream.loaded.iter().all(|&loaded| loaded));
         select(&mut stream, 0).unwrap();
         assert!(stream.loaded.iter().all(|&loaded| loaded));
@@ -827,7 +862,9 @@ mod tests {
                 assert!(weights.array(&norm).is_err());
             }
         }
-        stream.prepare_worker(&weights, 1, &mut || false).unwrap();
+        stream
+            .prepare_worker(&weights, 1, 1, &mut || false)
+            .unwrap();
         assert!(stream.loaded.iter().all(|&loaded| loaded));
     }
 

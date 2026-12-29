@@ -310,6 +310,22 @@ pub(crate) struct Weights {
 }
 
 impl Weights {
+    /// The base tensors and adapters stay on the device even when no streamed block does.
+    pub(crate) fn fixed_bytes(&self) -> usize {
+        let weights = self.tensors.values().map(|weight| weight.buffer.0.reserved);
+        let adapters = self.adapters.values().map(|adapter| match adapter {
+            Adapter::Fp32 { down, up, .. } => down.buffer.0.reserved + up.buffer.0.reserved,
+            Adapter::Fp16 {
+                down, up, rotated, ..
+            } => {
+                down.0.reserved
+                    + up.0.reserved
+                    + rotated.as_ref().map_or(0, PackedRows::allocated_bytes)
+            }
+        });
+        weights.chain(adapters).sum()
+    }
+
     pub fn load(file: &SafeTensors, prefix: &str) -> Result<Self> {
         Self::load_selected(file, prefix, |_| true)
     }
