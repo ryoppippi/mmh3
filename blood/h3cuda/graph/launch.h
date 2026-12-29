@@ -13,5 +13,7 @@ using Product = cudaError_t(const char *, void *const *, size_t, const uint32_t 
 
 Kernel launch_ops;
 Kernel launch_attention;
+cudaError_t launch_bf16(const char *, void *const *, const size_t *, size_t, const uint32_t *,
+                        size_t, uint64_t, unsigned, bool, cudaStream_t);
 Product launch_gemm;
 Product launch_convolution;

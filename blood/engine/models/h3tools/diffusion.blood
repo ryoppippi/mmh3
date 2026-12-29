@@ -139,7 +139,7 @@ fn diffusion(root: str, mut r: Request)
     }
     let prep = base.clone()
     let x = prep.floats(tags.len(),model.text_cols,move context.data)?
-    let y = h3.refine(mut prep,model,x,h3.Attention { half: o.attention_precision != "fp32", int8: o.attention_precision == "int8-fp16", fused_qkv: d.fused_qkv })?
+    let y = h3.refine(mut prep,model,x,h3.Attention { precision: h3.denoiser_precision(o)?, fused_qkv: d.fused_qkv })?
     let projection = h3.run_one(d,weights.files,prep,Map.new(),y)?
     if !sample { line("comparing final velocities only, the graph does not expose intermediate DiT blocks")? }
     for i in begin..end {

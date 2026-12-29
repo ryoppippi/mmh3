@@ -4,7 +4,7 @@ namespace h3
 pub struct Step {
     sigma: f32, next: f32, video_shift: f32 = 1.0, audio_shift: f32 = 1.0
     dwd: bool = false, sparse: Option<h3layout.SparseMethod> = .None
-    half: bool = true, int8_attention: bool = false, windows: u64 = 1
+    precision: AttentionPrecision = .Fp16, windows: u64 = 1
     rank: Option<h3wire.ShardSpan> = .None
     fused_qkv: bool = false
 }
@@ -141,7 +141,7 @@ pub fn step(mut g: h3graph.Graph, model: Model, layout: h3layout.PackedLayout, c
     }
     let rows = g.words(move indices)?
     let time = g.floats(steps.values.len(), model.rank, steps.time_embedding(model.table, model.grid, model.rank))?
-    let mode = Attention { half: cfg.half, int8: cfg.int8_attention, windows: cfg.windows, rank: cfg.rank, fused_qkv: cfg.fused_qkv }
+    let mode = Attention { precision: cfg.precision, windows: cfg.windows, rank: cfg.rank, fused_qkv: cfg.fused_qkv }
     let plan: Option<h3layout.VsaPlan> = .None
     if cfg.sparse is .Some(method) {
         match method {

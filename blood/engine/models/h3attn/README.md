@@ -15,6 +15,11 @@ The caller sets `half` only when the device supports matrix units.
   Norms each hold dim values. Optional angles have one row per token and
   at most dim / 2 columns. FP16 requires dim 64, 96 or 128. INT8 scores
   require FP16 and dim 128.
+- `dense_bf16(mut g, qkv, heads, q, k, epsilon, angles, windows)?` takes fused
+  FP32 rows in [tokens, 3, heads, 128] order and two 128-element norm weights.
+  The CUDA kernels normalise and optionally rotate the packed BF16 rows in
+  place, then attend within each window. Each window is a separate batch item.
+  Only the final attention output converts back to FP32.
 - `inputs` takes the arguments of `fused` through `int8` and returns
   reusable prepared inputs. For DWD, allocate one [tokens, heads × dim]
   output and call `attend_windows(mut g, x, nq, queries, nk, keys, output)?`

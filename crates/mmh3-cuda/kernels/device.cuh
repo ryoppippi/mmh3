@@ -32,7 +32,8 @@ struct Mmh3SharedMemory {
     std::atomic<int> configured[MMH3_MAX_DEVICES];
 };
 
-// Gives `kernel` the shared memory it asks for, once per device.
+// Blood can select any visible CUDA ordinal. Beyond the Rust device table the
+// fixed-size request remains valid, but there is no slot to cache the result.
 //
 // NOTE: two threads reaching an unconfigured device set the same attribute to the same value, and
 // the driver takes it as many times as it is given, so the slot needs no lock.
@@ -40,15 +41,18 @@ template <typename Kernel>
 inline cudaError_t mmh3_configure_shared_memory(Mmh3SharedMemory &state, Kernel kernel,
                                                 int shared_bytes) {
     const int device = mmh3_current_device();
-    if (device < 0 || device >= MMH3_MAX_DEVICES) {
+    if (device < 0) {
         return cudaErrorInvalidDevice;
     }
-    if (const int kept = state.configured[device].load(std::memory_order_relaxed); kept != 0) {
+    auto *slot = device < MMH3_MAX_DEVICES ? &state.configured[device] : nullptr;
+    if (const int kept = slot ? slot->load(std::memory_order_relaxed) : 0; kept != 0) {
         return static_cast<cudaError_t>(kept - 1);
     }
     const cudaError_t status =
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
-    state.configured[device].store(static_cast<int>(status) + 1, std::memory_order_relaxed);
+    if (slot) {
+        slot->store(static_cast<int>(status) + 1, std::memory_order_relaxed);
+    }
     return status;
 }
 

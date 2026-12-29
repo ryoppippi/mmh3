@@ -196,15 +196,31 @@ test "the prompt and denoiser use the selected attention precision" {
     }
 }
 
-test "the portable graph never treats BF16 or FP8 as FP16" {
+test "CUDA accepts dense BF16 only for a local denoiser" {
+    let image = parse("image", ["--prompt","boat","--out","a.png","--attention-precision","bf16"])?
+    assert graph_precision(image,"cuda",true)?.attention == "bf16"
+    assert (try graph_precision(image,"metal",true)).is_err()
+    assert (try graph_precision(image,"cuda",false)).is_err()
+    let video = parse("generate", ["--prompt","boat","--out","a.mp4","--attention","dense","--attention-precision","bf16"])?
+    assert graph_precision(video,"cuda",true)?.attention == "bf16"
+    for method in ["sol","vsa","veda"] {
+        let sparse = video.clone()
+        sparse.attention = method.clone()
+        assert (try graph_precision(sparse,"cuda",true)).is_err()
+    }
+    let auto = parse("generate", ["--prompt","boat","--out","a.mp4","--attention-precision","bf16"])?
+    assert (try graph_precision(auto,"cuda",true)).is_err()
+    let worker = parse("generate", ["--prompt","boat","--out","a.mp4","--attention","dense","--attention-precision","bf16","--worker","w"])?
+    assert (try graph_precision(worker,"cuda",true)).is_err()
+}
+
+test "the graph keeps FP16 as the default and rejects FP8" {
     let opts = parse("image", ["--prompt","boat","--out","a.png"])?
     for name in ["metal","cuda"] {
         assert graph_precision(opts,name,true)?.attention == "fp16"
         assert (try graph_precision(opts,name,false)).is_err()
-        for mode in ["bf16", "int8-fp8"] {
-            let alt = parse("image", ["--prompt","boat","--out","a.png","--attention-precision",mode.clone()])?
-            assert (try graph_precision(alt,name,true)).is_err()
-        }
+        let alt = parse("image", ["--prompt","boat","--out","a.png","--attention-precision","int8-fp8"])?
+        assert (try graph_precision(alt,name,true)).is_err()
     }
 }
 

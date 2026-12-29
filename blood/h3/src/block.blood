@@ -92,9 +92,21 @@ fn modulated(mut g: h3graph.Graph, x: h3graph.Buffer, m: h3graph.Buffer, rows: h
     out
 }
 
+@derive(Copy, Eq)
+pub enum AttentionPrecision { Fp32, Fp16, Int8Fp16, Bf16 }
+
+pub fn denoiser_precision(o: h3cli.Options) -> AttentionPrecision fails { h3graph.Problem } {
+    match o.attention_precision {
+        "" | "fp16" => .Fp16
+        "fp32" => .Fp32
+        "int8-fp16" => .Int8Fp16
+        "bf16" => .Bf16
+        _ => fail h3graph.Problem { message: "unsupported denoiser attention precision" }
+    }
+}
+
 pub struct Attention {
-    half: bool = true
-    int8: bool = false
+    precision: AttentionPrecision = .Fp16
     vsa: bool = false
     veda: Option<h3veda.Pass> = .None
     sparse: Option<h3attn.SparsePass> = .None
@@ -116,16 +128,26 @@ fn attention_inputs(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: O
     let q = g.vector("${p}.attn.q_norm.weight")?
     let k = g.vector("${p}.attn.k_norm.weight")?
     let name = "${p}.attn.qkv_proj"
-    if mode.fused_qkv && mode.half && !mode.int8 {
+    if mode.fused_qkv && mode.precision == .Fp16 {
         if x.qkv(mut g, name, heads, q, k, 0.00001, angles)? is .Some((query, key, value)) {
             return h3attn.Inputs.from_half(query, key, value, heads, 128)?
         }
     }
     let qkv = x.project(mut g, name)?
-    h3attn.inputs(mut g, qkv, heads, q, k, 0.00001, angles, mode.half, false, mode.int8)?
+    h3attn.inputs(mut g, qkv, heads, q, k, 0.00001, angles, mode.precision != .Fp32, false, mode.precision == .Int8Fp16)?
 }
 
 fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Option<h3graph.Buffer>, mode: Attention, layer: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    if mode.precision == .Bf16 {
+        if !mode.rank.is_none() || !mode.veda.is_none() || !mode.sparse.is_none() || mode.vsa {
+            fail h3graph.Problem { message: "BF16 attention requires a local dense step" }
+        }
+        let q = g.vector("${p}.attn.q_norm.weight")?
+        let k = g.vector("${p}.attn.k_norm.weight")?
+        let qkv = x.project(mut g,"${p}.attn.qkv_proj")?
+        let result = h3attn.dense_bf16(mut g,qkv,heads,q,k,0.00001,angles,mode.windows)?
+        return h3linear.linear(mut g,result,"${p}.attn.out_proj")?
+    }
     if mode.rank is .Some(span) {
         let .Plain(local) = x else { fail h3graph.Problem { message: "expected normalised local rows" } }
         let .Some(rotation) = angles else { fail h3graph.Problem { message: "missing rotation for shared step" } }
@@ -139,7 +161,7 @@ fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Opt
         let queries = rotated_slice(mut g,part,q,count,0,rotation)?
         let keys = rotated_slice(mut g,part,k,count,width,rotation)?
         let values = g.slice(part,0,part.rows,2*width,width)?
-        let result = h3attn.attention(mut g,queries,keys,values,count,count,false,mode.half)?
+        let result = h3attn.attention(mut g,queries,keys,values,count,count,false,mode.precision != .Fp32)?
         let whole = g.scatter(result,span.tokens[0].to_u64(),local.rows,first*h3shard.HEAD_DIM,heads*h3shard.HEAD_DIM)?
         return h3linear.linear(mut g,whole,"${p}.attn.out_proj")?
     }

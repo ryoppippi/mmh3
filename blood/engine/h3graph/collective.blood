@@ -17,14 +17,12 @@ pub fn Graph.scatter(mut g: Graph, attended: Buffer, row: u64, count: u64, col: 
         col > width || attended.cols > width-col || width > 4294967295/count {
         fail Problem { message: "invalid share of the attention result" }
     }
-    let sent = g.bind(attended.rows,attended.cols,2*attended.len(),.Empty)?
-    g.run("to_bf16",[attended,sent],[sent.len().to_u32(),0],sent.len(),false)?
+    let sent = g.to_bf16(attended)?
     let received = g.bind(count,width,count*width*2,.Empty)?
     g.touch(sent)?
     g.touch(received)?
     g.ops.push(.Scatter { sent,received })
-    let out = g.empty(count,width)?
-    g.run("from_bf16",[received,out],[out.len().to_u32(),0],out.len(),false)?
+    let out = g.from_bf16(received)?
     // Only neighbouring ranks round to BF16. Our own columns stay in FP32.
     let own = g.slice(attended,row,count,0,attended.cols)?
     g.run("copy_rows",[own,out],[own.len().to_u32(),own.cols.to_u32(),width.to_u32(),0,col.to_u32()],own.len(),false)?

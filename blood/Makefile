@@ -8,6 +8,7 @@ GPU := engine/models/h3gpu
 RUNTIME := $(GPU)/lib/libmmh3gpu.a
 METAL := ../crates/mmh3-metal
 CUDA := h3cuda/graph
+CUDA_KERNELS := ../crates/mmh3-cuda/kernels
 MODEL_OPS := $(METAL)/kernels/ops.metal engine/models/h3audio/prepare.metal \
              engine/models/h3reference/prepare.metal engine/models/h3upscale/layout.metal
 HOST_TESTS := h3numeric h3graph h3cpu h3gpu h3linear h3attn h3vae h3dwd h3audio h3qwen h3reference h3upscale \
@@ -35,6 +36,10 @@ test: $(RUNTIME) codecs
 	$(BLOOD) test $(HOST_TESTS) --timeout 180
 
 host-test: | $(OUT)
+	$(CXX) -std=c++17 -Wall -Wextra -Werror $(CUDA)/tests/bf16.cpp -o $(OUT)/bf16-test
+	$(OUT)/bf16-test
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -I$(CUDA)/ops/tests -I$(CUDA_KERNELS) $(CUDA)/tests/device.cpp -o $(OUT)/device-test
+	$(OUT)/device-test
 	$(MAKE) -C engine/models/h3codec test-abi test-native
 	$(CXX) -std=c++17 -Wall -Wextra -Werror $(CUDA)/tests/video.cpp -o $(OUT)/video-test
 	$(OUT)/video-test
@@ -69,8 +74,8 @@ else
 export LIBRARY_PATH := $(CUDA_HOME)/lib64:$(LIBRARY_PATH)
 NVFLAGS := -std=c++17 -O2 -arch=$(CUDA_ARCH) -Xcompiler=-fPIC
 OBJ := $(OUT)/$(CUDA_ARCH)
-BENCH := ../crates/mmh3-cuda/kernels
 OBJECTS := $(addprefix $(OBJ)/,runtime.o ops.o attention.o gemm.o video.o bench_memory.o mma_peak.o)
+OBJECTS += $(OBJ)/bf16.o $(OBJ)/native_attention.o $(OBJ)/native_qk_norm.o
 
 $(OBJ):
 	mkdir -p "$@"
@@ -84,10 +89,19 @@ $(OBJ)/ops.o: $(OUT)/ops.cu | $(OBJ)
 $(OBJ)/attention.o: $(CUDA)/attention/attention.cu | $(OBJ)
 	$(NVCC) $(NVFLAGS) -c "$<" -o "$@"
 
+$(OBJ)/bf16.o: $(CUDA)/attention/bf16.cu $(CUDA)/launch.h $(CUDA_KERNELS)/tensor_core.cuh | $(OBJ)
+	$(NVCC) $(NVFLAGS) -I$(CUDA_KERNELS) -c "$<" -o "$@"
+
+# Pre-TMA PTX would JIT trap instructions on devices that select TMA at runtime.
+$(OBJ)/native_%.o: $(CUDA_KERNELS)/%.cu $(wildcard $(CUDA_KERNELS)/*.cuh) | $(OBJ)
+	$(if $(filter sm_%,$(CUDA_ARCH)),,$(error CUDA_ARCH must be a machine target such as sm_89))
+	$(NVCC) -std=c++17 -O3 -lineinfo -Xcompiler=-fPIC \
+	    -gencode=arch=$(patsubst sm_%,compute_%,$(CUDA_ARCH)),code=$(CUDA_ARCH) -c "$<" -o "$@"
+
 $(OBJ)/gemm.o: $(CUDA)/gemm/gemm.cu | $(OBJ)
 	$(NVCC) $(NVFLAGS) -c "$<" -o "$@"
 
-$(OBJ)/bench_memory.o $(OBJ)/mma_peak.o: $(OBJ)/%.o: $(BENCH)/%.cu $(BENCH)/bench_common.cuh | $(OBJ)
+$(OBJ)/bench_memory.o $(OBJ)/mma_peak.o: $(OBJ)/%.o: $(CUDA_KERNELS)/%.cu $(CUDA_KERNELS)/bench_common.cuh | $(OBJ)
 	$(NVCC) $(filter-out -O2,$(NVFLAGS)) -O3 -lineinfo -c "$<" -o "$@"
 
 $(OBJ)/%.o: $(CUDA)/%.cu $(CUDA)/launch.h $(CUDA)/video.h | $(OBJ)
