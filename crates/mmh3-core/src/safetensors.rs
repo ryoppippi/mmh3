@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DType {
@@ -145,7 +146,13 @@ fn format_error(message: impl Into<String>) -> Error {
     Error::Format(message.into())
 }
 
+/// Clones share the same read-only mapping and tensor index.
+#[derive(Clone)]
 pub struct SafeTensors {
+    inner: Arc<Checkpoint>,
+}
+
+struct Checkpoint {
     path: PathBuf,
     file: MappedFile,
     data_offset: usize,
@@ -193,12 +200,14 @@ impl SafeTensors {
             .map(|(position, tensor)| (tensor.name.clone(), position))
             .collect();
         Ok(Self {
-            path: path.to_owned(),
-            file,
-            data_offset,
-            tensors,
-            index,
-            metadata,
+            inner: Arc::new(Checkpoint {
+                path: path.to_owned(),
+                file,
+                data_offset,
+                tensors,
+                index,
+                metadata,
+            }),
         })
     }
 
@@ -214,22 +223,28 @@ impl SafeTensors {
 
     /// Tensors in the order their data appears in the file.
     pub fn tensors(&self) -> &[TensorInfo] {
-        &self.tensors
+        &self.inner.tensors
     }
 
     pub fn get(&self, name: &str) -> Option<&TensorInfo> {
-        self.index
+        self.inner
+            .index
             .get(name)
-            .map(|&position| &self.tensors[position])
+            .map(|&position| &self.inner.tensors[position])
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.inner.path
+    }
+
+    /// For positional reads of selected rows or samples in this checkpoint.
+    pub fn reader(&self) -> &std::fs::File {
+        self.inner.file.reader()
     }
 
     /// Offset of the tensor's first byte from the start of the file.
     pub fn file_offset(&self, tensor: &TensorInfo) -> u64 {
-        (self.data_offset + tensor.data_range.start) as u64
+        (self.inner.data_offset + tensor.data_range.start) as u64
     }
 
     /// Reads a tensor from the open checkpoint directly into its final storage.
@@ -240,7 +255,7 @@ impl SafeTensors {
     ) -> io::Result<&'a mut [u8]> {
         let range = &tensor.data_range;
         if range.start > range.end
-            || range.end > self.file_size() - self.data_offset
+            || range.end > self.file_size() - self.inner.data_offset
             || range.len() != target.len()
         {
             return Err(io::Error::new(
@@ -248,30 +263,32 @@ impl SafeTensors {
                 "invalid tensor range or destination size",
             ));
         }
-        self.file.read_into(self.data_offset + range.start, target)
+        self.inner
+            .file
+            .read_into(self.inner.data_offset + range.start, target)
     }
 
     pub fn data(&self, tensor: &TensorInfo) -> &[u8] {
-        let start = self.data_offset + tensor.data_range.start;
-        &self.file.as_bytes()[start..start + tensor.byte_count()]
+        let start = self.inner.data_offset + tensor.data_range.start;
+        &self.inner.file.as_bytes()[start..start + tensor.byte_count()]
     }
 
     pub fn metadata(&self) -> &[(String, String)] {
-        &self.metadata
+        &self.inner.metadata
     }
 
     /// Identifies the local file version at open time, including writes and atomic
     /// replacement. The protocol digest samples weights and can miss scalar changes.
     pub fn local_identity(&self) -> u64 {
-        self.file.identity()
+        self.inner.file.identity()
     }
 
     pub fn file_size(&self) -> usize {
-        self.file.len()
+        self.inner.file.len()
     }
 
     pub fn header_size(&self) -> usize {
-        self.data_offset - 8
+        self.inner.data_offset - 8
     }
 }
 
@@ -405,6 +422,9 @@ mod tests {
         .unwrap();
         let file = SafeTensors::open(&path).unwrap();
         let x = file.get("x").unwrap();
+        let id = file.local_identity();
+        let copy = file.clone();
+        SafeTensors::open_version(&path, id).unwrap();
         write_f32(
             &next,
             &[("prefix", &[2], &[3.0, 4.0]), ("x", &[1], &[7.0])],
@@ -417,6 +437,14 @@ mod tests {
             file.read_into(x, &mut out).unwrap(),
             (-2.5f32).to_le_bytes()
         );
+        use std::os::unix::fs::FileExt;
+        let mut row = [0; 4];
+        copy.reader()
+            .read_exact_at(&mut row, file.file_offset(x))
+            .unwrap();
+        assert_eq!(row, (-2.5f32).to_le_bytes());
+        assert_eq!(copy.data(x), row);
+        assert!(SafeTensors::open_version(&path, id).is_err());
         let newer = SafeTensors::open(&path).unwrap();
         assert_eq!(newer.read_into(x, &mut out).unwrap(), 7.0f32.to_le_bytes());
         std::fs::remove_file(path).unwrap();

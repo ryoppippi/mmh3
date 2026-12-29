@@ -13,7 +13,7 @@ use crate::direct_file::{DIRECT_ALIGNMENT, DirectFile};
 use crate::safetensors::{DType, SafeTensors, TensorInfo};
 use std::alloc::{Layout, alloc, dealloc};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Tensors of a unit start at multiples of this, which every kernel's vector loads accept.
 pub const UNIT_ALIGNMENT: usize = 256;
@@ -166,6 +166,7 @@ impl Unit {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Files {
     paths: Vec<PathBuf>,
+    identities: Vec<u64>,
 }
 
 impl Files {
@@ -176,20 +177,25 @@ impl Files {
     /// The piece of `file` that holds `tensor`.
     pub fn piece(&mut self, file: &SafeTensors, tensor: &TensorInfo) -> Piece {
         Piece {
-            file: self.index(file.path()),
+            file: self.index(file),
             offset: file.file_offset(tensor),
             bytes: tensor.byte_count(),
         }
     }
 
-    fn index(&mut self, path: &Path) -> usize {
-        match self.paths.iter().position(|known| known == path) {
-            Some(index) => index,
-            None => {
-                self.paths.push(path.to_owned());
-                self.paths.len() - 1
-            }
+    fn index(&mut self, file: &SafeTensors) -> usize {
+        let id = file.local_identity();
+        if let Some(index) = self
+            .paths
+            .iter()
+            .zip(&self.identities)
+            .position(|(path, &version)| version == id && path == file.path())
+        {
+            return index;
         }
+        self.paths.push(file.path().to_owned());
+        self.identities.push(id);
+        self.paths.len() - 1
     }
 }
 
@@ -274,7 +280,8 @@ impl UnitReader {
         let files: Vec<DirectFile> = files
             .paths
             .iter()
-            .map(|path| DirectFile::open(path))
+            .zip(&files.identities)
+            .map(|(path, &id)| DirectFile::open_version(path, id))
             .collect::<io::Result<_>>()?;
         let staging = files
             .iter()
@@ -502,6 +509,7 @@ pub fn give_up_order(count: usize) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn write_checkpoint(path: &Path, tensors: &[(&str, &[u8])]) {
         let mut header = String::from("{");
@@ -524,6 +532,45 @@ mod tests {
             contents.extend_from_slice(bytes);
         }
         std::fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn a_reader_never_substitutes_a_replacement_checkpoint() {
+        let path = std::env::temp_dir().join(format!("mmh3-plan-{}", std::process::id()));
+        let next = path.with_extension("new");
+        write_checkpoint(&path, &[("x", &[1, 2, 3, 4])]);
+        let file = SafeTensors::open(&path).unwrap();
+        let mut files = Files::default();
+        let x = file.get("x").unwrap();
+        let piece = files.piece(&file, x);
+        assert_eq!(piece.file, files.piece(&file, x).file);
+        let mut reader = UnitReader::new(&files).unwrap();
+        let mut unit = Unit::new("layer");
+        unit.insert(
+            "x",
+            DType::U8,
+            vec![4],
+            vec![piece],
+            Arrangement::Contiguous,
+        );
+
+        write_checkpoint(&next, &[("x", &[5, 6, 7, 8])]);
+        std::fs::rename(next, &path).unwrap();
+        let mut out = vec![0; unit.bytes()];
+        reader.read(&unit, &mut out).unwrap();
+        assert_eq!(out[..4], [1, 2, 3, 4]);
+        assert!(
+            matches!(UnitReader::new(&files), Err(e) if e.kind() == io::ErrorKind::InvalidData)
+        );
+
+        let newer = SafeTensors::open(&path).unwrap();
+        let mut mixed = Files::default();
+        let current = mixed.piece(&newer, newer.get("x").unwrap());
+        UnitReader::new(&mixed).unwrap();
+        let stale = mixed.piece(&file, x);
+        assert_ne!(stale.file, current.file);
+        assert!(UnitReader::new(&mixed).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
