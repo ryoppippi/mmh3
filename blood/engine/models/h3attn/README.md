@@ -44,6 +44,13 @@ let x = h3attn.inputs(mut g, qkv, heads, q_norm, k_norm, epsilon, angles, half, 
 let result = h3attn.sparse(mut g, pass, x, .None)?
 ```
 
+On CUDA, `sparse_bf16(mut g, pass, qkv, heads, q, k, epsilon, angles, windows, gate)?`
+normalises and rotates the packed BF16 rows as in `dense_bf16`. Pass one
+window per seed. Each launch reuses the same scratch on a single stream.
+The launcher advances the packed rows, output and optional gate together,
+so VSA tile offsets stay relative to one window. CUDA VSA requires at
+least one retained video tile. Sol requires a finite threshold and no gate.
+
 For VSA put QKV, angles and the optional gate in the plan's sequence
 order before preparing inputs. Restore the original order downstream.
 Tile starts and lengths must partition the sequence, with 1–64 rows per

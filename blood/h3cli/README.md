@@ -57,8 +57,9 @@ This example requires the named DWD file. Filesystem helpers fail with `Error`. 
 
 `graph_precision(options, backend, tensor_ops)` selects the portable graph's
 precision. It defaults to FP16 attention and INT8 linear layers. Explicit
-`bf16` and `int8-fp8` require the local CUDA graph with dense attention.
-Both use BF16 in the token refiner. Only the denoiser uses INT8 and FP8
-when selected. The worker protocol does not carry these choices.
+`bf16` and `int8-fp8` require the local CUDA graph. BF16 accepts dense,
+Sol and VSA attention, including automatic selection for video. INT8/FP8
+requires dense attention. The token refiner uses dense BF16 in either
+case. Workers cannot use these two precision settings.
 
 Run `blood check`, `blood lint` and `blood test` in this package with `BLOOD_JOBS=1`. Tests include the argument layouts from `tools/benchmark_seeds.py` for image, native MP4 and raw video with PCM.

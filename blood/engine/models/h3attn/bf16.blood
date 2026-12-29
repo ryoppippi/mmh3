@@ -6,14 +6,15 @@ pub fn dense_bf16(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q: h3gr
     dense_cuda(mut g,qkv,heads,q,k,epsilon,angles,windows,false)?
 }
 
-pub fn dense_cuda(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q: h3graph.Buffer, k: h3graph.Buffer,
-    epsilon: f32, angles: Option<h3graph.Buffer>, windows: u64, quantised: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+fn prepare_bf16(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q: h3graph.Buffer, k: h3graph.Buffer,
+    epsilon: f32, angles: Option<h3graph.Buffer>, windows: u64)
+    -> (h3graph.Buffer,h3graph.Buffer) fails { h3graph.Problem } {
     let rows = qkv.rows
     if rows == 0 || heads == 0 || heads > 65535 || windows == 0 || windows > 65535 || rows % windows != 0 ||
         qkv.cols != 3*heads*128 || rows > 4294967295/qkv.cols || qkv.bytes != 4*qkv.len() ||
         q.rows > 128 || q.cols > 128 || k.rows > 128 || k.cols > 128 || q.len() != 128 || k.len() != 128 ||
         q.bytes != 512 || k.bytes != 512 || !epsilon.is_finite() || epsilon <= 0.0 {
-        fail h3graph.Problem { message: "invalid dense CUDA attention layout" }
+        fail h3graph.Problem { message: "invalid CUDA attention layout" }
     }
     let pairs: u64 = 0
     if angles is .Some(a) {
@@ -30,6 +31,13 @@ pub fn dense_cuda(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q: h3gr
     g.run("mpp_qk_norm_rope_bf16",args,[rows.to_u32(),heads.to_u32(),pairs.to_u32(),epsilon.to_bits()],
         (rows*heads+3)/4,true)?
     let out = g.bind(rows,heads*128,rows*heads*256,.Empty)?
+    (packed,out)
+}
+
+pub fn dense_cuda(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q: h3graph.Buffer, k: h3graph.Buffer,
+    epsilon: f32, angles: Option<h3graph.Buffer>, windows: u64, quantised: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    let (packed,out) = prepare_bf16(mut g,qkv,heads,q,k,epsilon,angles,windows)?
+    let rows = qkv.rows
     let layout = [rows.to_u32(),heads.to_u32(),windows.to_u32()]
     let tokens = rows / windows
     if quantised {

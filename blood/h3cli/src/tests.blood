@@ -200,7 +200,7 @@ test "the prompt and denoiser use the selected attention precision" {
     }
 }
 
-test "CUDA accepts dense BF16 only for a local denoiser" {
+test "local CUDA BF16 accepts dense, Sol and VSA with or without automatic selection" {
     let image = parse("image", ["--prompt","boat","--out","a.png","--attention-precision","bf16"])?
     assert graph_precision(image,"cuda",true)?.attention == "bf16"
     assert (try graph_precision(image,"metal",true)).is_err()
@@ -210,10 +210,13 @@ test "CUDA accepts dense BF16 only for a local denoiser" {
     for method in ["sol","vsa","veda"] {
         let sparse = video.clone()
         sparse.attention = method.clone()
-        assert (try graph_precision(sparse,"cuda",true)).is_err()
+        if method == "veda" { assert (try graph_precision(sparse,"cuda",true)).is_err() }
+        else { assert graph_precision(sparse,"cuda",true)?.attention == "bf16" }
+        assert (try graph_precision(sparse,"metal",true)).is_err()
     }
     let auto = parse("generate", ["--prompt","boat","--out","a.mp4","--attention-precision","bf16"])?
-    assert (try graph_precision(auto,"cuda",true)).is_err()
+    assert graph_precision(auto,"cuda",true)?.attention == "bf16"
+    assert attention_method(auto,true) == "vsa" && attention_method(auto,false) == "dense"
     let worker = parse("generate", ["--prompt","boat","--out","a.mp4","--attention","dense","--attention-precision","bf16","--worker","w"])?
     assert (try graph_precision(worker,"cuda",true)).is_err()
 }
