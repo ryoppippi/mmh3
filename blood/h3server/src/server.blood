@@ -18,7 +18,7 @@ struct Config {
 }
 
 // Rust's option_number parses the same way: underscores are ignored and one plus sign is accepted.
-fn seconds(value: str) -> u64 fails { Error } {
+pub fn idle_seconds(value: str) -> u64 fails { Error } {
     let digits = value.replace("_", "")
     if digits.starts_with("+") { digits = digits[1..].clone() }
     if digits.is_empty() { fail bad("--idle-unload must be a number") }
@@ -63,7 +63,7 @@ fn config(args: [str]) -> Config needs { std.sys.Env } fails { Error } {
             c.image.push(k.replace("image-", ""))
             c.image.push(v.clone())
         } else if k == "--idle-unload" {
-            c.idle = seconds(v)?
+            c.idle = idle_seconds(v)?
         } else {
             if !among(k, ["--models","--dit","--text-encoder","--video-vae","--audio-vae","--devices","--vram-budget","--worker","--worker-units","--token"]) { fail bad("unknown server option $k") }
             if k == "--models" { c.models = v.clone() }

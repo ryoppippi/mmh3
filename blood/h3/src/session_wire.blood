@@ -1,6 +1,6 @@
 namespace h3
 
-priv const CONTEXT_WIDTH: u64 = 5120
+const CONTEXT_WIDTH: u64 = 5120
 
 priv fn session_problem(message: str) -> h3graph.Problem { h3graph.Problem { message: message.clone() } }
 

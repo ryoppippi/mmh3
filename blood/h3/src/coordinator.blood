@@ -55,7 +55,7 @@ fn plan_session(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32]
         checkpoint: h3wire.Checkpoint { role: "dit.h3",digest }, ranks,rank: 0,
         video_shape: [24,shape.latent_frames.to_u32(),(shape.height/16).to_u32(),(shape.width/16).to_u32()],
         audio_shape: [32,2,shape.audio_frames.to_u32()],
-        context_shape: [(prompt.len()/5120).to_u32(),5120],
+        context_shape: [(prompt.len()/CONTEXT_WIDTH).to_u32(),CONTEXT_WIDTH.to_u32()],
         shift_video: o.shift_video, shift_audio: o.shift_audio, steps: steps.to_u32(), sparse,
         precision: 0, conditions: move named, adapters: move adapters, shard: move shard.spans,
         run: std.perf.now_ns(), processes: move processes

@@ -53,6 +53,16 @@ When only some workers supply measurements, those workers share the diffusion st
 If none supplies a measurement the split is even. Text encoding and decoding remain
 separately assignable. Background load during calibration can change the split.
 
+A worker keeps the most recent text encoding across connections. It checks the requested
+role, checkpoint digest, local file version and ordered token IDs on each use. A change of
+seed alone can reuse the encoded prompt. The worker retains at most 4096 tokens and 80 MiB
+of encoded states. Longer prompts are served without caching.
+
+Use `worker --idle-unload SECONDS` to release the cached prompt after a quiet period.
+A value of zero (the default) disables expiry. The worker drops the entry if it detects
+a change to the encoder. Probes and checkpoint hints leave the timeout unchanged.
+Expiry waits for an active shard session to finish.
+
 ## Tests
 
 ```sh
