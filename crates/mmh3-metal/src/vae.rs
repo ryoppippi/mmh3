@@ -124,6 +124,35 @@ impl MetalVideoFrames {
         Ok(Tensor::new(self.shape().to_vec(), self.pixels.to_f32()?))
     }
 
+    /// Converts a complete clip or a streamed chunk to per-frame Y, Cb and Cr planes.
+    pub fn to_yuv420(&self) -> Result<Yuv420> {
+        let [_, frames, height, width] = self.shape();
+        let count = self.pixels.len() / 3;
+        let device = self.pixels.device();
+        let output = match device.scratch(count + count / 2) {
+            Ok(buffer) => buffer,
+            // Decoding can leave no room for a second buffer at a tight device limit.
+            Err(error) if error.is_out_of_memory() => {
+                return Yuv420::from_pixels(&self.to_pixels()?)
+                    .map_err(|e| Error::new(e.to_string()));
+            }
+            Err(error) => return Err(error),
+        };
+        device.run(
+            "video_yuv420",
+            &[&self.pixels.buffer, &output],
+            &[width as u32, height as u32, frames as u32],
+            count / 4,
+            false,
+        )?;
+        Ok(Yuv420 {
+            frames,
+            height,
+            width,
+            data: output.to_bytes()?,
+        })
+    }
+
     /// Uploads planar RGB for native-output tests and callers with existing host frames.
     pub fn from_pixels(device: &crate::Device, pixels: &Tensor) -> Result<Self> {
         Self::from_pixels_at(device, pixels, 0)
@@ -581,13 +610,8 @@ impl MetalVideoDecoder {
 
     /// The whole video as YUV 4:2:0, which is what a machine with no device of its own asks for.
     /// It cannot blend the chunks, so the blending happens here, where they already are.
-    ///
-    /// The conversion runs on the host rather than on the device, unlike the CUDA one. It costs a
-    /// pass over the pixels once per video, against a kernel that does not exist yet, and what
-    /// goes back on the wire is an eighth of what the pixels are either way.
     pub fn decode_yuv420(&self, latent: &Tensor) -> Result<Yuv420> {
-        let pixels = self.decode_device(latent)?.to_pixels()?;
-        Yuv420::from_pixels(&pixels).map_err(|error| Error::new(error.to_string()))
+        self.decode_device(latent)?.to_yuv420()
     }
 
     pub fn decode_device(&self, latent: &Tensor) -> Result<MetalVideoFrames> {
@@ -1027,6 +1051,45 @@ struct Geometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_planes_match_the_host_across_frames_and_rounding_boundaries() {
+        let device = Device::new().unwrap();
+        for (rgb, byte, value) in [
+            ([0.484_289, 0.39858466, 0.67268753], 4, 157),
+            ([0.58291304, 0.3579136, 0.23132306], 5, 154),
+        ] {
+            let data = rgb.into_iter().flat_map(|v| [v; 4]).collect();
+            let pixels = Tensor::new(vec![3, 1, 2, 2], data);
+            let clip = MetalVideoFrames::from_pixels(&device, &pixels).unwrap();
+            let expected = Yuv420::from_pixels(&pixels).unwrap();
+            assert_eq!(expected.data[byte], value);
+            assert_eq!(clip.to_yuv420().unwrap(), expected);
+        }
+        for (frames, height, width) in [(1, 2, 2), (3, 18, 34), (4, 144, 256)] {
+            let mut seed = 0x37fa2b13u32;
+            let n = frames * height * width;
+            let mut data: Vec<_> = (0..3 * n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 8) as f32 / 16777216.0
+                })
+                .collect();
+            // Contracting a multiply and add moves these samples across a half-integer.
+            data[..2].copy_from_slice(&[0.22483397, 0.95890087]);
+            data[n..n + 2].copy_from_slice(&[0.24240828, 0.24037594]);
+            data[2 * n..2 * n + 2].copy_from_slice(&[0.5099826, 0.771851]);
+            let pixels = Tensor::new(vec![3, frames, height, width], data);
+            let clip = MetalVideoFrames::from_pixels_at(&device, &pixels, 17).unwrap();
+            let expected = Yuv420::from_pixels(&pixels).unwrap();
+            assert_eq!(&expected.data[..2], &[72, 111]);
+            let actual = clip.to_yuv420().unwrap();
+            assert_eq!(actual.data.len(), expected.data.len());
+            for (i, (got, want)) in actual.data.iter().zip(&expected.data).enumerate() {
+                assert_eq!(got, want, "{width} x {height} x {frames}, byte {i}");
+            }
+        }
+    }
 
     #[test]
     fn output_projections_and_the_previous_tile_row_share_the_budget() {

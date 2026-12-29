@@ -30,6 +30,7 @@ fn an_allocation_past_the_limit_finds_no_memory() {
     mmh3_metal::set_allocation_limit(0);
 
     // Keep this in the same test: the limit and the allocation count belong to the process.
+    video_conversion_needs_no_spare_device_memory(&device);
     concurrent_allocations_respect_the_limit(&device);
     large_scratch_accounts_for_its_capacity();
     for drain_between_allocations in [true, false] {
@@ -107,4 +108,18 @@ fn concurrent_allocations_respect_the_limit(device: &Device) {
     // Refused allocations must not leave reservations behind.
     Array::zeros(device, 1, budget / 4).unwrap();
     mmh3_metal::set_allocation_limit(0);
+}
+
+fn video_conversion_needs_no_spare_device_memory(device: &Device) {
+    let pixels = mmh3_core::tensor::Tensor::new(vec![3, 1, 2, 2], vec![0.25; 12]);
+    let frames = mmh3_metal::vae::MetalVideoFrames::from_pixels(device, &pixels).unwrap();
+    let held = mmh3_metal::allocated_bytes();
+    mmh3_metal::set_allocation_limit(held);
+    let result = frames.to_yuv420();
+    mmh3_metal::set_allocation_limit(0);
+    assert_eq!(
+        result.unwrap(),
+        mmh3_core::media::Yuv420::from_pixels(&pixels).unwrap()
+    );
+    assert_eq!(mmh3_metal::allocated_bytes(), held);
 }
