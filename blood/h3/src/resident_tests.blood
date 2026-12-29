@@ -110,12 +110,23 @@ test "an encoded prompt is reused only for the same words, media, precision and 
     }
 }
 
-test "a stage beside the DiT gets what the budget or the device leaves" {
-    assert remaining_memory(100,0,30) == 70
-    assert remaining_memory(100,50,30) == 20
-    assert remaining_memory(100,500,30) == 70
-    assert remaining_memory(100,20,30) == 0
-    assert remaining_memory(0,0,30) == 0
+test "local Metal encodes reserve the complete denoiser before keeping language layers" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dit = temp.join("dit")?
+        let extra = temp.join("patch")?
+        put(dit,"dit")?
+        put(extra,"patch")?
+        let model = model_identity(h3cli.Options { command: "generate", out: "", dit, patch: extra })?
+        assert encoder_reserve(model,true,0,1,"").is_none()
+        assert encoder_reserve(model,true,0,1,"unexpected").is_none()
+        assert encoder_reserve(model,true,0,1,"0") == .Some(8)
+        assert encoder_reserve(model,false,0,1,"0").is_none()
+        assert encoder_reserve(model,true,1,1,"0").is_none()
+        assert encoder_reserve(model,true,0,2,"0").is_none()
+        assert encoder_reserve(model,true,0,1,"1").is_none()
+    }
 }
 
 test "the resident encoder and the cache see the same prompt file contents" {

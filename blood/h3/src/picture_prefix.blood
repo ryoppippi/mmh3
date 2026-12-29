@@ -53,7 +53,7 @@ fn PictureKey.matches(a: PictureKey, b: PictureKey) -> bool {
     true
 }
 
-fn continue_picture(mut slot: Option<PicturePrefix>, d: h3gpu.Device, files: h3gpu.Files,
+fn continue_picture(mut slot: Option<PicturePrefix>, d: h3gpu.Device, mut weights: h3gpu.Weights, reserve: Option<u64>,
     mut g: h3graph.Graph, ids: [u32], positions: [h3qwen.Position]) -> Option<Vec<f32>>
     needs { h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
     let .Some(saved) = slot.take() else { return .None }
@@ -61,20 +61,20 @@ fn continue_picture(mut slot: Option<PicturePrefix>, d: h3gpu.Device, files: h3g
     let rows = saved.key.ids.len()
     if ids.len() == rows { return .Some(saved.states.clone()) }
     let (out,input) = h3qwen.resume_prefix(mut g,ids[rows..],positions[rows..],rows)?
-    let .Some(suffix) = d.try_retaining(files,g,out,input,mut saved.storage)? else { return .None }
+    let .Some(suffix) = weights.try_retaining(d,g,out,input,mut saved.storage,reserve)? else { return .None }
     let states = saved.states.clone()
     for value in suffix { states.push(value) }
     .Some(move states)
 }
 
-fn save_picture(mut slot: Option<PicturePrefix>, move key: PictureKey, d: h3gpu.Device, files: h3gpu.Files,
+fn save_picture(mut slot: Option<PicturePrefix>, move key: PictureKey, d: h3gpu.Device, mut weights: h3gpu.Weights, reserve: Option<u64>,
     mut g: h3graph.Graph, ids: [u32], positions: [h3qwen.Position], features: [h3qwen.Picture]) -> Option<Vec<f32>>
     needs { h3gpu.Gpu, h3gpu.Reader, std.sys.Fs } fails { h3graph.Problem } {
     let rows = key.ids.len()
     let (out,store) = h3qwen.save_prefix(mut g,ids,positions,features,rows)?
     let storage: Option<h3gpu.Output> = .None
     defer close_storage(move storage)
-    let .Some(context) = d.try_retaining(files,g,out,store,mut storage)? else { return .None }
+    let .Some(context) = weights.try_retaining(d,g,out,store,mut storage,reserve)? else { return .None }
     require_unchanged(key.source.files)?
     let states = context[..rows*out.cols].to_vec()
     let saved = PicturePrefix { key: move key, states: move states, storage: storage.take() }

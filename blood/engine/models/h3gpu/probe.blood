@@ -237,6 +237,52 @@ priv fn check_adjacent_graphs(mut d: h3gpu.Device)
     assert (try kept.decode(d,decoder,video,Map.new(),pixel)).is_err()
 }
 
+priv fn check_encoder(mut d: h3gpu.Device)
+    needs { std.sys.Fs, std.sys.Env, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("mmh3-language")?
+    defer temp.close_quiet()
+    let path = temp.join("weights")?
+    std.sys.Fs.write(path,[0,0,128,63,0,0,64,64])?
+    let w = h3gpu.Weights.new(d,h3gpu.Files.new())
+    defer h3gpu.Weights.close(move w)
+    let file = w.files.add(path)?
+    let g = h3graph.Graph.new()
+    let word = g.bind(1,1,4,.Checkpoint { file,offset: 0,key: "embed_tokens.weight" })?
+    let layer = g.bind(1,1,4,.Checkpoint { file,offset: 4,key: "layers.0.w" })?
+    let out = g.add(layer,word)?
+    let previous = d.budget
+    defer { d.budget = previous }
+    d.budget = g.schedule([out])?.peak+4
+    assert w.encode(d,g,out,.Some(0))?[0] == 4.0
+    assert w.encoder_stats() == (4,0,8)
+    assert w.encode(d,g,out,.Some(0))?[0] == 4.0
+    assert w.encoder_stats() == (4,1,12)
+    assert w.encode(d,g,out,.Some(1))?[0] == 4.0
+    assert w.encoder_stats() == (0,1,20)
+    assert w.encode(d,g,out,.Some(0))?[0] == 4.0
+    assert w.encoder_stats().0 == 4
+    let decoder = w.files.add(path)?
+    let h = h3graph.Graph.new()
+    let pixel = h.bind(1,1,4,.Checkpoint { file: decoder,offset: 0,key: "pixel" })?
+    d.budget = 8
+    assert w.decode(d,decoder,h,Map.new(),pixel)?[0] == 1.0
+    assert w.encoder_stats().0 == 0 && w.decoder_stats().0 == 4
+    d.budget = 1024
+    assert w.encode(d,g,out,.Some(0))?[0] == 4.0
+    assert w.held() == 8
+    w.forget(file,file+1)
+    assert w.held() == 4 && w.retained(decoder) && !w.retained(file)
+    assert (try w.encode(d,g,out,.Some(0))).is_err()
+    let missing = h3graph.Graph.new()
+    let first = missing.bind(1,1,4,.Checkpoint { file: decoder,offset: 0,key: "layers.0.w" })?
+    let last = missing.bind(1,1,4,.Checkpoint { file,offset: 4,key: "layers.1.w" })?
+    let result = missing.add(first,last)?
+    let reads = w.encoder_stats().2
+    assert (try w.encode(d,missing,result,.Some(0))).is_err()
+    assert w.encoder_stats().2 == reads+4 && w.encoder_stats().0 == 0
+    assert w.held() == 4 && w.retained(decoder)
+}
+
 pub fn main() fails { h3graph.Problem, std.sys.IoError } {
     provide { std.sys.Host, std.tasks.PoolTasks, h3gpu.Serial, h3gpu.Gpu, h3gpu.Disk } {
         let args = std.os.args()
@@ -258,6 +304,7 @@ pub fn main() fails { h3graph.Problem, std.sys.IoError } {
         assert values[0] == [52.0, -19.0, -19.0, -14.0]
         assert values[1] == [26.0, 7.0, -26.0, -7.0]
         check_adjacent_graphs(mut d)?
+        check_encoder(mut d)?
         if h3gpu.Gpu.backend() == 1 {
             check_capacity(mut d,files)?
             check_pool_pressure(mut d,files)?

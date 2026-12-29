@@ -3,6 +3,7 @@ namespace h3gpu
 struct Cache {
     buffers: Map<(u64, u64, u64), u64>
     keep: bool = false
+    layers_only: bool = false
     limit: u64 = 0
     bytes: u64 = 0
     hits: u64 = 0
@@ -15,12 +16,14 @@ pub linear struct Weights {
     priv cache: Cache
     priv setup: Cache
     priv media: Cache
+    priv encoder: Cache
 }
 
 pub fn Weights.new(d: Device, move files: Files) -> Weights {
     Weights { files: move files, ctx: d.ctx,
         cache: Cache { buffers: Map.new(), keep: true }, setup: Cache { buffers: Map.new(), keep: true },
-        media: Cache { buffers: Map.new(), keep: true } }
+        media: Cache { buffers: Map.new(), keep: true },
+        encoder: Cache { buffers: Map.new(), keep: true, layers_only: true } }
 }
 
 pub fn Weights.stats(w: Weights) -> (u64, u64, u64) {
@@ -31,9 +34,10 @@ pub fn Weights.decoder_stats(w: Weights) -> (u64,u64,u64) {
     (w.media.bytes,w.media.hits,w.media.reads)
 }
 
-pub fn Weights.held(w: Weights) -> u64 { w.cache.bytes+w.setup.bytes+w.media.bytes }
+pub fn Weights.held(w: Weights) -> u64 { w.cache.bytes+w.setup.bytes+w.media.bytes+w.encoder.bytes }
 
 pub fn Weights.retained(w: Weights, file: u64) -> bool {
+    for span in w.encoder.buffers.keys() { if span.0 == file { return true } }
     for span in w.media.buffers.keys() { if span.0 == file { return true } }
     false
 }
@@ -74,6 +78,7 @@ fn Cache.forget(mut c: Cache, ctx: u64, first: u64, end: u64) needs { Gpu } {
 
 pub fn Weights.forget(mut w: Weights, first: u64, end: u64) needs { Gpu, Disk } {
     let before = w.held()
+    w.encoder.forget(w.ctx,first,end)
     w.media.forget(w.ctx,first,end)
     w.setup.forget(w.ctx,first,end)
     w.cache.forget(w.ctx,first,end)
@@ -83,22 +88,29 @@ pub fn Weights.forget(mut w: Weights, first: u64, end: u64) needs { Gpu, Disk } 
 
 // Only caches outside the running graph may be reclaimed. Its live bindings
 // can still borrow any buffer in the active cache.
-fn reclaim_idle(ctx: u64, mut a: Cache, mut b: Cache) -> bool needs { Gpu } {
-    if a.bytes == 0 && b.bytes == 0 { return false }
+fn reclaim_idle(ctx: u64, mut a: Cache, mut b: Cache, mut c: Cache) -> bool needs { Gpu } {
+    if c.layers_only && c.bytes > 0 {
+        c.purge(ctx)
+        return Gpu.sync(ctx) == 0
+    }
+    if a.bytes == 0 && b.bytes == 0 && c.bytes == 0 { return false }
+    c.purge(ctx)
     a.purge(ctx)
     b.purge(ctx)
     Gpu.sync(ctx) == 0
 }
 
 pub fn Weights.clear(mut w: Weights) needs { Gpu } {
+    w.encoder.purge(w.ctx)
     w.media.purge(w.ctx)
     w.setup.purge(w.ctx)
     w.cache.purge(w.ctx)
 }
 
 pub fn Weights.close(move w: Weights) needs { Gpu, Disk } {
-    let Weights { files, ctx, cache, setup, media } = move w
-    let held = cache.bytes > 0 || setup.bytes > 0 || media.bytes > 0
+    let Weights { files, ctx, cache, setup, media, encoder } = move w
+    let held = cache.bytes > 0 || setup.bytes > 0 || media.bytes > 0 || encoder.bytes > 0
+    encoder.purge(ctx)
     media.purge(ctx)
     setup.purge(ctx)
     cache.purge(ctx)
@@ -130,7 +142,8 @@ fn Cache.ahead(c: Cache, d: Device, files: Files, g: h3graph.Graph, start: u64) 
         if g.ops[at] is .Bind { buf, source } && buf.bytes > READ_CHUNK {
             if source is .Checkpoint { file, offset, key } {
                 if c.buffers.contains((file,offset,buf.bytes)) { continue }
-                if !c.fits(buf.bytes, 0) { return .None }
+                // Pending bytes count against the same reservation as retained layers.
+                if (c.keep && !c.accepts(key)) || !c.fits(buf.bytes, 0) { return .None }
                 let pending = start_read(d,files,file,offset,buf.bytes,key,at,{ => false }) ?? return .None
                 return .Some(move pending)
             }
@@ -167,7 +180,7 @@ fn Cache.weight(mut c: Cache, d: Device, files: Files, id: u64, offset: u64, byt
         Pending.finish(move transfer,d,key)?
     }
     c.reads += bytes
-    if c.keep && c.fits(bytes, reserved) {
+    if c.keep && c.accepts(key) && c.fits(bytes, reserved) {
         Gpu.mark_weight(h)
         c.buffers.insert(span, h)
         c.bytes += bytes
@@ -176,17 +189,17 @@ fn Cache.weight(mut c: Cache, d: Device, files: Files, id: u64, offset: u64, byt
     (h, false)
 }
 
-fn execute_cached(d: Device, files: Files, mut active: Cache, mut first: Cache, mut second: Cache, g: h3graph.Graph,
+fn execute_cached(d: Device, files: Files, mut active: Cache, mut first: Cache, mut second: Cache, mut idle: Cache, g: h3graph.Graph,
     plan: h3graph.Schedule, inputs: Map<str,Vec<f32>>, outputs: [h3graph.Buffer])
     -> Vec<Vec<f32>> needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
-    execute(d,files,mut active,g,plan,inputs,outputs,{ => reclaim_idle(d.ctx,mut first,mut second) })?
+    execute(d,files,mut active,g,plan,inputs,outputs,{ => reclaim_idle(d.ctx,mut first,mut second,mut idle) })?
 }
 
-fn retain_cached(d: Device, files: Files, mut active: Cache, mut first: Cache, mut second: Cache,
+fn retain_cached(d: Device, files: Files, mut active: Cache, mut first: Cache, mut second: Cache, mut idle: Cache,
     g: h3graph.Graph, plan: h3graph.Schedule, out: h3graph.Buffer)
     -> Output needs { Gpu, Reader } fails { h3graph.Problem } {
     provide { Collective.Local } {
-        retain(d,files,mut active,g,plan,out,{ => reclaim_idle(d.ctx,mut first,mut second) })?
+        retain(d,files,mut active,g,plan,out,{ => reclaim_idle(d.ctx,mut first,mut second,mut idle) })?
     }
 }
 
@@ -198,24 +211,39 @@ pub fn Weights.execute(mut w: Weights, d: Device, g: h3graph.Graph, inputs: Map<
 pub fn Weights.distributed(mut w: Weights, d: Device, g: h3graph.Graph, inputs: Map<str, Vec<f32>>, outputs: [h3graph.Buffer])
     -> Vec<Vec<f32>> needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
     let plan = w.admit(d,g,outputs,.Sampler)?
-    execute_cached(d,w.files,mut w.cache,mut w.media,mut w.setup,g,plan,inputs,outputs)?
+    execute_cached(d,w.files,mut w.cache,mut w.media,mut w.setup,mut w.encoder,g,plan,inputs,outputs)?
 }
 
 pub fn Weights.prepare(mut w: Weights, d: Device, g: h3graph.Graph, inputs: Map<str, Vec<f32>>, outputs: [h3graph.Buffer])
     -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
     let plan = w.admit(d,g,outputs,.Setup)?
-    provide { Collective.Local } { execute_cached(d,w.files,mut w.setup,mut w.media,mut w.cache,g,plan,inputs,outputs)? }
+    provide { Collective.Local } { execute_cached(d,w.files,mut w.setup,mut w.media,mut w.cache,mut w.encoder,g,plan,inputs,outputs)? }
 }
 
 // File numbers start at zero for each Files instance. Share the memory allowance
 // with an unrelated graph without letting it borrow handles from this cache.
 pub fn Weights.alongside(mut w: Weights, d: Device, files: Files, g: h3graph.Graph, inputs: Map<str,Vec<f32>>, outputs: [h3graph.Buffer])
     -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
+    w.alongside_reclaiming(d,files,g,inputs,outputs,{ => false })?
+}
+
+// An independent graph may free idle prompt storage as well as weights.
+// Its own bindings never borrow either, even when file numbers coincide.
+pub fn Weights.alongside_reclaiming(mut w: Weights, d: Device, files: Files, g: h3graph.Graph,
+    inputs: Map<str,Vec<f32>>, outputs: [h3graph.Buffer], release: () -> bool from { release })
+    -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
     let plan = w.admit(d,g,outputs,.Independent)?
     let spare = w.cache.limit - w.cache.bytes
-    // Actual allocation can fail below the estimate. Only this independent graph
-    // can release the resident handles without invalidating an active binding.
+    let offered = false
     temporary(d,files,g,plan,inputs,outputs,spare,{ =>
+        if w.encoder.bytes > 0 {
+            w.encoder.purge(w.ctx)
+            return Gpu.sync(w.ctx) == 0
+        }
+        if !offered {
+            offered = true
+            if release() { return Gpu.sync(w.ctx) == 0 }
+        }
         if w.held() == 0 { return false }
         w.clear()
         Gpu.sync(w.ctx) == 0
@@ -225,14 +253,14 @@ pub fn Weights.alongside(mut w: Weights, d: Device, files: Files, g: h3graph.Gra
 pub fn Weights.output(mut w: Weights, d: Device, g: h3graph.Graph, out: h3graph.Buffer)
     -> Output needs { Gpu, Reader } fails { h3graph.Problem } {
     let plan = w.admit(d,g,[out],.Sampler)?
-    retain_cached(d,w.files,mut w.cache,mut w.media,mut w.setup,g,plan,out)?
+    retain_cached(d,w.files,mut w.cache,mut w.media,mut w.setup,mut w.encoder,g,plan,out)?
 }
 
 pub fn Weights.decode(mut w: Weights, d: Device, file: u64, g: h3graph.Graph, inputs: Map<str,Vec<f32>>, out: h3graph.Buffer)
     -> Vec<f32> needs { Gpu, Reader } fails { h3graph.Problem } {
     let plan = w.admit(d,g,[out],.Decoder(file))?
     let results = provide { Collective.Local } {
-        execute_cached(d,w.files,mut w.media,mut w.setup,mut w.cache,g,plan,inputs,[out])?
+        execute_cached(d,w.files,mut w.media,mut w.setup,mut w.cache,mut w.encoder,g,plan,inputs,[out])?
     }
     results.pop() ?? fail h3graph.Problem { message: "missing decoder output" }
 }
@@ -240,7 +268,7 @@ pub fn Weights.decode(mut w: Weights, d: Device, file: u64, g: h3graph.Graph, in
 pub fn Weights.decode_output(mut w: Weights, d: Device, file: u64, g: h3graph.Graph, out: h3graph.Buffer)
     -> Output needs { Gpu, Reader } fails { h3graph.Problem } {
     let plan = w.admit(d,g,[out],.Decoder(file))?
-    retain_cached(d,w.files,mut w.media,mut w.setup,mut w.cache,g,plan,out)?
+    retain_cached(d,w.files,mut w.media,mut w.setup,mut w.cache,mut w.encoder,g,plan,out)?
 }
 
 @derive(Copy)
@@ -259,7 +287,8 @@ fn Cache.demand_from(c: Cache, g: h3graph.Graph, room: u64, held: u64) -> Option
     let missing = Map.new<(u64,u64,u64),bool>()
     let bytes = held
     for i in 0..g.ops.len() {
-        if g.ops[i] is .Bind { buf, source } && source is .Checkpoint { file, offset, .. } {
+        if g.ops[i] is .Bind { buf, source } && source is .Checkpoint { file, offset, key } {
+            if !c.accepts(key) { continue }
             let span = (file,offset,buf.bytes)
             if c.buffers.contains(span) || missing.contains(span) { continue }
             if buf.bytes > room-bytes { return .None }
@@ -357,8 +386,11 @@ fn Weights.admit(mut w: Weights, d: Device, g: h3graph.Graph, outputs: [h3graph.
     let decoder: Option<u64> = if usage is .Decoder(file) { .Some(file) } else { .None }
     let left = limit-std.num.min(reserved.sampler,limit)
     let free = left-std.num.min(left,reserved.setup)
-    w.media.trim(d.ctx,std.num.min(free,reserved.media_limit),decoder)
-    w.setup.trim(d.ctx,left-w.media.bytes,.None)
+    let spare = std.num.min(free,reserved.media_limit)
+    if !keep_layers(spare,w.media.bytes,w.encoder.bytes) { w.encoder.purge(w.ctx) }
+    limit -= w.encoder.bytes
+    w.media.trim(d.ctx,spare-w.encoder.bytes,decoder)
+    w.setup.trim(d.ctx,left-w.encoder.bytes-w.media.bytes,.None)
     w.cache.limit = limit-w.setup.bytes-w.media.bytes
     w.cache.trim(d.ctx,w.cache.limit,.None)
     w.setup.limit = limit-w.cache.bytes-w.media.bytes
