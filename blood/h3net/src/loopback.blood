@@ -54,11 +54,26 @@ priv layer Fixture(closes: std.sync.Channel<bool>, card: u32, cards: u32): Model
     }
     fn open(request: h3wire.OpenSession, context: [u8]) -> Vec<h3wire.PeerLink> {
         assert request.rank == 0 && context[4] == 1
+        if request.ranks == 2 { return [h3wire.PeerLink { peer: 1, addresses: [[10;26],[11;26]] }] }
         []
     }
-    fn connect(peers: [h3wire.PeerLink]) -> h3wire.SessionReady {
-        assert peers.is_empty()
-        fixture_offer()
+    fn connect(peers: [h3wire.PeerLink]) -> h3wire.SessionReady fails { Remote } {
+        let offer = fixture_offer()
+        if peers.is_empty() { return offer }
+        assert peers.len() == 1 && peers[0].peer == 1 && peers[0].addresses.len() == 2
+        assert peers[0].addresses[1][0] == 32
+        match peers[0].addresses[0][0] {
+            30 => fail Remote { message: "fixture refused link" }
+            31 => return offer
+            33 => {
+                for i in 0..offer.regions.len() {
+                    offer.regions[i].address = 4096*(i+1)
+                    offer.regions[i].keys = [101,102]
+                }
+            }
+            _ => fail Remote { message: "unexpected link" }
+        }
+        offer
     }
     fn join(table: h3wire.SessionTable) fails { Remote } {
         let got = h3wire.encode_session_table(table) ?? fail Remote { message: "bad table" }
@@ -360,6 +375,42 @@ priv fn rejection(fd: std.os.Fd, id: u64) -> str needs { Requests } fails { std.
     }
 }
 
+priv fn peer_offers(address: std.sys.SocketAddr, closes: std.sync.Channel<bool>)
+    needs { Requests, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Remote, std.Malformed, std.sys.IoError } {
+    let session = fixture_session()
+    session.ranks = 2
+    session.processes = [1,2]
+    // Each failure must release the slot before the next client opens it.
+    for variant in [29u8,30,31,32,33] {
+        let w = connect(address,greeting("test"),16777216)?
+        defer disconnect(move w)?
+        open_session(mut w,session,[0,0,128,63,1])?
+        let links = receive_links(mut w)?
+        assert links.len() == 1 && links[0].peer == 1
+        assert links[0].addresses == [[10;26],[11;26]]
+        let reply = h3wire.PeerLink { peer: 1, addresses: [[variant;26],[32;26]] }
+        if variant == 29 { reply.addresses = [[29;26]] }
+        send_links(mut w,if variant == 32 { [] } else { [reply] })?
+        if variant <= 31 {
+            if variant == 30 { assert rejection(w.fd,0)? == "fixture refused link" }
+            wait_socket(w.fd,.Readable,expires(HANDSHAKE_NS))?
+            assert read_bytes(w.fd,1,true)?.is_empty()
+        } else {
+            let offer = ready(mut w)?
+            assert offer.regions.len() == 2
+            for r in offer.regions {
+                if variant == 32 { assert r.address == 0 && r.keys.is_empty() }
+                else { assert r.address != 0 && r.keys == [101,102] }
+            }
+            send_table(mut w,fixture_table())?
+            close_session(mut w)?
+            let _ = ping(mut w)?
+        }
+        assert closes.try_recv().is_ok()
+        assert closes.try_recv().is_err()
+    }
+}
+
 priv fn multiplex(address: std.sys.SocketAddr, cancel: std.tasks.CancelToken, closes: std.sync.Channel<bool>) needs { Requests, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Remote, std.Malformed, std.sys.IoError } {
     let idle = connect(address, greeting("test"), 16777216)?
     defer disconnect(move idle)?
@@ -370,6 +421,7 @@ priv fn multiplex(address: std.sys.SocketAddr, cancel: std.tasks.CancelToken, cl
     assert rejection(bad, 1)? == "the token does not match"
     exercise(address)?
     assert closes.try_recv().is_ok()
+    peer_offers(address,closes)?
     let other = connect(address, greeting("test"), 16777216)?
     defer disconnect(move other)?
     let prompt = h3wire.EncodeText { checkpoint: fixture_checkpoint(), ids: [42] }

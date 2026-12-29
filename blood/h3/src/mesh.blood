@@ -91,12 +91,6 @@ fn join_mesh(mut mesh: Mesh, table: h3wire.SessionTable) needs { std.sys.Net, st
     let ranks = mesh.peers.len_linear()
     let rank = mesh.shard.rank.to_u64()
     let addresses = peer_addresses(table,ranks)?
-    if mesh.ports is .Some(ports) {
-        let result: Result<(),h3net.Remote> = std.sync.Shared.with_mutex(ports,{ mut p =>
-            try p.lookup_regions(mesh.exchange,mesh.shard.rank,mesh.linked,table.regions)
-        })
-        result?
-    }
     if ranks == 1 { return }
     for peer in rank+1..ranks {
         if addresses[peer].is_empty() { fail invalid_work("rank $peer named no port") }
@@ -114,6 +108,14 @@ fn join_mesh(mut mesh: Mesh, table: h3wire.SessionTable) needs { std.sys.Net, st
         let address = h3lead.endpoint(addresses[peer]) ?? fail invalid_work("invalid address for rank $peer")
         let fd = h3net.dial_peer(address,mesh.shard.rank,mesh.token) ?? fail invalid_work("cannot reach rank $peer")
         close_peer_socket(std.mem.replace(mut mesh.peers[peer],.Some(move fd)))
+    }
+    // A bad window can be visible only to its sender. Dial every rank first
+    // so a refusal cannot strand that rank in accept.
+    if mesh.ports is .Some(ports) {
+        let result: Result<(),h3net.Remote> = std.sync.Shared.with_mutex(ports,{ mut p =>
+            try p.lookup_regions(mesh.exchange,mesh.shard.rank,mesh.linked,table.regions)
+        })
+        result?
     }
 }
 
