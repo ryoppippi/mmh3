@@ -1,10 +1,10 @@
 //! Pause before spatial enlargement and re-noising. The VAE sees the clean predictions.
 //! The next diffusion step needs the original noisy audio and its velocity instead.
 
-use super::{Settings, enlarge_draft, session_adapters};
+use super::{SamplingStep, Settings, session_adapters};
 use crate::models::{DIT_FILE, option_path};
 use mmh3_core::{
-    dit::sampler::{Sampler, euler_step, renoise_step},
+    dit::sampler::euler_step,
     random::NormalSampler,
     safetensors::{DType, SafeTensors, write_f32},
     tensor::Tensor,
@@ -176,7 +176,11 @@ impl Draft {
         write_f32(temp.path(), &tensors, &fields)?;
         temp.persist_noclobber(path)?;
         // Case and Unicode aliases may only resolve to the same file once it exists.
-        check_output(options, path)
+        if let Err(error) = check_output(options, path) {
+            std::fs::remove_file(path)?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn load(
@@ -218,7 +222,7 @@ impl Draft {
             .filter(|&n| n > 0)
             .ok_or("missing draft context tokens")?;
         let context = read("context", &[tokens, text_dim])?;
-        let shape = settings.preview_shape();
+        let shape = settings.preview_shape(options)?;
         let draft = Self {
             video: read("video", &shape.video_latent_shape())?,
             audio: read("audio", &shape.audio_latent_shape())?,
@@ -245,26 +249,18 @@ impl Draft {
             audio_velocity,
             mut noise,
         } = self;
-        if settings.draft.spatial {
-            let full = settings.shape.video_latent_shape();
-            video = enlarge_draft(options, &video, full[2], full[3])?;
-        }
-        let next = settings.draft_steps;
-        let sigma = settings.schedule.video[next];
-        for value in &mut video.data {
-            *value = (1.0 - sigma) * *value + sigma * noise.sample();
-        }
-        let (sigma, next_sigma) = (
-            settings.schedule.audio[next - 1],
-            settings.schedule.audio[next],
+        let update = SamplingStep::new(
+            settings.draft_steps - 1,
+            settings,
+            settings.draft_grid(options, false)?,
         );
-        match settings.sampler {
-            Sampler::Renoise => {
-                let fresh = noise.samples(audio.data.len());
-                renoise_step(&mut audio.data, &audio_velocity, &fresh, sigma, next_sigma);
-            }
-            Sampler::Euler => euler_step(&mut audio.data, &audio_velocity, sigma, next_sigma),
-        }
+        update.restart(&mut video, &mut noise, options)?;
+        update.advance(
+            &mut audio,
+            &audio_velocity,
+            &mut noise,
+            &settings.schedule.audio,
+        );
         Ok((video, audio, noise))
     }
 }
@@ -293,50 +289,107 @@ mod tests {
     #[test]
     fn a_saved_draft_continues_the_video_audio_and_noise_exactly() {
         let dir = tempfile::tempdir().unwrap();
-        for sampler in ["euler", "renoise"] {
-            let path = dir.path().join(format!("{sampler}.safetensors"));
-            let mut options = options();
-            options.insert("sampler", sampler);
+        for mode in ["spatial", "temporal", "both"] {
+            for sampler in ["euler", "renoise"] {
+                let path = dir.path().join(format!("{mode}-{sampler}.safetensors"));
+                let mut options = options();
+                options.insert("draft-mode", mode);
+                options.insert("sampler", sampler);
+                let settings = Settings::parse(&options, &[]).unwrap();
+                let shape = settings.preview_shape(&options).unwrap();
+                let expected = if mode == "temporal" {
+                    (128, 64, 22)
+                } else {
+                    (64, 32, 22)
+                };
+                assert_eq!((shape.width, shape.height, shape.frames), expected);
+                let mut noise = NormalSampler::new(7);
+                let mut tensor = |shape: Vec<usize>| {
+                    Tensor::new(shape.clone(), noise.samples(shape.iter().product()))
+                };
+                let context = tensor(vec![3, 4]);
+                let draft_grid = settings.draft_grid(&options, false).unwrap();
+                let grid = draft_grid.video_shape(&settings.shape);
+                let mut video = tensor(grid.clone());
+                let slope = tensor(grid);
+                let audio = tensor(shape.audio_latent_shape());
+                let audio_velocity = tensor(shape.audio_latent_shape()).data;
+                let mut reference_video = video.clone();
+                let mut reference_audio = audio.clone();
+                let mut reference_noise = NormalSampler::restore(&noise.checkpoint()).unwrap();
+                let update = SamplingStep::new(settings.draft_steps - 1, &settings, draft_grid);
+                update
+                    .video(
+                        &mut reference_video,
+                        &slope.data,
+                        &mut reference_noise,
+                        &options,
+                    )
+                    .unwrap();
+                update.advance(
+                    &mut reference_audio,
+                    &audio_velocity,
+                    &mut reference_noise,
+                    &settings.schedule.audio,
+                );
+                update.clean(&mut video, &slope.data).unwrap();
+                assert_eq!(video.shape, shape.video_latent_shape());
+                let mut draft = Draft {
+                    video,
+                    audio,
+                    audio_velocity,
+                    noise,
+                };
+                let finite = draft.audio_velocity[0];
+                draft.audio_velocity[0] = f32::INFINITY;
+                assert!(draft.save(&path, &options, &settings, &context).is_err());
+                assert!(!path.exists());
+                draft.audio_velocity[0] = finite;
+                let mut alias = options.clone();
+                alias.insert("out", path.to_str().unwrap());
+                assert!(draft.save(&path, &alias, &settings, &context).is_err());
+                assert!(!path.exists());
+                draft.save(&path, &options, &settings, &context).unwrap();
+                assert!(draft.save(&path, &options, &settings, &context).is_err());
+                let (loaded, restored) = Draft::load(&path, &options, &settings, 4).unwrap();
+                assert_eq!(context, loaded);
+                let (video, audio, mut noise) = draft.finish(&options, &settings).unwrap();
+                let (actual_video, actual_audio, mut actual_noise) =
+                    restored.finish(&options, &settings).unwrap();
+                assert_eq!(video, reference_video);
+                assert_eq!(audio, reference_audio);
+                assert_eq!(noise.checkpoint(), reference_noise.checkpoint());
+                assert_eq!(actual_video, video);
+                assert_eq!(actual_audio, audio);
+                assert_eq!(actual_noise.samples(128), noise.samples(128));
+                assert!(Draft::load(&path, &options, &settings, 5).is_err());
+                options.insert("seed", "8");
+                let other = Settings::parse(&options, &[]).unwrap();
+                assert!(Draft::load(&path, &options, &other, 4).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_shifts_keep_the_initial_noise_with_and_without_drafts() {
+        let mut options = options();
+        options.insert("shift-video", "0.2");
+        options.insert("shift-audio", "1e-20");
+        for draft_steps in ["2", "0"] {
+            options.insert("draft-steps", draft_steps);
             let settings = Settings::parse(&options, &[]).unwrap();
-            let shape = settings.preview_shape();
-            assert_eq!((shape.width, shape.height, shape.frames), (64, 32, 22));
-            let mut noise = NormalSampler::new(7);
-            let mut tensor = |shape: Vec<usize>| {
-                Tensor::new(shape.clone(), noise.samples(shape.iter().product()))
-            };
-            let context = tensor(vec![3, 4]);
-            let mut draft = Draft {
-                video: tensor(shape.video_latent_shape()),
-                audio: tensor(shape.audio_latent_shape()),
-                audio_velocity: tensor(shape.audio_latent_shape()).data,
-                noise,
-            };
-            let finite = draft.audio_velocity[0];
-            draft.audio_velocity[0] = f32::INFINITY;
-            assert!(draft.save(&path, &options, &settings, &context).is_err());
-            assert!(!path.exists());
-            draft.audio_velocity[0] = finite;
-            draft.save(&path, &options, &settings, &context).unwrap();
-            assert!(draft.save(&path, &options, &settings, &context).is_err());
-            let (loaded, restored) = Draft::load(&path, &options, &settings, 4).unwrap();
-            assert_eq!(context, loaded);
-            let (video, audio, mut noise) = draft.finish(&options, &settings).unwrap();
-            let (actual_video, actual_audio, mut actual_noise) =
-                restored.finish(&options, &settings).unwrap();
-            assert_eq!(actual_video, video);
-            assert_eq!(actual_audio, audio);
-            assert_eq!(actual_noise.samples(128), noise.samples(128));
-            assert!(Draft::load(&path, &options, &settings, 5).is_err());
-            options.insert("seed", "8");
-            let other = Settings::parse(&options, &[]).unwrap();
-            assert!(Draft::load(&path, &options, &other, 4).is_err());
+            for sigmas in [&settings.schedule.video, &settings.schedule.audio] {
+                assert_eq!(sigmas[0], 1.0);
+                assert_eq!(sigmas[4], 0.0);
+                assert!(sigmas.windows(2).all(|pair| pair[0] > pair[1]));
+            }
         }
     }
 
     #[test]
     fn invalid_shifts_cannot_start_a_draft() {
         for flag in ["shift-video", "shift-audio"] {
-            for value in ["0", "-1", "1e-20"] {
+            for value in ["0", "-1", "NaN", "inf"] {
                 let mut options = options();
                 options.insert(flag, value);
                 assert!(Settings::parse(&options, &[]).is_err(), "{flag} {value}");

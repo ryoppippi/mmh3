@@ -59,7 +59,7 @@ impl Weights {
             pass.enter(index)?;
             let matrix = Int4::pack(&weights.device, &weights.weight(name)?.buffer)?;
             packed.insert(name.to_owned(), matrix);
-            pass.leave(index);
+            pass.leave();
         }
         drop(pass);
         weights.device.synchronize()?;
@@ -75,6 +75,10 @@ pub(super) struct Int4 {
 }
 
 impl Int4 {
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.codes.0.reserved + self.endpoints.0.reserved
+    }
+
     fn bytes(count: usize) -> usize {
         count / 2 + count / 16
     }
@@ -101,7 +105,7 @@ impl Int4 {
     }
 
     pub(super) fn unpack(&self, device: &Device) -> Result<Buffer> {
-        let target = device.alloc(self.count, None)?;
+        let target = device.scratch(self.count)?;
         device.run(
             "unpack_int4_weights",
             &[&self.codes, &self.endpoints, &target],
@@ -141,6 +145,16 @@ mod tests {
         let mut weights = Weights::load_int4(&file, "dit.").unwrap();
         let name = "blocks.0.linear.weight";
         assert!(!weights.tensors.contains_key(name));
+        let packed = &weights.int4[name];
+        let unpacked: usize = weights
+            .tensors
+            .values()
+            .map(|weight| weight.buffer.0.reserved)
+            .sum();
+        assert_eq!(
+            weights.fixed_bytes(),
+            unpacked + packed.codes.0.reserved + packed.endpoints.0.reserved
+        );
         assert_eq!(weights.shape(name).unwrap(), [1, 256]);
         assert_eq!(
             weights.host("blocks.0.linear.weight_scale").unwrap().data,
