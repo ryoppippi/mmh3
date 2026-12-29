@@ -104,7 +104,7 @@ fn qkv_product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish, la
 }
 
 // Each signed weight contributes at most 128 * 127 to the integer accumulator.
-fn int8_fits(cols: u64) -> bool { cols <= 2147483647 / 16256 }
+pub fn int8_fits(cols: u64) -> bool { cols <= 2147483647 / 16256 }
 
 fn product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish) -> h3graph.Buffer fails { h3graph.Problem } {
     let x = p.values

@@ -211,12 +211,17 @@ fn prepare_model(d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, 
     dit
 }
 
-fn Denoiser.predict(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, shape: h3layout.GenerationShape,
-    layout: h3layout.PackedLayout, cfg: Step, paths: [Trajectory], retain: bool) -> (ResultRows, Vec<Vec<f32>>)
-    needs { h3gpu.Collective, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
+fn Denoiser.step_graph(dit: Denoiser, d: h3gpu.Device, layout: h3layout.PackedLayout, cfg: Step)
+    -> (h3graph.Graph, ResultRows) fails { h3graph.Problem } {
     let g = dit.base.clone()
     let projection = g.floats(dit.tokens, dit.model.width, dit.text.clone())?
     let result = step(mut g, dit.model, layout, Step { fused_qkv: d.fused_qkv, ..cfg }, projection)?
+    (move g, move result)
+}
+
+fn Denoiser.predict(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, shape: h3layout.GenerationShape,
+    g: h3graph.Graph, result: ResultRows, paths: [Trajectory], retain: bool) -> Vec<Vec<f32>>
+    needs { h3gpu.Collective, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
     let inputs = Map.new<str,Vec<f32>>()
     for j in 0..paths.len() {
         let data = video_rows(paths[j].samples.video, shape.width / 16, 24)?
@@ -225,26 +230,82 @@ fn Denoiser.predict(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, 
         for k in 0..dit.conditions.rows.len() { inputs.insert("condition.${k+1}.$j",dit.conditions.rows[k].clone()) }
         if shape.audio_frames > 0 { inputs.insert("audio.$j", audio_rows(paths[j].samples.audio, 32)?) }
     }
-    let outputs = if retain || cfg.rank.is_some() {
+    if retain {
         weights.distributed(d, g, inputs, result.outputs)?
     } else {
         d.execute(weights.files, g, inputs, result.outputs)?
     }
-    (move result,move outputs)
 }
 
 fn Denoiser.forward(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, shape: h3layout.GenerationShape,
-    layout: h3layout.PackedLayout, cfg: Step, i: u64, mut paths: [Trajectory])
+    g: h3graph.Graph, result: ResultRows, cfg: Step, i: u64, mut paths: [Trajectory])
     needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     let retain = dit.keep || dit.grid.steps() > 1 || o.seeds.len() > paths.len()
-    let (result, outputs) = provide { h3gpu.Collective.Local } {
-        dit.predict(d,mut weights,shape,layout,cfg,paths,retain)?
+    let outputs = provide { h3gpu.Collective.Local } {
+        dit.predict(d,mut weights,shape,g,result,paths,retain)?
     }
     if outputs.len() % paths.len() != 0 { fail h3graph.Problem { message: "uneven output count" } }
     let stride = outputs.len() / paths.len()
     for j in 0..paths.len() {
         paths[j].advance(d, o, shape, cfg, dit.grid, i, result, outputs[j*stride..(j+1)*stride])?
     }
+}
+
+// The residual, QKV and MLP arrays are live together. Use the same working
+// estimate as MetalDit, with the full first MLP projection rather than half.
+fn sparse_capacity(tokens: u64, width: u64, inner: u64, expanded: u64, available: u64) -> u64 {
+    if tokens == 0 || width == 0 || inner == 0 || expanded == 0 { return 1 }
+    let widest = std.num.max(width, std.num.max(3 * inner, expanded))
+    let bytes = 32 * width + 30 * inner + 8 * expanded
+    std.num.max(1u64, std.num.min(available / bytes, 2147483647 / widest) / tokens)
+}
+
+fn packed_projection(g: h3graph.Graph, name: str) -> bool fails { h3graph.Problem } {
+    if g.kind(name)? != "I8" { return false }
+    let (rows, cols) = matrix_shape(g, name)?
+    rows * cols <= 2147483647 && h3linear.int8_fits(cols)
+}
+
+fn Denoiser.window_count(dit: Denoiser, layout: h3layout.PackedLayout, cfg: Step, count: u64, available: u64) -> u64 fails { h3graph.Problem } {
+    if count < 2 || layout.has_conditions() || !cfg.half { return 1 }
+    let .Some(method) = cfg.sparse else { return count }
+    if available == 0 || method is .Veda { .. } { return 1 }
+    let channels: u64 = 0
+    for i in 0..dit.model.layers {
+        let prefix = "blocks.$i"
+        for part in ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"] {
+            if !packed_projection(dit.base, "${prefix}.${part}.weight")? { return 1 }
+        }
+        if method is .Vsa { .. } {
+            let gate = "${prefix}.attn.to_gate_compress.weight"
+            if dit.base.has(gate) && !packed_projection(dit.base, gate)? { return 1 }
+        }
+        channels = std.num.max(channels, matrix_shape(dit.base, "${prefix}.mlp.fc1.weight")?.0)
+    }
+    let capacity = sparse_capacity(layout.len(), dit.model.width, dit.model.heads * dit.model.head_dim, channels, available)
+    std.num.min(count, capacity)
+}
+
+fn step_fits(g: h3graph.Graph, outputs: [h3graph.Buffer], available: u64) -> bool fails { h3graph.Problem } {
+    g.schedule(outputs)?.peak <= available
+}
+
+test "sparse groups include every live binding in the budget before execution" {
+    let g = h3graph.Graph.new()
+    let x = g.empty(32, 128)?
+    let y = g.add(x, x)?
+    let end = g.transpose(y)?
+    assert !step_fits(g, [end], 32767)?
+    assert step_fits(g, [end], 32768)?
+    assert !step_fits(g, [x, end], 32768)?
+}
+
+test "sparse batches fit the memory budget and signed projection offsets" {
+    let n: u64 = 5376 * 32 + 7168 * 30 + 28672 * 8
+    assert sparse_capacity(4162, 5376, 7168, 28672, 0) == 1
+    assert sparse_capacity(4162, 5376, 7168, 28672, n * 4162 * 2 - 1) == 1
+    assert sparse_capacity(4162, 5376, 7168, 28672, n * 4162 * 2) == 2
+    assert sparse_capacity(37757, 5376, 7168, 28672, 128 * 1024 * 1024 * 1024) == 1
 }
 
 fn Denoiser.sample(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options,
@@ -257,12 +318,22 @@ fn Denoiser.sample(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, o
         let current = phase(shape, i < o.draft_steps)
         let layout = dit.conditions.layout(current,dit.tokens)?
         let cfg = setting(o, dit.grid, i, layout.len(), dit.gated)?
-        let count = if layout.has_conditions() || cfg.sparse.is_some() || !cfg.half { 1 } else { paths.len() }
-        cfg.windows = count
+        let available = if paths.len() > 1 && cfg.sparse.is_some() { d.available() ?? 0 } else { 0 }
+        let capacity = dit.window_count(layout, cfg, paths.len(), available)?
         let j: u64 = 0
         while j < paths.len() {
-            dit.forward(d, mut weights, o, current, layout, cfg, i, mut paths[j..j+count])?
-            j += count
+            let count = std.num.min(capacity, paths.len() - j)
+            cfg.windows = count
+            let (g, result) = dit.step_graph(d, layout, cfg)?
+            // The shape estimate excludes live checkpoint weights and the shared routing tables.
+            if count > 1 && cfg.sparse.is_some() && !step_fits(g, result.outputs, available)? {
+                capacity = count / 2
+                continue
+            }
+            while count <= paths.len() - j {
+                dit.forward(d, mut weights, o, current, g, result, cfg, i, mut paths[j..j+count])?
+                j += count
+            }
         }
         std.sys.Stdio.eprintln("step ${i+1}/${dit.grid.steps()} over ${paths.len()} seeds in ${(std.perf.now_ns()-start)/1000000} ms")
         h3server.Status.progress(.Some(h3server.Progress { step: i + 1, steps: dit.grid.steps() }))
