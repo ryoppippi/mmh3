@@ -70,7 +70,7 @@ fn depth_fits(cols: usize, precision: LinearPrecision) -> bool {
 }
 
 /// Queries one threadgroup of `flash_attention` answers.
-const TENSOR_ATTENTION_QUERIES: usize = 64;
+pub(crate) const TENSOR_ATTENTION_QUERIES: usize = 64;
 
 /// Output rows and columns one threadgroup of `mpp_int8` or `mpp_fp16` answers.
 const PRODUCT_TILE: (usize, usize) = (128, 64);
@@ -1729,7 +1729,7 @@ fn float_attention(
 }
 
 /// `flash_attention` over independent windows in packed FP16 query, key and value buffers.
-fn half_attention(
+pub(crate) fn half_attention(
     device: &Device,
     [q, k, v]: [&Buffer; 3],
     [queries, keys, windows]: [usize; 3],
@@ -1738,6 +1738,9 @@ fn half_attention(
     dim: usize,
     causal: bool,
 ) -> Result<Array> {
+    if queries == 0 || keys == 0 || windows == 0 || (causal && queries > keys) {
+        return Err(Error::new("invalid attention window dimensions".into()));
+    }
     let out = Array::empty(device, queries * windows, heads * dim)?;
     let kernel = if !causal && (dim == 128 || dim == 64) {
         format!("mpp_attention_unmasked_{dim}")

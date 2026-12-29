@@ -1224,7 +1224,7 @@ fn encode_local_prompt(
     pictures: &[&mmh3_core::picture::Picture],
     clips: &[Vec<Tensor>],
 ) -> Result<(Tensor, Vec<mmh3_core::dit::timestep::Modality>), Box<dyn Error>> {
-    use crate::resident::{ContextKey, ContextPicture, encode_prompt};
+    use crate::resident::{ContextKey, ContextPicture, PromptInput, encode_prompt};
     use mmh3_core::tokenizer::Tokenizer;
     use mmh3_core::vision::vision_prompt;
     #[cfg(feature = "cuda")]
@@ -1250,36 +1250,27 @@ fn encode_local_prompt(
         attention,
         ..ContextKey::text(file.local_identity(), tokens.to_vec())
     });
-    encode_prompt(
-        &file,
-        key,
-        options,
-        || {
-            let mut embeddings = Vec::new();
-            if !pictures.is_empty() || !clips.is_empty() {
-                #[allow(unused_mut)]
-                let mut vision = VisionEncoder::load(&file)?;
-                #[cfg(feature = "metal")]
-                vision.set_precision(crate::metal::default_linear_precision(), attention)?;
-                for picture in pictures {
-                    embeddings.push(vision.encode(&picture.to_tensor())?);
-                }
-                for blocks in clips {
-                    for [first, second] in blocks.as_chunks::<2>().0 {
-                        embeddings.push(vision.encode_frames(first, second)?);
-                    }
+    let input = prompt
+        .as_ref()
+        .map_or(PromptInput::Text(tokens), PromptInput::Vision);
+    encode_prompt(&file, key, options, input, || {
+        let mut embeddings = Vec::new();
+        if !pictures.is_empty() || !clips.is_empty() {
+            #[allow(unused_mut)]
+            let mut vision = VisionEncoder::load(&file)?;
+            #[cfg(feature = "metal")]
+            vision.set_precision(crate::metal::default_linear_precision(), attention)?;
+            for picture in pictures {
+                embeddings.push(vision.encode(&picture.to_tensor())?);
+            }
+            for blocks in clips {
+                for [first, second] in blocks.as_chunks::<2>().0 {
+                    embeddings.push(vision.encode_frames(first, second)?);
                 }
             }
-            Ok(embeddings)
-        },
-        |encoder, embeddings| {
-            let Some(prompt) = &prompt else {
-                return Ok((encoder.encode(tokens, &[])?.context, Vec::new()));
-            };
-            let context = encoder.encode_prompt(prompt, embeddings, &[])?.context;
-            Ok((context, prompt.modalities.clone()))
-        },
-    )
+        }
+        Ok(embeddings)
+    })
 }
 
 /// Asks the first worker that holds the text encoder, or returns `None` so the caller encodes here.
