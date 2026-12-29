@@ -5,7 +5,9 @@ pub const DEFAULT_GLOBAL_ID: i32 = 3
 @derive(Copy, Show)
 pub enum Error { Unavailable, InvalidName, InvalidRange, InvalidPaths, NativeStatus(i32) }
 
-pub extern service Native {
+// Different ranks own independent links and regions. Calls that mutate one
+// handle still require its exclusive owner.
+pub shareable extern service Native {
     fn names(@ptr mut data: [u8]) -> i32 = "h3rdma_names"
     fn open(@ptr name: [u8], length: u64, gid: i32, mut handle: Option<std.ffi.MutPtr<u8>>) -> i32 = "h3rdma_open"
     fn close(d: std.ffi.MutPtr<u8>) = "h3rdma_close"

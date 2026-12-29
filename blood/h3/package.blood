@@ -26,6 +26,7 @@ Package {
         Dep { name: "h3veda" }
         Dep { name: "h3codec", allow_ffi: true }
         Dep { name: "h3net" }
+        Dep { name: "h3rdma", allow_ffi: true }
         Dep { name: "h3wire" }
         Dep { name: "h3shard" }
     ]

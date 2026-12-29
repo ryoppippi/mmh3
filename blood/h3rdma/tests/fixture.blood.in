@@ -122,3 +122,41 @@ test "the native boundary rejects oversized names and out of range paths and spa
         assert Native.transfer(l.ptr,r.ptr,0,address(r),keys,2,9000,std.u64.MAX,100,1) != 0
     }
 }
+
+test "remote registrations, short tails and invalid transfers" {
+    provide { Native } {
+        let d = open([], 3)?
+        defer close(move d)
+        let other = open([], 3)?
+        defer close(move other)
+        let local = register(d, 9000)?
+        defer unregister(move local)
+        let peer = register(other, 9003)?
+        defer unregister(move peer)
+        let base = address(peer) + 3
+        let keys = remote_keys(peer)
+        let l = link(d)?
+        defer unlink(move l)
+        let peers = addresses(l)?
+        connect(mut l, peers)?
+        put(mut local, 2, [11, 12])?
+        write_out(mut l, local, 2, base, keys, 2, 25)?
+        let pair: [u8; 2] = [0; 2]
+        get(peer, 3, mut pair)?
+        assert pair[0] == 11 && pair[1] == 12
+        read_into(mut l, mut local, 8, base, [40], 2, 200)?
+        get(local, 8, mut pair)?
+        assert pair[0] == 11 && pair[1] == 12
+        let bad_key = try { write_out(mut l, local, 0, base, [40, 40], 9000, 25)?; false }
+            catch { Error.NativeStatus(code) => code == -2, e => fail e }
+        assert bad_key
+        get(peer, 3, mut pair)?
+        assert pair[0] == 11 && pair[1] == 12
+        let next = link(d)?
+        defer unlink(move next)
+        connect(mut next, peers)?
+        let overrun = try { read_from(mut next, mut local, base + 1, keys, 9000, 25)?; false }
+            catch { Error.NativeStatus(code) => code == -2, e => fail e }
+        assert overrun
+    }
+}

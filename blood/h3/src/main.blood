@@ -78,7 +78,7 @@ pub fn render(root: str, move o: h3cli.Options) needs { h3net.Route, h3net.Reque
     }
 }
 
-pub fn dispatch(args: [str]) needs { h3codec.Media, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Random, h3gpu.Reader, std.tasks.Tasks, std.os.Libc, h3net.Route, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+pub fn dispatch(args: [str]) needs { h3rdma.Native, h3codec.Media, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Random, h3gpu.Reader, std.tasks.Tasks, std.os.Libc, h3net.Route, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
     fails { h3cli.Error, h3media.Error, h3server.Error, h3net.Remote, std.sys.IoError, std.Malformed, h3graph.Problem } {
     if args.is_empty() || args[0] == "--help" {
         std.sys.Stdio.eprintln("Usage: mmh3-blood image|generate (--prompt TEXT | --context FILE) --out PATH --models DIR [--devices CARD] [options]\n       mmh3-blood server [--devices CARD] [options]\n       mmh3-blood worker [--listen ADDRESS] --models DIR [--token FILE] [--devices CARD,CARD...] | --probe ADDRESS\n       mmh3-blood encode plan|run REPO MODEL PROMPT OUT")
@@ -102,7 +102,7 @@ fn generation_options(args: [str]) -> h3cli.Options needs { std.sys.Env, std.sys
 }
 
 
-fn run_command(args: [str]) -> Option<str> needs { h3codec.Media, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Random, h3gpu.Reader, std.tasks.Tasks, std.os.Libc, h3net.Route, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
+fn run_command(args: [str]) -> Option<str> needs { h3rdma.Native, h3codec.Media, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Random, h3gpu.Reader, std.tasks.Tasks, std.os.Libc, h3net.Route, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
     let problem = try {
         dispatch(args)?
         return .None
@@ -119,7 +119,7 @@ fn run_command(args: [str]) -> Option<str> needs { h3codec.Media, std.sys.Env, s
 }
 
 pub fn main() {
-    provide { h3codec.Media, std.sys.Host, std.tasks.PoolTasks, std.os.Libc, h3lead.SocketRoute, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
+    provide { h3rdma.Native, h3codec.Media, std.sys.Host, std.tasks.PoolTasks, std.os.Libc, h3lead.SocketRoute, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
         let args = std.os.args()
         let .Some(n) = h3gpu.reader_count() else { std.os.exit(1); return }
         let result = if n == 1 {

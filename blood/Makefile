@@ -4,6 +4,7 @@ NVCC ?= nvcc
 CUDA_HOME ?= /usr/local/cuda
 CUDA_ARCH ?= sm_80
 OUT ?= build
+RDMA ?= unavailable
 GPU := engine/models/h3gpu
 RUNTIME := $(GPU)/lib/libmmh3gpu.a
 METAL := ../crates/mmh3-metal
@@ -40,6 +41,7 @@ check:
 
 test: $(RUNTIME) codecs
 	$(BLOOD) test $(HOST_TESTS) --timeout 180
+	BLOOD="$(BLOOD)" bash h3rdma/test-mesh.sh
 
 host-test: | $(OUT)
 	$(CXX) -std=c++17 -Wall -Wextra -Werror $(CUDA)/tests/bf16.cpp -o $(OUT)/bf16-test
@@ -77,7 +79,27 @@ $(RUNTIME): $(METAL)/native/runtime.swift $(GPU)/storage.swift | $(GPU)/lib
 	xcrun swiftc -target "$(shell uname -m)-apple-macosx15.0" -parse-as-library \
 	    -emit-library -static -O -module-name H3GraphRuntime $^ -o "$@"
 else
-export LIBRARY_PATH := $(CUDA_HOME)/lib64:$(LIBRARY_PATH)
+RDMA_DIR := $(abspath $(OUT))/rdma-$(RDMA)
+export LIBRARY_PATH := $(RDMA_DIR):$(CUDA_HOME)/lib64$(if $(LIBRARY_PATH),:$(LIBRARY_PATH))
+app tools test probe: $(RDMA_DIR)/libh3rdma.a
+
+# The test runner can launch a binary without the build environment. Link
+# the bridge into the executable and leave only the system verbs dependency.
+ifeq ($(RDMA),verbs)
+$(RDMA_DIR)/libh3rdma.a: h3rdma/bridge.c ../crates/mmh3-rdma/src/rdma.c
+	mkdir -p "$(RDMA_DIR)"
+	$(CC) -std=c11 -D_POSIX_C_SOURCE=200809L -DH3RDMA_VERBS -O2 -fPIC -c "$<" -o "$(RDMA_DIR)/bridge.o"
+	$(AR) rcs "$(RDMA_DIR)/libh3rdma_verbs.a" "$(RDMA_DIR)/bridge.o"
+	printf '%s\n' 'INPUT(-lh3rdma_verbs -libverbs)' > "$@"
+else ifeq ($(RDMA),unavailable)
+$(RDMA_DIR)/libh3rdma.a: h3rdma/bridge.c
+	mkdir -p "$(RDMA_DIR)"
+	$(CC) -std=c11 -O2 -fPIC -c "$<" -o "$(RDMA_DIR)/bridge.o"
+	$(AR) rcs "$@" "$(RDMA_DIR)/bridge.o"
+else
+$(error RDMA must be unavailable or verbs)
+endif
+
 NVFLAGS := -std=c++17 -O2 -arch=$(CUDA_ARCH) -Xcompiler=-fPIC
 OBJ := $(OUT)/$(CUDA_ARCH)
 OBJECTS := $(addprefix $(OBJ)/,runtime.o ops.o attention.o gemm.o video.o bench_memory.o mma_peak.o)

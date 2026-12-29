@@ -1,3 +1,4 @@
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,7 +46,8 @@ _Static_assert(PATHS == 4 && WIDTH == 64 && sizeof(size_t) == 8, "unexpected RDM
 
 typedef struct {
     Mmh3Rdma *path[PATHS];
-    int count, refs;
+    int count;
+    atomic_int refs;
 } Device;
 typedef struct {
     Device *device;
@@ -81,7 +83,7 @@ int h3rdma_open(const char *name, uint64_t length, int gid, Device **out) {
     else n = h3rdma_names(names[0]);
     Device *d = calloc(1, sizeof *d);
     if (!d) return -1;
-    d->refs = 1;
+    atomic_init(&d->refs, 1);
     for (int i = 0; i < n; i++) {
         Mmh3Rdma *p = mmh3_rdma_open(names[i], gid);
         if (p) d->path[d->count++] = p;

@@ -9,16 +9,41 @@ pub service Model {
     fn decode_audio(request: h3wire.DecodeAudio, latent: [u8]) -> Output<h3wire.Samples> fails { Remote }
     fn decode_video(request: h3wire.DecodeVideo, latent: [u8]) -> Vec<u8> fails { Remote }
     fn decode_whole(request: h3wire.DecodeVideo, latent: [u8]) -> Output<h3wire.Frames> fails { Remote }
-    fn open(request: h3wire.OpenSession, context: [u8]) -> h3wire.SessionReady fails { Remote }
+    fn open(request: h3wire.OpenSession, context: [u8]) -> Vec<h3wire.PeerLink> fails { Remote }
+    fn connect(peers: [h3wire.PeerLink]) -> h3wire.SessionReady fails { Remote }
     fn join(table: h3wire.SessionTable) fails { Remote }
     fn step(request: h3wire.StepShard, latents: [u8]) -> Output<h3wire.VelocityPart> fails { Remote }
     fn close()
 }
 
-fn check_offer(offer: h3wire.SessionReady, rank: u32) fails { std.Malformed } {
+fn path_counts(links: [h3wire.PeerLink], rank: u32, ranks: u32) -> Vec<u64> fails { std.Malformed } {
+    check(rank < ranks && ranks <= 4096 && links.len() < ranks.to_u64())?
+    let counts = Vec.filled<u64>(ranks.to_u64(),0)
+    for link in links {
+        check(link.peer < ranks && link.peer != rank && !link.addresses.is_empty() && link.addresses.len() <= h3wire.RDMA_PATHS)?
+        let i = link.peer.to_u64()
+        check(counts[i] == 0)?
+        counts[i] = link.addresses.len()
+    }
+    counts
+}
+
+fn paired_paths(ours: [u64], theirs: [u64]) -> u64 fails { std.Malformed } {
+    check(ours.len() == theirs.len())?
+    let n = 0u64
+    for i in 0..ours.len() {
+        if ours[i] == 0 || theirs[i] == 0 { continue }
+        check(ours[i] == theirs[i] && (n == 0 || n == ours[i]))?
+        n = ours[i]
+    }
+    n
+}
+
+fn check_offer(offer: h3wire.SessionReady, rank: u32, paths: u64) fails { std.Malformed } {
     check(offer.listen_port <= 65535)?
     for entry in offer.regions {
-        check(entry.owner == rank && entry.address == 0 && entry.keys.is_empty())?
+        check(entry.owner == rank && entry.keys.len() == paths && (entry.address == 0) == (paths == 0))?
+        check(entry.bytes <= std.u64.MAX-entry.address)?
     }
 }
 
@@ -26,12 +51,16 @@ fn shard(fd: std.os.Fd, body: [u8], limit: u64) needs { std.sys.Net, Model } fai
     let open = h3wire.decode_open_session(body)?
     let context = body[open.position..]
     let size = session_size(open.value, context.len(), limit)?
-    let offer = Model.open(open.value, context)?
+    let mine = Model.open(open.value, context)?
     defer Model.close()
-    check_offer(offer, open.value.rank)?
-    send(fd, .SessionLinks, 0, h3wire.encode_peer_links([])?, [], CONTROL_LIMIT)?
+    let ours = path_counts(mine,open.value.rank,open.value.ranks)?
+    send(fd, .SessionLinks, 0, h3wire.encode_peer_links(mine)?, [], CONTROL_LIMIT)?
     let links = expect(fd, .SessionLinks, 0, CONTROL_LIMIT)?
-    check(h3wire.decode_peer_links(links)?.position == links.len())?
+    let peers = h3wire.decode_peer_links(links)?
+    check(peers.position == links.len())?
+    let paths = paired_paths(ours,path_counts(peers.value,open.value.rank,open.value.ranks)?)?
+    let offer = Model.connect(peers.value)?
+    check_offer(offer,open.value.rank,paths)?
     send(fd, .SessionReady, 0, h3wire.encode_session_ready(offer)?, [], CONTROL_LIMIT)?
     let data = expect(fd, .SessionReady, 0, CONTROL_LIMIT)?
     let table = h3wire.decode_session_table(data)?

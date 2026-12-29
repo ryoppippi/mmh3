@@ -62,11 +62,15 @@ priv layer TestWorker(digest: u64, capabilities: u32, decline: bool): h3net.Mode
         }
     }
 
-    fn open(request: h3wire.OpenSession, context: [u8]) -> h3wire.SessionReady {
+    fn open(request: h3wire.OpenSession, context: [u8]) -> Vec<h3wire.PeerLink> {
         assert request.rank == 0 && request.ranks == 1 && request.steps == 1
         assert request.checkpoint.role == "dit.h3" && request.checkpoint.digest == digest
         assert request.processes == [10] && request.shard[0].tokens == [0,19]
         assert context.len() == 5120*4+1 && context[3] == 63 && context[5120*4] == 1
+        []
+    }
+    fn connect(peers: [h3wire.PeerLink]) -> h3wire.SessionReady {
+        assert peers.is_empty()
         h3wire.SessionReady { listen_port: 0, regions: [] }
     }
 

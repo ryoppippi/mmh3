@@ -3,11 +3,42 @@
 Blood 0.0.25 host bindings for the existing mmh3 RoCE transport. The package
 uses C and Blood only. Run the commands below from the repository root.
 
+## Worker transport
+
+On 64-bit little-endian Linux with libibverbs headers and library, run
+
+```sh
+make -C blood RDMA=verbs app test
+```
+
+The worker links the bridge into the executable. The system loader must
+be able to find libibverbs on the deployment host. With the default build
+or on macOS, the worker uses TCP and needs no verbs installation.
+
+Only use registered memory with trusted workers and a trusted coordinator
+on a private network. The coordinator relays queue pair addresses and
+remote keys for the duration of the session. The socket token does not
+encrypt this exchange. The buffers live in host memory. Transfers include
+copies between the host and GPU.
+
+In auto mode, ranks in different processes offer links before registering
+their buffers. Unavailable devices and one-sided offers leave the pair on
+TCP. A rank can use both transports in the same exchange. After pairing,
+a connection, registration or write failure ends the session. Falling back
+on one side would send unexpected data to the other rank. A connected
+pair exchanges two TCP barriers per phase, one before consuming the
+received bytes and another before reusing that memory.
+
+`worker --transport socket` disables the offers. The leader can run on a
+machine without RDMA. Leader-to-worker requests and replies, including
+video output, use TCP in both modes.
+
 ## Hardware-free tests
 
 ```sh
 export BLOOD="$PWD/target/tenx/blood/blood" BLOOD_TOOLCHAIN=local BLOOD_JOBS=1
 bash blood/h3rdma/test-host.sh
+make -C blood test
 ```
 
 The script builds isolated copies in `target/tenx/rdma-work`. One exercises
@@ -17,11 +48,18 @@ cover path ordering, partial registration cleanup, wire bytes, keys, offsets,
 page splitting, ownership, range checks and transfer failure. They do not
 exercise libibverbs, network communication, DMA or real completion timing.
 
-## Building for an application
+The make target also builds an isolated copy with simulated registered
+buffers. Two or three concurrent ranks exchange uneven token and head
+ranges over real loopback sockets and the memory fixture. This covers
+symmetric, asymmetric and mixed offers, bad regions, connection failures,
+partial registration and failed writes. Two machines with RDMA hardware
+are still needed to verify actual DMA and measure throughput.
+
+## Building the shared library separately
 
 macOS builds the unavailable backend directly. On 64-bit little-endian Linux
-with libibverbs headers and library, build the shared library before linking
-or running the Blood application.
+with libibverbs headers and library, a standalone consumer of `h3rdma` can
+also build a shared library.
 
 ```sh
 bash blood/h3rdma/build-linux.sh --verbs
@@ -38,9 +76,9 @@ The fixture is only enabled by the test script.
 ## Using the host
 
 Provide `h3rdma.Native` and use the typed functions in `src/rdma.blood`.
-The raw service assumes trusted pointers, lengths and indices. Keep handles
-on a single thread. Use a separate link for each peer and reuse regions on
-the same device.
+The raw service assumes trusted pointers, lengths and indices. Each worker rank owns its links and registered regions. Keep access to a
+rank exclusive even when the service is shared by several tasks. Use a
+separate link for each peer and reuse regions on the same device.
 
 1. `devices()` returns sorted device names as byte vectors. Use
    `open([], DEFAULT_GLOBAL_ID)` for up to four active paths or pass a single
@@ -67,6 +105,5 @@ the same device.
    After a native connect or transfer failure the bridge destroys the queue
    pairs. Release the failed link and negotiate a new one before reuse.
 
-The package does not implement socket negotiation, peer synchronisation or
-application fallback policy. Real Linux builds and two-host transfers require
-separate validation.
+The `h3` worker manages negotiation, synchronisation and socket fallback.
+The `h3rdma` package owns the device, link and registration interfaces.

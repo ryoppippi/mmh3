@@ -140,6 +140,14 @@ graph up to 5 GiB. Metal compares allocations across the process with the combin
 own buffers. For the same total allowance in Rust, use `--devices 0,0 --vram-budget 10`.
 Rust divides the process budget when planning shared diffusion steps.
 
+On Linux, `make -C blood app RDMA=verbs` builds a worker that can use RoCE
+between diffusion ranks. This requires the libibverbs development files.
+The default build and macOS use sockets. With the verbs build, the default
+`worker --transport auto` tries registered memory when both peers offer a link.
+Use `--transport socket` to skip device discovery. The leader connection and
+rank barriers always use TCP. See [rank transport](h3rdma/README.md) for
+network assumptions and tests.
+
 A worker with INT8 tensor operations and a diffusion checkpoint directory reports product
 and attention throughput in its protocol v5 handshake. On Metal, both hosts can read the
 matching entry from the Rust speed cache under `$XDG_CACHE_HOME/mmh3` or `~/.cache/mmh3`. Without a suitable entry,

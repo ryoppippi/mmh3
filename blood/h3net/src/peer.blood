@@ -36,7 +36,15 @@ pub fn receive_write(fd: std.os.Fd, rank: u32, limit: u64) -> Reply<h3wire.Shard
 
 pub fn receive_write_into(fd: std.os.Fd, expected: h3wire.ShardWrite, mut out: std.bytes.Bytes)
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
-    check(expected.offset == out.len() && expected.bytes <= BODY_LIMIT - h3wire.SHARD_WRITE_BYTES)?
+    receive_write_after(fd,expected,0,mut out)?
+}
+
+// In a mixed mesh, earlier RDMA rows occupy their wire offsets without
+// contributing bytes to the packed socket buffer.
+pub fn receive_write_after(fd: std.os.Fd, expected: h3wire.ShardWrite, skipped: u64, mut out: std.bytes.Bytes)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(expected.offset >= skipped && expected.offset-skipped == out.len())?
+    check(expected.bytes <= BODY_LIMIT - h3wire.SHARD_WRITE_BYTES)?
     validate_write(expected, expected.bytes)?
     let size = h3wire.SHARD_WRITE_BYTES + expected.bytes
     check(expect_length(fd, .ShardWrite, 0, size)? == size)?
