@@ -835,6 +835,29 @@ test "rejecting a dispatch limit wakes every slot" {
     }
 }
 
+test "an empty body cannot complete an expired request" {
+    provide { std.sys.Host } {
+        let fd = listen(local(0))?
+        defer std.sys.Net.close(move fd)?
+        let deadline = expires(0)
+        let read_expired = try {
+            let _ = read_before(fd,0,deadline)?
+            false
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => true
+            _ => ?
+        }
+        let write_expired = try {
+            write_before(fd,[],deadline)?
+            false
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => true
+            _ => ?
+        }
+        assert read_expired && write_expired
+    }
+}
+
 test "the receive deadline also covers the body after a valid header" {
     provide { std.sys.Host, Timed(HANDSHAKE_NS,50000000) } {
         let listener = listen(local(0))?

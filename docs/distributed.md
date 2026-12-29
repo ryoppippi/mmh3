@@ -186,7 +186,14 @@ The exchange follows whatever path there is, and RDMA is an accelerator rather t
 
 A machine with no RoCE port, which is every Mac and most of what else could take a share, uses the
 socket path and is otherwise an ordinary rank. `mmh3 worker --transport socket` keeps a port to
-itself so that the socket path can be exercised between two machines that both have one.
+itself so that the socket path can be exercised between two machines that both have one. Pass
+`--transport socket` to `worker --probe` to run the same check on every slot without opening a
+local RoCE port.
+
+A registered video chunk or bandwidth probe reserves the worker buffer until the leader sends
+an empty release. The worker allows 60 seconds for the descriptor and the complete release
+together. If the exchange stalls, it closes the session and frees the buffer. This deadline
+does not apply to model loading or generation.
 
 A standalone worker binds its peer port on the interface selected by `--listen`. A listener on
 loopback accepts calls only from the same machine. If a remote rank would have to call it, the
