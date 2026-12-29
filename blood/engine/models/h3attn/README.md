@@ -51,6 +51,12 @@ The launcher advances the packed rows, output and optional gate together,
 so VSA tile offsets stay relative to one window. CUDA VSA requires at
 least one retained video tile. Sol requires a finite threshold and no gate.
 
+For INT8 QK and FP8 PV, call `sparse_cuda` with the same arguments and a
+final `true`. Sol quantises normalised rows in 64-token blocks. VSA fuses
+normalisation, rotation, pooling and QK quantisation over the plan tiles.
+Each window reuses storage for two INT8 matrices, 64 FP8 value columns
+per tile, three FP32 statistics per head and tile, and one scale per head.
+
 For VSA put QKV, angles and the optional gate in the plan's sequence
 order before preparing inputs. Restore the original order downstream.
 Tile starts and lengths must partition the sequence, with 1–64 rows per

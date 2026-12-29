@@ -376,3 +376,48 @@ test "CUDA sparse BF16 validates the plan and the gate before normalising QKV" {
     assert (try sparse_bf16(mut g,none_kept,x,2,w,w,1e-5,.None,2,.None)).is_err()
     assert g.ops.len() == before
 }
+
+test "CUDA INT8 Sol normalises once and reuses one window of quantised scratch" {
+    let g = h3graph.Graph.new()
+    let pass = sol_windows(mut g,65,3,1.3,(0,1),(1,2),3)?
+    let x = g.empty(195,1152)?
+    let norm = g.empty(1,128)?
+    let out = sparse_cuda(mut g,pass,x,3,norm,norm,1e-5,.None,3,.None,true)?
+    let qkv = kernel(g,"mpp_qk_norm_rope_bf16",[195,3,0,1e-5f32.to_bits()],147,true)
+    let args = kernel(g,"mpp_sol_int8_fp8_128",[195,3,3,2,1.3f32.to_bits(),0,1,1,2],18,true)
+    assert args.len() == 12 && args[0] == qkv[0] && out.bytes == 195*384*4
+    assert args[11].bytes == (130+128)*384 + 4*3*7
+}
+
+test "CUDA INT8 VSA prepares raw rows in plan order with scales for every tile" {
+    let g = h3graph.Graph.new()
+    let pass = vsa_windows(mut g,3,[0,67,3],[3,1,64],2,1,2)?
+    let x = g.empty(136,1152)?
+    let norm = g.empty(1,128)?
+    let rope = g.empty(136,48)?
+    let gate = g.empty(136,384)?
+    let bad = g.empty(68,48)?
+    let before = g.ops.len()
+    assert (try sparse_cuda(mut g,pass,x,3,norm,norm,1e-5,.Some(bad),2,.None,true)).is_err()
+    assert (try sparse_cuda(mut g,pass,x,3,norm,norm,0.0,.None,2,.None,true)).is_err()
+    assert g.ops.len() == before
+    let out = sparse_cuda(mut g,pass,x,3,norm,norm,1e-5,.Some(rope),2,.Some(gate),true)?
+    let args = kernel(g,"mpp_vsa_int8_fp8_128",[136,3,2,3,2,1,48,1e-5f32.to_bits()],18,true)
+    assert args.len() == 15 && args[0].bytes == 136*1152*2 && out.bytes == 136*384*4
+    assert args[10].bytes == (136+192)*384 + 4*3*10
+    assert args[11].bytes == 256 && args[12].bytes == 256 && args[13] == rope && args[14].bytes == 136*384*2
+    let plan = g.schedule([out])?
+    let released: u64 = 0
+    for i in 0..g.ops.len() {
+        if g.ops[i] is .Kernel { name, .. } {
+            assert name != "mpp_qk_norm_rope_bf16"
+            if name == "mpp_vsa_int8_fp8_128" {
+                for id in plan.release[i] {
+                    if id == args[10].index() || id == rope.index() { released += 1 }
+                    assert id != args[1].index()
+                }
+            }
+        }
+    }
+    assert released == 2 && plan.scratch[args[10].index()]
+}

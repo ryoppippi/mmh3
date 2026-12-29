@@ -2,7 +2,7 @@
 #include "../launch.h"
 #include "tensor_core.cuh"
 #endif
-#include "attention_workspace.cuh"
+#include "quantized_workspace.cuh"
 
 #include <cmath>
 #include <cstddef>
@@ -31,21 +31,33 @@ extern "C" int mmh3_vsa_attention_quantized(const void *, const void *, int64_t,
                                             int, cudaStream_t) {
     return cudaErrorNotSupported;
 }
+#else
+extern "C" int mmh3_attention_inputs(__nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *,
+                                     const float *, int, int, int, float, const Mmh3SparseWorkspace *,
+                                     const Mmh3QuantizedWorkspace *, const int32_t *, const int32_t *,
+                                     int, const float *, cudaStream_t);
 #endif
 
-cudaError_t launch_sparse(const char *name, void *const *b, const size_t *sizes, size_t n,
-                          const uint32_t *p, size_t words, uint64_t count, unsigned group,
-                          bool groups, cudaStream_t stream) {
+cudaError_t launch_sparse(bool supported, const char *name, void *const *b, const size_t *sizes,
+                          size_t n, const uint32_t *p, size_t words, uint64_t count,
+                          unsigned group, bool groups, cudaStream_t stream) {
     if (!name || !b || !sizes || !p || !groups || group != 256)
         return cudaErrorInvalidValue;
-    const bool sol = !std::strcmp(name, "mpp_sol_bf16_128");
-    if (!sol && std::strcmp(name, "mpp_vsa_bf16_128"))
+    const bool sol8 = !std::strcmp(name, "mpp_sol_int8_fp8_128");
+    const bool vsa8 = !std::strcmp(name, "mpp_vsa_int8_fp8_128");
+    const bool sol = sol8 || !std::strcmp(name, "mpp_sol_bf16_128");
+    if ((!sol && !vsa8 && std::strcmp(name, "mpp_vsa_bf16_128")) ||
+        ((sol8 || vsa8) && (!supported || MMH3_FP8_SM < 89)))
         return cudaErrorNotSupported;
-    const bool gated = !sol && n == 11;
-    if (words != (sol ? 9u : 6u) || n != (sol || gated ? 11u : 10u))
+    if (words != (sol ? 9u : vsa8 ? 8u : 6u))
+        return cudaErrorInvalidValue;
+    const uint32_t pairs = vsa8 ? p[6] : 0;
+    const size_t required = sol ? 11 + sol8 : vsa8 ? 13 + (pairs != 0) : 10;
+    const bool gated = !sol && n == required + 1;
+    if (n != required && !gated)
         return cudaErrorInvalidValue;
     for (size_t i = 0; i < n; ++i) {
-        if (!b[i])
+        if (!b[i] || ((sol8 || vsa8) && reinterpret_cast<uintptr_t>(b[i]) % 16))
             return cudaErrorInvalidValue;
         for (size_t j = 0; j < i; ++j)
             if (b[i] == b[j])
@@ -73,8 +85,22 @@ cudaError_t launch_sparse(const char *name, void *const *b, const size_t *sizes,
             return cudaErrorInvalidValue;
     } else if (p[4] >= tiles || !p[5] || p[5] > tiles - p[4] ||
                sizes[2] != tiles * sizeof(int32_t) || sizes[3] != sizes[2] ||
-               (gated && sizes[10] != output)) {
+               (gated && sizes[required] != output)) {
         return cudaErrorInvalidValue;
+    }
+
+    Mmh3QuantizedWorkspace workspace{};
+    const int index = sol ? 11 : 10;
+    if ((sol8 || vsa8) &&
+        !quantized_workspace(b[index], sizes[index], tokens, heads, tiles, workspace))
+        return cudaErrorInvalidValue;
+    float epsilon = 0;
+    if (vsa8) {
+        std::memcpy(&epsilon, p + 7, sizeof(epsilon));
+        if (pairs > 64 || !std::isfinite(epsilon) || epsilon <= 0 ||
+            sizes[11] != 128 * sizeof(__nv_bfloat16) || sizes[12] != sizes[11] ||
+            (pairs && sizes[13] != size_t(rows) * pairs * sizeof(float)))
+            return cudaErrorInvalidValue;
     }
 
     const int pool = sol ? 2 : 4, route = sol ? 8 : 7;
@@ -101,15 +127,32 @@ cudaError_t launch_sparse(const char *name, void *const *b, const size_t *sizes,
                 floats(2), floats(3), floats(4), floats(5), floats(6), floats(7),
                 routes, counts, tails, tails + entries, tails + 2 * entries};
             err = mmh3_sparse_attention(q, q + width, q + 2 * width, out, tokens, heads, &layout,
-                                        scale, tau, p[5], p[6], p[7], p[8], &scratch, nullptr, 0,
-                                        stream);
+                                        scale, tau, p[5], p[6], p[7], p[8], &scratch,
+                                        sol8 ? &workspace : nullptr, 0, stream);
         } else {
             const Mmh3VsaWorkspace scratch = {
                 static_cast<const int32_t *>(b[2]), static_cast<const int32_t *>(b[3]),
                 floats(4), floats(5), floats(6), routes, counts, tails};
-            auto *gate = gated ? static_cast<__nv_bfloat16 *>(b[10]) + offset : nullptr;
+#if MMH3_FP8_SM >= 89
+            if (vsa8) {
+                Mmh3SparseWorkspace pools{};
+                pools.centroids = scratch.pooled_query;
+                pools.block_keys = scratch.pooled_key;
+                pools.value_sums = scratch.pooled_value;
+                const float *angles = pairs ? floats(13) + i * tokens * pairs : nullptr;
+                err = mmh3_attention_inputs(q, static_cast<__nv_bfloat16 *>(b[11]),
+                                            static_cast<__nv_bfloat16 *>(b[12]), angles, pairs,
+                                            tokens, heads, epsilon, &pools, &workspace,
+                                            scratch.tile_starts, scratch.tile_lengths, tiles,
+                                            nullptr, stream);
+                if (err)
+                    return static_cast<cudaError_t>(err);
+            }
+#endif
+            auto *gate = gated ? static_cast<__nv_bfloat16 *>(b[required]) + offset : nullptr;
             err = mmh3_vsa_attention(q, q + width, q + 2 * width, gate, width, out, tokens, heads,
-                                     &layout, scale, tiles, p[4], p[5], &scratch, nullptr, 0, stream);
+                                     &layout, scale, tiles, p[4], p[5], &scratch,
+                                     vsa8 ? &workspace : nullptr, vsa8 ? 1 : 0, stream);
         }
         if (err)
             return static_cast<cudaError_t>(err);
