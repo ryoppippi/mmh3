@@ -19,16 +19,16 @@ extern "C" int mmh3_vsa_attention(const void *, const void *, const void *, cons
 
 #if MMH3_FP8_SM < 89
 // Both native objects reference their quantised branches even with null scratch.
-extern "C" int mmh3_attention_quantized(const void *, const void *, const void *, void *, int,
-                                        int, const Mmh3AttentionLayout *, float,
+extern "C" int mmh3_attention_quantized(const void *, const void *, const void *, void *, int, int,
+                                        const Mmh3AttentionLayout *, float,
                                         const Mmh3SparseWorkspace *, const Mmh3QuantizedWorkspace *,
                                         int, cudaStream_t) {
     return cudaErrorNotSupported;
 }
 extern "C" int mmh3_vsa_attention_quantized(const void *, const void *, int64_t, void *, int, int,
                                             const Mmh3AttentionLayout *, float, int,
-                                            const Mmh3VsaWorkspace *, const Mmh3QuantizedWorkspace *,
-                                            int, cudaStream_t) {
+                                            const Mmh3VsaWorkspace *,
+                                            const Mmh3QuantizedWorkspace *, int, cudaStream_t) {
     return cudaErrorNotSupported;
 }
 #endif
@@ -66,10 +66,9 @@ cudaError_t launch_sparse(const char *name, void *const *b, const size_t *sizes,
     float tau = 0;
     if (sol) {
         std::memcpy(&tau, p + 4, sizeof(tau));
-        if (!std::isfinite(tau) || tiles != (tokens + 63) / 64 || p[5] > p[6] ||
-            p[6] > tiles || p[7] > p[8] || p[8] > tiles ||
-            sizes[5] != heads * 128 * sizeof(float) || sizes[6] != sizes[5] ||
-            sizes[7] != heads * tokens * sizeof(float))
+        if (!std::isfinite(tau) || tiles != (tokens + 63) / 64 || p[5] > p[6] || p[6] > tiles ||
+            p[7] > p[8] || p[8] > tiles || sizes[5] != heads * 128 * sizeof(float) ||
+            sizes[6] != sizes[5] || sizes[7] != heads * tokens * sizeof(float))
             return cudaErrorInvalidValue;
     } else if (p[4] >= tiles || !p[5] || p[5] > tiles - p[4] ||
                sizes[2] != tiles * sizeof(int32_t) || sizes[3] != sizes[2] ||
@@ -98,18 +97,24 @@ cudaError_t launch_sparse(const char *name, void *const *b, const size_t *sizes,
         int err;
         if (sol) {
             const Mmh3SparseWorkspace scratch = {
-                floats(2), floats(3), floats(4), floats(5), floats(6), floats(7),
-                routes, counts, tails, tails + entries, tails + 2 * entries};
+                floats(2), floats(3), floats(4), floats(5),       floats(6),          floats(7),
+                routes,    counts,    tails,     tails + entries, tails + 2 * entries};
             err = mmh3_sparse_attention(q, q + width, q + 2 * width, out, tokens, heads, &layout,
                                         scale, tau, p[5], p[6], p[7], p[8], &scratch, nullptr, 0,
                                         stream);
         } else {
-            const Mmh3VsaWorkspace scratch = {
-                static_cast<const int32_t *>(b[2]), static_cast<const int32_t *>(b[3]),
-                floats(4), floats(5), floats(6), routes, counts, tails};
+            const Mmh3VsaWorkspace scratch = {static_cast<const int32_t *>(b[2]),
+                                              static_cast<const int32_t *>(b[3]),
+                                              floats(4),
+                                              floats(5),
+                                              floats(6),
+                                              routes,
+                                              counts,
+                                              tails};
             auto *gate = gated ? static_cast<__nv_bfloat16 *>(b[10]) + offset : nullptr;
-            err = mmh3_vsa_attention(q, q + width, q + 2 * width, gate, width, out, tokens, heads,
-                                     &layout, scale, tiles, p[4], p[5], &scratch, nullptr, 0, stream);
+            err =
+                mmh3_vsa_attention(q, q + width, q + 2 * width, gate, width, out, tokens, heads,
+                                   &layout, scale, tiles, p[4], p[5], &scratch, nullptr, 0, stream);
         }
         if (err)
             return static_cast<cudaError_t>(err);

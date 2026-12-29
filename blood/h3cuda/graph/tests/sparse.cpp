@@ -118,12 +118,12 @@ static void test(const char *name, uint32_t *p, size_t words, Buffers &...buffer
 
 int main() {
     uint32_t sol[] = {rows, heads, windows, tiles, __float_as_uint(1.3f), 0, 1, 1, 2};
-    test("mpp_sol_bf16_128", sol, 9, packed, output, qpool, kpool, vpool, mean, variance,
-         offsets, routes, counts, tails);
-    uint32_t vsa[] = {rows, heads, windows, tiles, 1, 1};
-    test("mpp_vsa_bf16_128", vsa, 6, packed, output, starts, lengths, qpool, kpool, vpool,
+    test("mpp_sol_bf16_128", sol, 9, packed, output, qpool, kpool, vpool, mean, variance, offsets,
          routes, counts, tails);
+    uint32_t vsa[] = {rows, heads, windows, tiles, 1, 1};
+    test("mpp_vsa_bf16_128", vsa, 6, packed, output, starts, lengths, qpool, kpool, vpool, routes,
+         counts, tails);
     gated = true;
-    test("mpp_vsa_bf16_128", vsa, 6, packed, output, starts, lengths, qpool, kpool, vpool,
-         routes, counts, tails, gate);
+    test("mpp_vsa_bf16_128", vsa, 6, packed, output, starts, lengths, qpool, kpool, vpool, routes,
+         counts, tails, gate);
 }
